@@ -1,0 +1,10 @@
+{
+  "name": "@basinsync/native",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "bin": { "basinsync-oracle": "src/oracle.ts" },
+  "scripts": { "test": "bun test", "check": "tsc --noEmit" }
+}

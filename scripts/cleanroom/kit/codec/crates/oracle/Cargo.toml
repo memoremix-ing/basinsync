@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Line-oriented JSON oracle CLI over basinsync-codec"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "basinsync-oracle"
 path = "src/main.rs"

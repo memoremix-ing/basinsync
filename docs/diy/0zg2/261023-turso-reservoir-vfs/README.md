@@ -85,8 +85,8 @@ and *downstream*[~][downstream] *Viewpoints*[~][viewpoint] use positive
 *Viewpoints*[~][viewpoint] within a batch and verify indexed-location recovery.
 
 Capture each transaction's logical and physical frames as a delta that, applied
-to the previous state, reproduces the new rows exactly. Use crate features `fs`
-and `conn_raw_api` and call `connection.set_portable_logical_changes_enabled(true)`.
+to the previous state, reproduces the new rows exactly. Use crate features `fs`,
+`conn_raw_api`, and `uuid` (for `uuid4_str()`) and call `connection.set_portable_logical_changes_enabled(true)`.
 Implement *DurableStorage*[~][durable-storage] by delegating to the engine and
 observing `log_tx`'s serialization callback for *logical frames*[~][logical-frame].
 Disable automatic checkpointing; intercept *physical WAL*[~][wal] writes before

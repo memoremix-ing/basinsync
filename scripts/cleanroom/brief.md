@@ -43,7 +43,9 @@ as a gap, and keep going.
    contradiction, or error), what is missing or unclear, the assumption you
    made, and what it affects. Also note documentation you found sufficient
    for tricky parts. Keep it current as you work.
-2. **Quint specifications** in `specs/`, written from the documentation:
+2. **Quint specifications** in `specs/`, written from the documentation and
+   following `SPEC-INTERFACE.md`, which fixes names and shapes but not
+   behaviour:
    - Epilogue commits with conditional, first-writer-wins writes;
    - the Basin Timeline: racing writers, ordering, and recovery;
    - the Heap: reservations, staging, sweeping the young generation after
