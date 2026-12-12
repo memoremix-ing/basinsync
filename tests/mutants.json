@@ -1,0 +1,21 @@
+[
+  {
+    "name": "sequence writes drop their conditional headers",
+    "edits": [["src/sequence.rs", ".put_object_with_headers(key, bytes, Some(headers))", ".put_object_with_headers(key, bytes, None)"]],
+    "cargo": ["test", "--locked", "--lib", "sequence::mbt::epilogue_traces"]
+  },
+  {
+    "name": "zero-byte sequence entries read as absent",
+    "edits": [
+      ["src/object_read.rs", "Some(0) => Err(crate::sequence::invalid_entry(bucket, key)),", "Some(0) => Ok(false),"],
+      ["src/epilogue.rs", "        if object.size == 0 {\n            return Err(crate::sequence::invalid_entry(bucket, &object.key));\n        }", "        if object.size == 0 {\n            after = Some(object.key.clone());\n            continue;\n        }"],
+      ["src/timeline.rs", "        if object.size == 0 {\n            return Err(crate::sequence::invalid_entry(bucket, &object.key));\n        }\n        milestone", "        if object.size == 0 {\n            return Ok(());\n        }\n        milestone"]
+    ],
+    "scenarios": ["integration", "halting at zero-byte invalid entries (3/3"]
+  },
+  {
+    "name": "codec kit keeps trailing margins",
+    "edits": [["scripts/cleanroom/kit/codec/crates/codec/src/envbuf.rs", "        let env = parse_ending_at(feed, end)?;\n        if !env.is_margin() {", "        let env = parse_ending_at(feed, end)?;\n        if true {"]],
+    "cargo": ["test", "--manifest-path", "scripts/cleanroom/kit/codec/Cargo.toml", "envbuf::tests::margins"]
+  }
+]

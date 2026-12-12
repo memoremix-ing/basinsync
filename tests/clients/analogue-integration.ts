@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {GetObjectCommand,HeadObjectCommand,ListObjectsV2Command,PutObjectCommand,DeleteObjectCommand} from "@aws-sdk/client-s3";
+import {GetObjectCommand,HeadObjectCommand,PutObjectCommand,DeleteObjectCommand} from "@aws-sdk/client-s3";
 import {fixture,eventually} from "./analogue-fixture";
 import {key as indexedKey,fromKey,encodeBulkOrder,decodeBulkOrder,boundary} from "./bulkorder";
 import {key as timelineKey,fromKey as timelineFromKey} from "./timeline";
@@ -9,6 +9,7 @@ import {at,concat,wrap} from "./envbuf";
 import {commit} from "./client";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
+import { committedObjects } from "./listing";
 
 const f=await fixture();
 try{
@@ -167,7 +168,7 @@ try{
     assert.equal((await commit(app.url,"live",new Uint8Array([0]),0n)).status,201);await entered.promise;
     for(let n=1;n<8;n++)assert.equal((await commit(app.url,"live",new Uint8Array([n]),BigInt(n))).status,201);
     release.resolve();await f.stop(app.process);assert(sources>0,"overflow catches up from durable Timeline");
-    const orders=(await f.s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue}))).Contents!;assert.equal(orders.length,8);
+    const orders=(await committedObjects(f.s3,b,objectKeys.analogue));assert.equal(orders.length,8);
     for(const object of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const bytes=await response.Body!.transformToByteArray();const {index,events,range}=decodeBulkOrder(bytes);assert.equal(events.length,1);assert.equal(response.Metadata!["bulkmanifest-range"],`bytes=${range.start}-${range.end-1}`);assert.equal(fromKey(object.Key!).start,range.start);const original=await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(index.lowest)}));assert.deepEqual(events[0],trimMargins(await original.Body!.transformToByteArray()));}
     let puts=0;const observed=f.relay(async(request,next)=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.analogue}`))puts++;return next();});
     const resumed=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1"},observed);await f.stop(resumed.process);assert.equal(puts,0,"resume existing contiguous archive coverage");
@@ -176,8 +177,8 @@ try{
   {
     const b=await f.bucket(),app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"60000",BASINSYNC_BULK_TARGET_BYTES:"5242880"});
     for(let n=0;n<64;n++)assert.equal((await commit(app.url,"large",new Uint8Array(98304).fill(n),BigInt(n))).status,201);
-    await eventually(()=>f.s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue})),r=>(r.KeyCount??0)>0);
-    await f.stop(app.process);const orders=(await f.s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue}))).Contents!;
+    await eventually(()=>committedObjects(f.s3,b,objectKeys.analogue),r=>r.length>0);
+    await f.stop(app.process);const orders=(await committedObjects(f.s3,b,objectKeys.analogue));
     const sorted=orders.map(o=>({...fromKey(o.Key!),key:o.Key!})).sort((a,b)=>a.lowest<b.lowest?-1:1);let next=1n;
     for(const order of sorted){assert.equal(order.lowest,next);const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:order.key}));const decoded=decodeBulkOrder(await response.Body!.transformToByteArray());if(order.highest!==65n)assert(decoded.range.start>=5*1024*1024);next=order.highest;}
     assert.equal(next,65n);assert(sorted.length>=2);
@@ -188,13 +189,13 @@ try{
     const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"20"},proxy);assert.equal((await commit(app.url,"age",new Uint8Array([1]),0n)).status,201);
     // A second refused PUT shows the upload is retried, not abandoned.
     await eventually(async()=>refused,n=>n>=2);fail=false;
-    await eventually(()=>f.s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue})),r=>r.KeyCount===1);
+    await eventually(()=>committedObjects(f.s3,b,objectKeys.analogue),r=>r.length===1);
     await f.stop(app.process);
     const source=(await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(1n)})));const event=await source.Body!.transformToByteArray();
     // New workers can overlap; one conditional winner supplies the same event identities.
     const other=await f.bucket();await f.s3.send(new PutObjectCommand({Bucket:other,Key:timelineKey(1n),Body:event}));
     const apps=await Promise.all([f.server(other,{BASINSYNC_BULK_MAX_AGE_MS:"10"}),f.server(other,{BASINSYNC_BULK_MAX_AGE_MS:"10"})]);await Promise.all(apps.map(app=>f.stop(app.process)));
-    assert.equal((await f.s3.send(new ListObjectsV2Command({Bucket:other,Prefix:objectKeys.analogue}))).KeyCount,1);
+    assert.equal((await committedObjects(f.s3,other,objectKeys.analogue)).length,1);
   }
   passed("0zg4 bulk orders", `byte/age/shutdown flushing, nonblocking bounded handoff, retry, restart, immutable races, and exact archived bytes. Artifacts: ${f.artifacts}`);
 }finally{await f.close();}

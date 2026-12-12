@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {GetObjectCommand, ListObjectsV2Command, DeleteObjectCommand, PutObjectCommand} from "@aws-sdk/client-s3";
+import {GetObjectCommand, DeleteObjectCommand, PutObjectCommand} from "@aws-sdk/client-s3";
 import {within,fixture,eventually} from "./analogue-fixture";
 import {commit,epilogueStatus,sha384} from "./client";
 import {toObject} from "./flexbuffer";
@@ -10,12 +10,13 @@ import {append,hex} from "./crc32c";
 import {ingestWal} from "./wal";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
+import { committedObjects } from "./listing";
 
 type Node={id:string;revision:string;length:number;sha384:string};
 type Graph={version:string;milestone:string;coordinate:string;crc32c:string;parent:string;databases:Record<string,Node>};
 const f=await fixture("kernel-backup");
 async function object(bucket:string,key:string){const r=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key}));return {body:await r.Body!.transformToByteArray(),metadata:r.Metadata!};}
-async function latest(bucket:string){const l=await f.s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.basinEpilogue}));const key=l.Contents?.find(o=>o.Size!>=16&&o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`))?.Key;if(!key)return null;const r=await object(bucket,key);return {...r,key,graph:toObject(message(r.body)) as Graph};}
+async function latest(bucket:string){const l=await committedObjects(f.s3,bucket,objectKeys.basinEpilogue);const key=l.find(o=>o.Size!>=16&&o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`))?.Key;if(!key)return null;const r=await object(bucket,key);return {...r,key,graph:toObject(message(r.body)) as Graph};}
 function nodeKey(n:Node,generation="young"){return `${objectKeys.kernelHeap}${generation}/${n.id}/${n.revision}`;}
 async function nodeObject(bucket:string,n:Node){for(const generation of ["old","young"]){const key=nodeKey(n,generation);try{return {...await object(bucket,key),key};}catch(error){if((error as {$metadata?:{httpStatusCode?:number}}).$metadata?.httpStatusCode!==404)throw error;}}throw Error("missing database node");}
 try {
@@ -37,8 +38,8 @@ try {
   assert.deepEqual(Object.keys(root.graph.databases).sort(),["default.turso","kernel.turso"]);
   assert.equal(root.metadata.sha384,sha384(message(root.body)));
   // All published groups contain both databases, including reserve-only/commitkernel groups.
-  const listed=await f.s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.timeline}));
-  const keys=listed.Contents!.map(o=>o.Key!).sort((a,b)=>Number(fromKey(a)-fromKey(b)));
+  const listed=await committedObjects(f.s3,bucket,objectKeys.timeline);
+  const keys=listed.map(o=>o.Key!).sort((a,b)=>Number(fromKey(a)-fromKey(b)));
   const images:Record<string,Uint8Array>={};let reserved=false,committed=false;const atSnapshot:Record<string,Uint8Array>={};
   for(const key of keys){const r=await object(bucket,key),deltas=deltasAt(r.body).turso;assert.deepEqual(Object.keys(deltas).sort(),["default.turso","kernel.turso"]);
     for(const [id,raw] of Object.entries(deltas)){const d=raw as WalDelta;images[id]=ingestWal(images[id]??d.logical.base!,d.physical.segments);}
@@ -77,7 +78,7 @@ try {
   const repaired=await eventually(()=>latest(interrupted),Boolean);assert(repaired);
   // Shutdown drains uploads started in this window, so the count is settled.
   await Bun.sleep(150);await f.stop(restarted.process);
-  assert.equal((await f.s3.send(new ListObjectsV2Command({Bucket:interrupted,Prefix:objectKeys.kernelHeap}))).Contents!.length,2,"bookkeeping must not recursively create backups");
+  assert.equal((await committedObjects(f.s3,interrupted,objectKeys.kernelHeap)).length,2,"bookkeeping must not recursively create backups");
   // Shutdown keeps the internal handler alive while a pinned image PUT is blocked.
   const draining=await f.bucket(),uploadEntered=Promise.withResolvers<void>(),uploadRelease=Promise.withResolvers<void>();let paused=false;
   const blocked=f.relay(async(request,next)=>{if(!paused&&request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.kernelHeap}young/`)){paused=true;uploadEntered.resolve();await uploadRelease.promise;}return next();});
@@ -90,7 +91,7 @@ try {
   assert.equal((await commit(seed.url,"race",new Uint8Array([8]),0n)).status,201);await f.stop(seed.process);
   const competitors=await Promise.all([f.server(racing,{BASINSYNC_BACKUP_INTERVAL_MS:"200"}),f.server(racing,{BASINSYNC_BACKUP_INTERVAL_MS:"200"})]);
   await eventually(()=>latest(racing),Boolean);await Bun.sleep(250);
-  const roots=await f.s3.send(new ListObjectsV2Command({Bucket:racing,Prefix:objectKeys.basinEpilogue}));assert.equal(roots.Contents!.filter(o=>o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`)).length,1);
+  const roots=await committedObjects(f.s3,racing,objectKeys.basinEpilogue);assert.equal(roots.filter(o=>o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`)).length,1);
   for(const app of competitors){if(app.process.exitCode===null)await f.stop(app.process);else assert.equal(app.process.exitCode,1);}
   assert.equal((await f.recover(racing,"sequential")).flows.race,"0");
   // Ambiguous root replies are resolved by reading the immutable root back.
@@ -114,7 +115,7 @@ try {
   assert.equal((await commit(layers.url,"layered",new Uint8Array([2]),1n)).status,201);const advanced=(await epilogueStatus(layers.url,"layered")).timelines.basin.milestone;
   const newer=await eventually(()=>latest(layered),cp=>!!cp&&BigInt(cp.graph.milestone)>=advanced);assert(newer);await f.stop(layers.process);
   const intact=await f.recover(layered,"sequential");assert.equal(intact.flows.layered,"1");
-  const events=(await f.s3.send(new ListObjectsV2Command({Bucket:layered,Prefix:objectKeys.timeline}))).Contents!.map(o=>o.Key!);
+  const events=(await committedObjects(f.s3,layered,objectKeys.timeline)).map(o=>o.Key!);
   for(const key of events)if(fromKey(key)<=BigInt(older.graph.milestone))await f.s3.send(new DeleteObjectCommand({Bucket:layered,Key:key}));
   // Wrong bytes of the right length.
   const corrupt=async(node:Node)=>{const {body,key,metadata}=await nodeObject(layered,node);const bytes=body.slice();bytes[100]^=1;await f.s3.send(new PutObjectCommand({Bucket:layered,Key:key,Body:bytes,Metadata:metadata}));};
@@ -126,7 +127,7 @@ try {
   assert.deepEqual([fallback.sha384,fallback.kernel_sha384,fallback.milestone,fallback.crc32c],[intact.sha384,intact.kernel_sha384,intact.milestone,intact.crc32c]);
   const healed=await f.server(layered,{BASINSYNC_BACKUP_INTERVAL_MS:"30"});assert.equal((await commit(healed.url,"layered",new Uint8Array([3]),2n)).status,201);
   await eventually(()=>latest(layered),cp=>!!cp&&BigInt(cp.graph.milestone)>BigInt(newer.graph.milestone));await f.stop(healed.process);
-  const stale=(await f.s3.send(new ListObjectsV2Command({Bucket:layered,Prefix:objectKeys.kernelHeap}))).Contents!;
+  const stale=(await committedObjects(f.s3,layered,objectKeys.kernelHeap));
   for(const image of stale)await f.s3.send(new PutObjectCommand({Bucket:layered,Key:image.Key!,Body:new Uint8Array(image.Size!)}));
   await assert.rejects(()=>f.recover(layered,"sequential"),"no usable anchor and no complete Timeline");
   // Image upload failure cannot acknowledge a root; retry leaves foreground writes available.

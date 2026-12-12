@@ -1,3 +1,4 @@
+[basinsync-cleanrooms]: <https://github.com/memoremix-ing/basinsync-cleanrooms>
 [development]: <development.md>
 [docs]: <../docs/README.md>
 [srt]: <https://github.com/anthropic-experimental/sandbox-runtime>
@@ -17,6 +18,7 @@ scripts/cleanroom/run.sh --check NAME           # probe the sandbox only
 CLAUDE_CODE_OAUTH_TOKEN=... scripts/cleanroom/run.sh NAME   # starts unit cleanroom-NAME
 scripts/cleanroom/wait.sh NAME                  # block; repeat while it exits 3
 scripts/cleanroom/status.sh NAME                # progress, memory, actions, errors, blockers
+scripts/cleanroom/usage.py NAME...              # tokens and list cost per model, quota share
 scripts/cleanroom/run.sh --continue NAME        # resume an unfinished claude run
 scripts/cleanroom/run.sh --agent codex NAME     # with OPENAI_API_KEY
 scripts/cleanroom/run.sh --command 'CMD' NAME   # any other agent
@@ -24,8 +26,7 @@ scripts/cleanroom/collect.sh NAME               # fetch as orphan branch cleanro
 ```
 
 Finished runs are archived as branches of the private
-[basinsync-cleanrooms](https://github.com/memoremix-ing/basinsync-cleanrooms)
-repository, one per run: the rebuild's history plus `cleanroom-run/` with its
+*basinsync-cleanrooms*[~][basinsync-cleanrooms] repository, one per run: the rebuild's history plus `cleanroom-run/` with its
 logs, oracle results and full transcript. Its `main` README lists the scores.
 
 ```sh
@@ -137,6 +138,12 @@ transcript's activity (flagging more than twenty idle minutes as a possible
 stall), commits, the agent's `STATUS.md` with its `BLOCKED:` lines, recent
 actions, and recent tool errors. `wait.sh` prints a brief status every five
 minutes.
+
+`usage.py` sums each run's session logs per model: a finished session's own
+totals (subagents included) with its list-price cost, or, while it runs, its
+streamed messages, which undercount output. Quota is account-wide, so it splits
+the five-hour and weekly utilization change seen while the runs were active in
+proportion to their list costs; run rooms you want to compare side by side.
 
 Runs live in `~/cleanroom/NAME` (override with `CLEANROOM_ROOT`). The brief is
 `scripts/cleanroom/brief.md`, copied into each workspace as `AGENTS.md`, with a

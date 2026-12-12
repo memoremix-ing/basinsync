@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import {createServer} from "node:net";
 import {mkdtempSync,openSync,closeSync,readFileSync} from "node:fs";
-import {S3Client,CreateBucketCommand,HeadObjectCommand,ListObjectsV2Command} from "@aws-sdk/client-s3";
+import {S3Client,CreateBucketCommand,HeadObjectCommand} from "@aws-sdk/client-s3";
 import {commit,reserveHeap,parseResponse,form,epilogueStatus,type HeapResponse} from "./client";
 import {s3Fixture} from "./s3-fixture";
 import { objectKeys } from "./object-keys";
 import { scenario, report } from "./scenarios";
+import { committedObjects } from "./listing";
 
 const root=new URL("../../",import.meta.url).pathname;
 const artifacts=mkdtempSync(`${root}.local/cancellation-probe-`);
@@ -96,7 +97,7 @@ try{
     const p=proxy(async request=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.timeline}`))timelinePuts++;});
     const server=await app(b,p,options);
     assert.equal((await commit(server.url,"no-final-backup",bytes("marker"),0n)).status,201);
-    const keys=async(prefix:string)=>(await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:prefix}))).Contents?.map(o=>o.Key)??[];
+    const keys=async(prefix:string)=>(await committedObjects(s3,b,prefix)).map(o=>o.Key);
     const before=await keys(objectKeys.timeline);assert.equal(before.length,1);
     server.process.kill("SIGINT");assert.equal(await deadline(server.process.exited),0);
     assert.deepEqual(await keys(objectKeys.timeline),before);assert.deepEqual(await keys(objectKeys.basinEpilogue),[]);assert.deepEqual(await keys(objectKeys.kernelHeap),[]);assert.equal(timelinePuts,1);
@@ -123,7 +124,7 @@ try{
     const request=fetch(`${server.url}/api/v0/epilogue`,{method:"PUT",body:form("timeout",bytes("marker"),0n),signal:abort.signal}).catch(()=>null);
     await deadline(entered.promise);abort.abort();await request;server.process.kill("SIGINT");
     assert.equal(await deadline(server.process.exited),1,"an exhausted drain exits unsuccessfully");release.resolve();
-    assert.equal((await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.timeline}))).KeyCount??0,0,"the unfinished batch stays unpublished");
+    assert.equal((await committedObjects(s3,b,objectKeys.timeline)).length,0,"the unfinished batch stays unpublished");
   });
   console.log(`Artifacts: ${artifacts}`);
   if(!report())process.exitCode=1;

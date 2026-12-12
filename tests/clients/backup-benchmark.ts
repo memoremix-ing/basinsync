@@ -6,9 +6,10 @@ import { mkdtempSync, mkdirSync, openSync, closeSync, writeFileSync } from "node
 import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { spawn } from "bun";
-import { S3Client, CreateBucketCommand, GetObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
+import { S3Client, CreateBucketCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { commit, epilogueStatus, sha384 } from "./client";
 import { objectKeys } from "./object-keys";
+import { committedObjects } from "./listing";
 
 const root=resolve(import.meta.dir,"../..");mkdirSync(`${root}/.local`,{recursive:true});
 const artifacts=mkdtempSync(`${root}/.local/backup-benchmark-`);
@@ -48,8 +49,8 @@ try{
     const seed=await Promise.all(Array.from({length:32},async(_,lane)=>{
       for(let n=lane;n<seedFlows;n+=32){const r=await commit(url,`seed-${n.toString().padStart(5,"0")}-${"x".repeat(140)}`,new Uint8Array(),0n);assert.equal(r.status,201);await r.text();}
     }));void seed;
-    const seeded=await s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.timeline}));assert(!seeded.IsTruncated);const seedTail=BigInt(seeded.KeyCount!);
-    await until(async()=>{if(!config.interval)return true;const list=await s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.basinEpilogue,MaxKeys:1}));const k=list.Contents?.[0]?.Key;if(!k)return false;const r=await s3.send(new GetObjectCommand({Bucket:bucket,Key:k}));await r.Body!.transformToByteArray();return BigInt(r.Metadata!.milestone)>=seedTail;});
+    const seeded=await committedObjects(s3,bucket,objectKeys.timeline);const seedTail=BigInt(seeded.length);
+    await until(async()=>{if(!config.interval)return true;const list=await committedObjects(s3,bucket,objectKeys.basinEpilogue,{limit:1});const k=list[0]?.Key;if(!k)return false;const r=await s3.send(new GetObjectCommand({Bucket:bucket,Key:k}));await r.Body!.transformToByteArray();return BigInt(r.Metadata!.milestone)>=seedTail;});
     backupPuts=0;
     const latencies:number[]=[],start=performance.now();
     await Promise.all(Array.from({length:flows},async(_,flow)=>{
@@ -57,9 +58,9 @@ try{
       for(let n=0;n<perFlow;n++){const at=performance.now(),r=await commit(url,`live-${flow}`,payload,BigInt(n));assert.equal(r.status,201);await r.text();latencies.push(performance.now()-at);}
     }));
     const seconds=(performance.now()-start)/1000,putsDuringRequests=backupPuts;
-    const events=await s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.timeline}));assert(!events.IsTruncated,"raise listing bound for this workload");const tail=BigInt(events.KeyCount!);
+    const events=await committedObjects(s3,bucket,objectKeys.timeline);const tail=BigInt(events.length);
     if(config.interval){
-      await until(async()=>{const list=await s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.basinEpilogue,MaxKeys:1}));const k=list.Contents?.[0]?.Key;if(!k)return false;const r=await s3.send(new GetObjectCommand({Bucket:bucket,Key:k}));const bytes=await r.Body!.transformToByteArray();assert.equal(r.Metadata!.sha384,sha384(message(bytes)));return BigInt(r.Metadata!.milestone)>=tail;});
+      await until(async()=>{const list=await committedObjects(s3,bucket,objectKeys.basinEpilogue,{limit:1});const k=list[0]?.Key;if(!k)return false;const r=await s3.send(new GetObjectCommand({Bucket:bucket,Key:k}));const bytes=await r.Body!.transformToByteArray();assert.equal(r.Metadata!.sha384,sha384(message(bytes)));return BigInt(r.Metadata!.milestone)>=tail;});
       for(let flow=0;flow<flows;flow++){
         const state=await epilogueStatus(url,`live-${flow}`);assert.equal(state.latest?.viewpoint,BigInt(perFlow-1));
         assert(state.latest?.url);assert(state.latest.headers?.Range,"copied marker capabilities select the envelope message");assert(new URL(state.latest.url).pathname.includes(`/${objectKeys.userFlows}`));

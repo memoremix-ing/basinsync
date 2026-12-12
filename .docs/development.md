@@ -13,7 +13,10 @@ tested commit after its `v0.9.0-pre.1` tag. Fetch it before building:
 git submodule update --init
 ```
 
-`scripts/check.sh` runs every check. Codec wire vectors, Flow ID rules, and
+`scripts/check.sh` runs every check, including the documentation and test-suite
+linters (`scripts/lint_tests.py` checks the mechanical rules in `AGENTS.md`)
+and `scripts/mutants.py`, which applies each mutant in `tests/mutants.json`
+and requires its tests to fail. Codec wire vectors, Flow ID rules, and
 object-key prefixes live in `tests/vectors/`; the Rust and TypeScript tests
 both read them. Dependencies build optimized in the dev profile. Set
 `PROPTEST_CASES` to deepen the slowest property tests.

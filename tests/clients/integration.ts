@@ -3,7 +3,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, writeFileSync, readFileSyn
 import { createServer, createConnection } from "node:net";
 import { resolve } from "node:path";
 import { spawn } from "bun";
-import { DeleteObjectCommand, HeadObjectCommand, CopyObjectCommand, CreateBucketCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client, paginateListObjectsV2 } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, HeadObjectCommand, CopyObjectCommand, CreateBucketCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { encode as flexEncode } from "flatbuffers/js/flexbuffers.js";
 import { toObject, encode as extensionEncode } from "./flexbuffer";
 import { commit, form, epilogueStatus as fullStatus, latestBlob, sha384, sha384Bytes, type ApiError, type CommitResponse, type Timelines, type ViewpointMismatch, reserveHeap, type HeapResponse, type HeapNode } from "./client";
@@ -19,7 +19,7 @@ import { s3Fixture } from "./s3-fixture";
 import { objectKeys } from "./object-keys";
 import { scenario, passed, report } from "./scenarios";
 import { vectors } from "./vectors";
-import { committedKeys } from "./listing";
+import { committedKeys, committedObjects } from "./listing";
 
 // Cursor cases below assert positions; full capability
 // responses and their byte ranges are exercised separately.
@@ -237,8 +237,8 @@ async function eventually<T>(read:()=>Promise<T>,done:(value:T)=>boolean):Promis
   throw new Error(`condition not reached: ${JSON.stringify(last,(_key,value)=>typeof value==="bigint"?value.toString():value)}; ${artifacts}`);
 }
 async function basinBackup(bucket:string){
-  const list=await s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.basinEpilogue}));
-  const key=list.Contents?.find(o=>o.Size!>=16&&o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`))?.Key;if(!key)return null;
+  const list=await committedObjects(s3,bucket,objectKeys.basinEpilogue);
+  const key=list.find(o=>o.Size!>=16&&o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`))?.Key;if(!key)return null;
   const response=await s3.send(new GetObjectCommand({Bucket:bucket,Key:key}));
   const object=await response.Body!.transformToByteArray();
   const marker=envelopeMessage(object);
@@ -336,8 +336,8 @@ try {
     const next=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",bytes("second"),1n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await reach(app,"batches",2);assert.equal(done,0);
     release.resolve();await status(await first,201);await status(await next,201);
     const payload=await get(b,1n);assert.equal(envelopes(payload).at(-1)!.format===6,false,"servers append no margins");
-    const archives=await eventually(()=>s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue})),r=>r.KeyCount===1);
-    const archived=await s3.send(new GetObjectCommand({Bucket:b,Key:archives.Contents![0].Key!})),body=await archived.Body!.transformToByteArray(),order=decodeBulkOrder(body);
+    const archives=await eventually(()=>committedObjects(s3,b,objectKeys.analogue),r=>r.length===1);
+    const archived=await s3.send(new GetObjectCommand({Bucket:b,Key:archives[0].Key!})),body=await archived.Body!.transformToByteArray(),order=decodeBulkOrder(body);
     assert.deepEqual(order.events[0],payload,"archive handoff keeps the accepted event's bytes");
     assert.equal(archived.Metadata!["bulkmanifest-range"],`bytes=${order.range.start}-${order.range.end-1}`);
     assert.equal((deltasAt(await get(b,2n)).turso["default.turso"] as WalDelta).physical.parent,entryDigest(payload));await assertManifestRange(b,1n,payload);await stop(app.process);
@@ -398,7 +398,7 @@ try {
       await status(await fetch(`${app.url}/api/v0/epilogue/status?${new URLSearchParams({flow:invalid})}`),400);
     }
     await eventually(()=>basinBackup(name),v=>!!v&&v.milestone>=portableTip);
-    const objects=(await s3.send(new ListObjectsV2Command({Bucket:name,Prefix:objectKeys.userFlows}))).Contents??[];
+    const objects=(await committedObjects(s3,name,objectKeys.userFlows));
     assert(objects.some(o=>o.Key!.startsWith(`${objectKeys.userFlows}${canonical}/`)));
     assert(objects.some(o=>o.Key!.startsWith(`${objectKeys.userFlows}${longest.toLowerCase()}/`)));
     assert.deepEqual(Object.keys(await eventually(()=>flowRevisions(name),r=>Object.keys(r).length>=2)).sort(),[canonical,longest.toLowerCase()].sort());
@@ -480,8 +480,7 @@ try {
     if(n>0)receipts.set(flow,await stress(writer.url,flow,n,4));
   }));
   const total = [...receipts.values()].reduce((n,m)=>n+m.size,0);
-  const keys:string[]=[];
-  for await(const page of paginateListObjectsV2({client:s3,pageSize:137},{Bucket:b,Prefix:objectKeys.timeline})) keys.push(...(page.Contents??[]).map(o=>o.Key!));
+  const keys=(await committedObjects(s3,b,objectKeys.timeline,{pageSize:137})).map(o=>o.Key!);
   const eventCount=keys.length;
   assert.deepEqual(keys,Array.from({length:eventCount},(_,i)=>key(BigInt(i+1))).sort());
   assert.deepEqual(keys,Array.from({length:eventCount},(_,i)=>key(BigInt(eventCount-i))),"keys list newest Milestones first");
@@ -519,8 +518,8 @@ try {
   const materialized=await new Response(inspector.stdout).json() as {milestone:string;flows:Record<string,string>};
   assert.equal(await inspector.exited,0);assert.equal(materialized.milestone,String(eventCount));
   assert.deepEqual(materialized.flows,Object.fromEntries([...replayed].map(([flow,vp])=>[flow,String(vp)])));
-  const all=await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.userFlows}));
-  assert.deepEqual(all.Contents?.map(o=>o.Key),[`${objectKeys.userFlows}unrelated/epilogue/0`],"background backup is disabled in this pipeline test");
+  const all=await committedObjects(s3,b,objectKeys.userFlows);
+  assert.deepEqual(all.map(o=>o.Key),[`${objectKeys.userFlows}unrelated/epilogue/0`],"background backup is disabled in this pipeline test");
   await stop(writer.process);
   const start=trace.length;
   writer=await server(b,traced.url);
@@ -944,7 +943,7 @@ try {
     await stop(copying.process); // Settle maintenance before testing the absent-successor fast path.
     assert.deepEqual(await flowBlob(b,"known",3n),bytes("fourth"));
     // Eviction retires covered positions as tombstones.
-    for(const object of (await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.timeline}))).Contents??[])if(fromKey(object.Key!)<=cp.milestone)await s3.send(new PutObjectCommand({Bucket:b,Key:object.Key!,Body:new Uint8Array([0xde,0xad])}));
+    for(const object of (await committedObjects(s3,b,objectKeys.timeline)))if(fromKey(object.Key!)<=cp.milestone)await s3.send(new PutObjectCommand({Bucket:b,Key:object.Key!,Body:new Uint8Array([0xde,0xad])}));
     const suffixWriter=await server(b);
     const stored=(await checkedStatus("known",true)).latest!;
     assert.equal(stored.viewpoint,3n);assert.deepEqual(stored.headers,{"If-Match":"*",Range:"bytes=8-13"});
@@ -1082,7 +1081,7 @@ try {
     for(const [headers,body] of badWrites){
       const rejected:Response=await fetch(actions.write.url,{method:"PUT",headers,body:new Blob([new Uint8Array(body)])});assert(rejected.status>=400,"changing length or omitting the write condition invalidates the signature");await rejected.arrayBuffer();
     }
-    assert.equal((await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:`${objectKeys.userHeap}young/`}))).KeyCount,0);
+    assert.equal((await committedObjects(s3,b,`${objectKeys.userHeap}young/`)).length,0);
     const put=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:bytes("payload")});assert(put.ok,await put.text());
     const duplicate=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:bytes("changed")});assert.equal(duplicate.status,412);await duplicate.arrayBuffer();
     const preview=await fetch(actions.preview.url,{headers:actions.preview.headers});assert.equal(preview.status,200);assert.deepEqual(new Uint8Array(await preview.arrayBuffer()),bytes("payload"));
@@ -1115,7 +1114,7 @@ try {
     await stop(restored.process);
     const secrets=[secret,emptySecret,oversize,bytes("client-only-malformed-auth-secret")];
     function assertNoTokens(contents:Uint8Array){const value=Buffer.from(contents);for(const token of secrets){assert(!value.includes(token),"raw token persisted");assert(!value.includes(Buffer.from(stringify(token).slice(1,-1))),"JSON0 token persisted");}}
-    for await(const page of paginateListObjectsV2({client:s3},{Bucket:b}))for(const object of page.Contents??[]){assertNoTokens(bytes(object.Key!));const stored=await s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));assertNoTokens(await stored.Body!.transformToByteArray());}
+    for(const object of await committedObjects(s3,b,"")){assertNoTokens(bytes(object.Key!));const stored=await s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));assertNoTokens(await stored.Body!.transformToByteArray());}
     function scan(dir:string){for(const name of readdirSync(dir)){const path=resolve(dir,name);if(statSync(path).isDirectory())scan(path);else assertNoTokens(readFileSync(path));}}
     scan(stateDir);for(const log of [app.log,copying.log,restored.log])assertNoTokens(readFileSync(log));
     const smallBucket=await bucket(),limited=await server(smallBucket,endpoint,{BASINSYNC_HEAP_MAX_HEIGHT:"0",BASINSYNC_HEAP_MAX_TOKEN_BYTES:"4"});
@@ -1163,7 +1162,7 @@ try {
     await Promise.all(apps.map(app=>stop(app.process)));
     // The winner's repeat changes nothing; only the losing Flow's staging edge needs an event.
     const restored=await server(b);for(let i=0;i<2;i++)await status(await reserveHeap(restored.url,`heap-race-${i}`,0n,nodes),200);
-    assert.equal((await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.timeline}))).KeyCount,2);await stop(restored.process);
+    assert.equal((await committedObjects(s3,b,objectKeys.timeline)).length,2);await stop(restored.process);
   });
   // Independent workers may DELETE the same old revision; neither can erase its replacement.
   await scenario("0zg4 async cleanup", "bounded deferred cleanup, shared retainers, foreground progress during DELETE, revision-safe reuse, late-upload dust, and durable restart recovery", async () => {
@@ -1196,7 +1195,7 @@ try {
     await stop(app.process);await stop(competing.process);
     // An old still-valid PUT can leave dust, without changing the current revision.
     const late=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:bytes("same")});assert(late.ok,await late.text());
-    const objects=await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:`${objectKeys.userHeap}young/`}));assert.equal(objects.KeyCount,2);assert(objects.Contents!.some(o=>o.Key===oldKey));
+    const objects=await committedObjects(s3,b,`${objectKeys.userHeap}young/`);assert.equal(objects.length,2);assert(objects.some(o=>o.Key===oldKey));
     const restored=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const again=await reserve(restored.url,"reuse");assert.equal(new URL(again.results![0].actions.preview!.url).pathname,new URL(next.preview.url).pathname);
     const target=again.timelines.basin.milestone;
@@ -1305,11 +1304,11 @@ try {
     for(const flow of flows)await status(await commit(cleaner.url,flow,bytes("marker"),0n),201);
     await eventually(async()=>{const rows=await inspect(await image());return rows;},rows=>rows.userspace_nodes===0&&rows.userspace_edges===0&&rows.sweeping_tasks===0&&rows.marking_tasks===0);
     assert(checkedDeletion,"parent object deletion follows durable outbound edge removal");
-    assert.equal((await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:`${objectKeys.userHeap}young/`}))).KeyCount,0);
+    assert.equal((await committedObjects(s3,b,`${objectKeys.userHeap}young/`)).length,0);
     await stop(cleaner.process);
     const restored=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"}),tip=(await fullStatus(restored.url,"deep")).timelines.basin.milestone;
     const cp=await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=tip);assert(cp);assert.deepEqual(await inspect(cp.blob),{userspace_nodes:0,userspace_edges:0,sweeping_tasks:0,marking_tasks:0});await stop(restored.process);
-    for await(const page of paginateListObjectsV2({client:s3},{Bucket:b}))for(const object of page.Contents??[]){const r=await s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const body=Buffer.from(await r.Body!.transformToByteArray());assert(!body.includes(bytes("deep-node-auth-private-")),"child access tokens never reach storage");}
+    for(const object of await committedObjects(s3,b,"")){const r=await s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const body=Buffer.from(await r.Body!.transformToByteArray());assert(!body.includes(bytes("deep-node-auth-private-")),"child access tokens never reach storage");}
   });
   await scenario("0zg5 deep heap", "deep node DAGs, cached conditional HEADs in both generations, immutable child sets, degree/height limits, nonblocking verification, revision races, bounded recursive reclamation, and snapshot replay (2/2)", async () => {
     const b=await bucket(),gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>();let held=false,target="";
@@ -1523,8 +1522,8 @@ try {
     const cpViewpoint=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));const cpSign=`${objectKeys.basinEpilogue}${lex(cpViewpoint)}`;
     await eventually(()=>exists(b,cpSign),Boolean);
     await eventually(()=>flowBlob(b,flow,1n),v=>!!v);await stop(app.process);
-    const objects=await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:await flowPrefix(b,flow)}));
-    assert.deepEqual(objects.Contents!.map(o=>o.Key),[await flowKey(b,flow,0n),await flowKey(b,flow,1n),await signKey(b,flow,0n),await signKey(b,flow,1n)].sort());
+    const objects=await committedObjects(s3,b,await flowPrefix(b,flow));
+    assert.deepEqual(objects.map(o=>o.Key),[await flowKey(b,flow,0n),await flowKey(b,flow,1n),await signKey(b,flow,0n),await signKey(b,flow,1n)].sort());
     app=await server(b,proxy.url,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     await Bun.sleep(50);assert.equal((await basinBackup(b))!.key,cp.key,"idle restart does not back up its own bookkeeping");
     assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:1n}});await stop(app.process);
@@ -1563,7 +1562,7 @@ try {
     assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key:secondKey}))).Metadata!["ctx-owner"],"bob");
     await stop(app.process);
     // Recover from only the backup; the next commit keeps its existing namespace.
-    for(const object of (await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.timeline}))).Contents??[])if(fromKey(object.Key!)<=cp.milestone)await s3.send(new DeleteObjectCommand({Bucket:b,Key:object.Key!}));
+    for(const object of (await committedObjects(s3,b,objectKeys.timeline)))if(fromKey(object.Key!)<=cp.milestone)await s3.send(new DeleteObjectCommand({Bucket:b,Key:object.Key!}));
     app=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     assert.deepEqual(await latestBlob((await fullStatus(app.url,flow)).latest!),bytes("second"));
     const third=await commit(app.url,flow,bytes("third"),2n,undefined,[],{owner:"carol"});await status(third.clone(),201);
@@ -1609,7 +1608,7 @@ try {
     const markedMilestone=parse<CommitResponse>(await marked.text()).timelines.basin.milestone;
     const copying=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=markedMilestone);assert(cp);await stop(copying.process);
-    for(const object of (await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.timeline}))).Contents??[])if(fromKey(object.Key!)<=cp.milestone)await s3.send(new DeleteObjectCommand({Bucket:b,Key:object.Key!}));
+    for(const object of (await committedObjects(s3,b,objectKeys.timeline)))if(fromKey(object.Key!)<=cp.milestone)await s3.send(new DeleteObjectCommand({Bucket:b,Key:object.Key!}));
     const snapshotOnly=await server(b);
     const mismatch=await reserveHeap(snapshotOnly.url,flow,1n,[{...node,context:{owner:"bob"}}]);await status(mismatch.clone(),200);
     const fromSnapshot=parse<HeapResponse>(await mismatch.text());assert.equal(fromSnapshot.results,null);assert.equal(fromSnapshot.errors![0].code,"context_collision");

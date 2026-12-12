@@ -16,6 +16,7 @@ prerequisites:
 [jet]: <../../../../../glossary/jet.md>
 [margin]: <../../../../../glossary/margin.md>
 [milestone]: <../../../../../glossary/milestone.md>
+[object-keys]: <../../../../../object-keys.md>
 [sha384]: <../../../../../glossary/sha384.md>
 [timeline]: <../../../../../glossary/timeline.md>
 
@@ -26,7 +27,7 @@ Load the latest *CommitMarker*[~][commit-marker] through the existing
 *DifferentialEvents*[~][differential-event] in *Milestone*[~][milestone] order.
 
 Fetch the next *Timeline*[~][timeline] *event*[~][differential-event] immediately while a separate worker
-LISTs eligible *BulkOrders*[~][bulk-order]. For next position `c`, seek after
+LISTs eligible *BulkOrders*[~][bulk-order]. For next position `c`, seek after the *BulkOrder key*[~][object-keys] prefix
 `kernelspace/basin/analogue/${lex(~c)}/`; retain intervals satisfying `lowest <= c < highest`.
 Prefer the greatest exclusive upper bound, retaining weaker candidates as fallbacks.
 Let discovery search ahead of ingestion; LIST newly eligible lower-bound bands

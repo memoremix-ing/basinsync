@@ -1,0 +1,7 @@
+# Retired terms: one regular expression per line, then "=>" and what to say
+# instead. Matched case-insensitively at word boundaries in prose of the public
+# tree, outside code and benchmark/ folders (which record past measurements).
+sentinels? => sequence sentinels were removed; describe the conditional create
+retry margins? => servers append no margins; say margin
+counter margins? => servers append no margins; say margin
+standalone margins? => say margin

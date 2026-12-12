@@ -1,4 +1,5 @@
-[SKILL]: <skills/basinsync-tutorial-dag/SKILL.md>
+[basinsync-doc-lint/SKILL]: <skills/basinsync-doc-lint/SKILL.md>
+[basinsync-tutorial-dag/SKILL]: <skills/basinsync-tutorial-dag/SKILL.md>
 [envbuf]: <glossary/envbuf.md>
 [heap]: <glossary/heap.md>
 [kernelspace]: <glossary/kernelspace.md>
@@ -32,60 +33,40 @@ Call skippable format `110` envelopes *margins*[~][margin]; reserve padding for 
 
 # Tutorial dependencies
 
-Tutorial paths alternate canonical unsigned *Lexidecimal*[~][lexidecimal] height
-folders and named folders, ending in `README.md`; nesting may continue as
-`diy/<height>/<YYMMDD-unique>/<height>/<YYMMDD-distinct>/README.md`.
-Prefix slugs with the introduction date (`YYMMDD-`), preserving it through renames;
-use `jj` history to date existing tutorials. Topics after the date must be unique
-throughout `diy/`; supporting folder names and filenames may repeat.
-Frontmatter lists prerequisite folders relative to `diy/`, each at a strictly
-smaller height. For tutorial graph edits or audits, use the *tutorial DAG
-skill*[~][SKILL] and its bundled Python linter.
+Tutorial paths alternate canonical unsigned *Lexidecimal*[~][lexidecimal]
+height folders and dated (`YYMMDD-`) named folders, and frontmatter lists each
+tutorial's prerequisites at strictly smaller heights. Date existing tutorials
+from `jj` history and keep the date through renames. The *tutorial DAG
+skill*[~][basinsync-tutorial-dag/SKILL] states the layout and its linter checks it.
 
 # Documentation links
 
-Use `*multi-word phrase*[~][reference-name]` links throughout `docs/`. Wrap
-the entire keyphrase, whether one word or multiple words, in single asterisks
-for italic text and link only the adjacent `~` marker. Keep the keyphrase itself
-copyable without link navigation; do not use `[keyphrase][reference-name]`. List
-every link definition at the top of its file, after any frontmatter and before the document body, using descriptive,
-stable labels (in sorted order), and angle-bracket destinations. This makes each document's
-relationships easy to inspect without searching its prose.
-
-Include possessives and attached compound suffixes inside the emphasized phrase
-(e.g. `*Viewpoint's*[~][viewpoint]`); audit both boundaries for stranded word fragments.
+Link with `*keyphrase*[~][label]`, so the keyphrase stays copyable without
+link navigation, and keep every definition at the top of its file, so each
+document's relationships are visible without searching its prose. The
+*documentation lint skill*[~][basinsync-doc-lint/SKILL] gives the exact rules (link forms,
+definitions, label names, targets, retired terms, and object-key patterns), and
+its linter checks them; run it after editing. When a concept is removed, add
+its words to the skill's retired-terms table.
 
 Link introduced domain terms wherever they occur in prose, including lowercase,
-plural, and synonymous forms, using the corresponding glossary entry. During
-audits, check for missing term links as well as broken links; omit self-links in
-the defining entry and links inside code.
-
-For tutorial links, use the full tutorial folder path from `docs/` as the
-reference label (including every nested height/name pair), targeting its `README.md`. Otherwise, name local labels after the destination
-filename without its extension, preserving case (e.g. `[server]: <../server.md>`).
-Verify this correspondence during audits; external references may use descriptive names.
-
-Avoid inline links and bare/autolink URLs in prose, including tables and lists.
-Keep literal links inside code examples unchanged. Check that reference labels
-resolve and local paths match the target filename's casing when editing links.
+plural, and synonymous forms, using the corresponding glossary entry; omit
+self-links in the defining entry. The linter cannot judge this, so check it
+when editing.
 
 Keep `docs/` sufficient for a clean-room rebuild: describe requirements,
 interfaces, and formats, not this repository's source layout, vendored
 dependencies, or test harness. Put repository-specific notes in the sibling
 `.docs/` directory, which may link into `docs/` but never the reverse.
+External links may point only to genuinely independent resources; do not
+replace a repository-code link with a hosted URL to the same implementation.
+Use small code blocks when needed to convey prompted requirements or
+established clarifications. Self-contained means a seasoned developer can fill
+in the gaps without project source, not that every implementation step or test
+must be documented.
 
-Keep all documentation standalone within `docs/`. Local links and embedded assets
-must resolve inside this directory. External links may use only HTTP(S) URLs to
-genuinely independent resources; do not replace a repository-code link with a
-hosted URL to the same implementation. Use small code blocks when needed to convey
-prompted requirements or established clarifications. Self-contained means a
-seasoned developer can fill in the gaps without project source, not that every
-implementation step or test must be documented.
-
-Keep object-key layouts in the *object-key reference*[~][object-keys]; link there
-rather than duplicating patterns across pages.
+Keep object-key layouts in the *object-key reference*[~][object-keys]; other
+pages link there and quote at most a prefix of a layout.
 
 Tutorial and command requirements belong in these docs. Implementations should
 follow them.
-During link audits, verify that copying `docs/` alone
-preserves every local reference and the information needed to follow a tutorial.

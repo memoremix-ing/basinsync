@@ -1,0 +1,4 @@
+interface:
+  display_name: "Documentation lint"
+  short_description: "Lint basinsync reference links, labels, retired terms, and key patterns"
+  default_prompt: "Use $basinsync-doc-lint to check documentation links and terminology."

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {ListObjectsV2Command} from "@aws-sdk/client-s3";
 import {within,fixture,eventually} from "./analogue-fixture";
 import {commit,form,epilogueStatus,reserveHeap,parseResponse,type HeapResponse} from "./client";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
+import { committedObjects } from "./listing";
 
 delete Bun.env.BASINSYNC_LOG_FORMAT; // Exercise the server default independently of the invoking shell.
 const f=await fixture("observability");
@@ -53,7 +53,7 @@ try {
   assert(value(sampled,"basinsync_background_sample_timestamp_seconds")>0);
   const initialAge=value(sampled,"basinsync_background_oldest_age_seconds",{space:"userspace",queue:"sweeping"});
   await eventually(()=>scrape(app.url),text=>value(text,"basinsync_background_oldest_age_seconds",{space:"userspace",queue:"sweeping"})>initialAge);
-  assert.equal((await f.s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.timeline}))).KeyCount,1,"sampling must not advance durable state");
+  assert.equal((await committedObjects(f.s3,bucket,objectKeys.timeline)).length,1,"sampling must not advance durable state");
   const token=new TextEncoder().encode("secret-access-token"),reserved=await parseResponse<HeapResponse>(await reserveHeap(app.url,"observed-a",1n,[{auth:[0,0,token],length:0,edges:[],context}]));
   assert(reserved.results?.[0].actions.write);
   for(let i=0;i<16;i++)assert.equal((await fetch(`${app.url}/unknown-${i}?credential=private-query-value`,{headers:{authorization:"Bearer private-auth-value"}})).status,404);

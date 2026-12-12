@@ -1,3 +1,4 @@
+[basinsync-cleanrooms]: <https://github.com/memoremix-ing/basinsync-cleanrooms>
 [development]: <development.md>
 [epilogue-compaction]: <../docs/glossary/epilogue-compaction.md>
 [promotion-sign]: <../docs/glossary/promotion-sign.md>
@@ -112,5 +113,4 @@ republished such an entry first. Docs round 33 removed sentinels, and with them
 the empty-reference ETag, so an entry is published once its bytes are there.
 
 The rooms' own proofs and specs are on their branches of the private
-[basinsync-cleanrooms](https://github.com/memoremix-ing/basinsync-cleanrooms)
-repository.
+*basinsync-cleanrooms*[~][basinsync-cleanrooms] repository.

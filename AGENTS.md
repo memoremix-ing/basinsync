@@ -18,11 +18,12 @@ Keep the test suites tight, focused, and durable; the reasons are in
   frame counts, initial counter bytes, or log shapes.
 - Prefer a few property-based invariants (round-trips, replay at every prefix,
   recovery equal to genesis replay, atomic rejection) over many examples, but
-  keep tests written for specific regressions.
-- Keep codec vectors and key prefixes in shared tables that the Rust and
-  TypeScript tests both read; each must accept and reject exactly those cases.
-- Never count or fetch listed objects while uploads may be in flight: VersityGW
-  lists incomplete PUTs. List completed keys, poll, or stop the server first.
-- Keep prototype experiments out of the default suite.
-- Don't weaken properties for speed; `PROPTEST_CASES` deepens a run.
-- Show that a new test fails when the behavior it guards breaks.
+  keep tests written for specific regressions. Don't weaken properties for
+  speed.
+- With each new test, add a mutant to `tests/mutants.json`;
+  `scripts/mutants.py` shows the test fails when the behavior it guards breaks.
+- `scripts/lint_tests.py` checks the rest: both the Rust and TypeScript tests
+  read every shared table in `tests/vectors/`, only `tests/clients/listing.ts`
+  LISTs (VersityGW lists incomplete PUTs), proptest case counts honor
+  `PROPTEST_CASES`, and every client script is a registered suite, a module,
+  a benchmark, or a named tool, keeping experiments out of the default suite.

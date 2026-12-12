@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {DeleteObjectCommand,GetObjectCommand,HeadObjectCommand,ListObjectsV2Command,PutObjectCommand} from "@aws-sdk/client-s3";
+import {DeleteObjectCommand,GetObjectCommand,HeadObjectCommand,PutObjectCommand} from "@aws-sdk/client-s3";
 import {fixture} from "./analogue-fixture";
 import {commit} from "./client";
 import {key} from "./timeline";

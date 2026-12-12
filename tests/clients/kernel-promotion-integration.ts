@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {GetObjectCommand,HeadObjectCommand,ListObjectsV2Command,DeleteObjectCommand,PutObjectCommand} from "@aws-sdk/client-s3";
+import {GetObjectCommand,HeadObjectCommand,DeleteObjectCommand,PutObjectCommand} from "@aws-sdk/client-s3";
 import {within,fixture,eventually} from "./analogue-fixture";
 import {commit,epilogueStatus,sha384} from "./client";
 import {toObject} from "./flexbuffer";
@@ -9,7 +9,7 @@ import {fromKey,key as timelineKey} from "./timeline";
 import {eventTuples} from "./events";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
-import { committedKeys } from "./listing";
+import { committedKeys, committedObjects } from "./listing";
 const f=await fixture("kernel-promotion");
 type Node={id:string;revision:string;length:number;sha384:string};
 type Graph={milestone:string;databases:Record<string,Node>};
@@ -95,7 +95,7 @@ try{
     const app=await f.server(bucket,{BASINSYNC_BACKUP_INTERVAL_MS:"30"},proxy);assert.equal((await commit(app.url,"sign-fault",new Uint8Array([5]),0n)).status,201);await within(attempt.promise,"attempt");await f.stop(app.process);
     const before=copies;confirm=true;const restarted=await f.server(bucket,{BASINSYNC_BACKUP_INTERVAL_MS:"30"},proxy);const unconfirmed=signReads;await eventually(async()=>signReads,n=>n>unconfirmed);await Bun.sleep(300);await f.stop(restarted.process);assert.equal(copies,before);
     const remaining=signReads;const settled=await f.server(bucket,{BASINSYNC_BACKUP_INTERVAL_MS:"30"},proxy);await Bun.sleep(120);await f.stop(settled.process);assert.equal(signReads,remaining,"confirmed task removal survives replay");
-    const roots=await f.s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.basinEpilogue}));assert.equal(roots.Contents!.filter(o=>o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`)).length,1,"promotion must not recursively schedule backups");
+    const roots=await committedObjects(f.s3,bucket,objectKeys.basinEpilogue);assert.equal(roots.filter(o=>o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`)).length,1,"promotion must not recursively schedule backups");
   }
   // Restart can recover an old pending root after its source event is evicted.
   // The docs bound the root cache without promising hits, so GETs of fresh roots go unchecked.
@@ -115,7 +115,7 @@ try{
     const second=await eventually(()=>f.s3.send(new GetObjectCommand({Bucket:bucket,Key:secondMarker})),Boolean);
     const secondGraph=toObject(message(await second.Body!.transformToByteArray())) as Graph;
     await f.stop(app.process);assert(BigInt(secondGraph.milestone)>=source);
-    for(const object of (await f.s3.send(new ListObjectsV2Command({Bucket:bucket,Prefix:objectKeys.timeline}))).Contents!)
+    for(const object of (await committedObjects(f.s3,bucket,objectKeys.timeline)))
       if(fromKey(object.Key!)<=BigInt(secondGraph.milestone))await f.s3.send(new DeleteObjectCommand({Bucket:bucket,Key:object.Key!}));
     assert.equal(await exists(bucket,timelineKey(source)),null);
     const stored=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:marker})),body=await stored.Body!.transformToByteArray(),metadata=stored.Metadata!;
