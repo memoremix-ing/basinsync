@@ -151,7 +151,6 @@ fn handle(req: &Map<String, Value>) -> Result<Outcome, String> {
             "kernelHeap": keys::KERNEL_HEAP,
             "userHeap": keys::USER_HEAP,
             "userFlows": keys::USER_FLOWS,
-            "emptySentinel": keys::EMPTY_SENTINEL,
         })),
         _ => Ok(Outcome::Unsupported),
     }
@@ -202,7 +201,7 @@ mod tests {
             r(r#"{"op":"envbuf.decode","wire":[101,110,86,163,1,0,0,0,7,238,238,238,238,238,238,238,1,0,0,0,163,118,78,69]}"#),
             r#"{"ok":{"content":[7],"format":5}}"#
         );
-        assert!(r(r#"{"op":"keys.prefixes"}"#).contains(r#""emptySentinel":"kernelspace/sentinel/empty""#));
+        assert!(r(r#"{"op":"keys.prefixes"}"#).contains(r#""userFlows":"userspace/flows/""#));
     }
 
     #[test]

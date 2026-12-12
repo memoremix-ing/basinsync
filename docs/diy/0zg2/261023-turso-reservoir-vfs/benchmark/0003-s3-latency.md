@@ -5,7 +5,6 @@
 [diy/0zg2/261023-turso-reservoir-vfs]: <../README.md>
 [flow]: <../../../../glossary/flow.md>
 [physical-frame]: <../../../../glossary/physical-frame.md>
-[timeline]: <../../../../glossary/timeline.md>
 [turso]: <../../../../glossary/turso.md>
 [virtual-file-system]: <../../../../glossary/virtual-file-system.md>
 [z-set]: <../../../../glossary/z-set.md>

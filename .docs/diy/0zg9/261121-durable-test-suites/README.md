@@ -33,8 +33,8 @@ atomic rejection survived with mechanical edits. So:
   *Timeline*[~][timeline] keys, *FlexBuffers*[~][flexbuffers] extensions,
   *EnvBuf*[~][envbuf] frames, *Flow*[~][flow] IDs, and object-key prefixes.
   Each implementation must accept and reject exactly the shared cases.
-- State repeated examples as properties. Trailing retry *margins*[~][margin]
-  never change an entry's coordinate bytes, digest, ranges, CRC32C, or recovery.
+- State repeated examples as properties. Trailing *margins*[~][margin] never
+  change an entry's coordinate bytes, digest, ranges, CRC32C, or recovery.
 - Assert contracts, not incidental structure such as frame counts or initial
   counter bytes.
 - Never count or fetch listed objects while uploads may be in flight: VersityGW

@@ -513,12 +513,6 @@ async fn shutdown_signal() -> std::io::Result<()> {
 async fn main() -> Result<()> {
     let metrics = obs::init()?;
     s3::set_retries(0);
-    basinsync::sequence::set_margin_retry_limit(
-        env::var("BASINSYNC_MARGIN_RETRY_LIMIT")
-            .unwrap_or_else(|_| "15".into())
-            .parse()
-            .context("BASINSYNC_MARGIN_RETRY_LIMIT")?,
-    );
     basinsync::object_read::set_read_retry_limit(
         env::var("BASINSYNC_READ_RETRY_LIMIT")
             .unwrap_or_else(|_| "3".into())

@@ -6,8 +6,8 @@ import {spawn} from "bun";
 import {S3Client,CreateBucketCommand,ListBucketsCommand,PutObjectCommand,HeadObjectCommand} from "@aws-sdk/client-s3";
 import {s3Fixture} from "./s3-fixture";
 import {key} from "./timeline";
-import {all,wrap,concat,MARGIN} from "./envbuf";
-import {deltasAt,coordinateLength,trimRetryMargins,entryDigest,type WalDelta} from "./events";
+import {all,wrap} from "./envbuf";
+import {deltasAt,coordinateLength,trimMargins,entryDigest,type WalDelta} from "./events";
 import {ingestWal} from "./wal";
 import {encode as lex} from "./lexidecimal";
 import {encode as flexEncode} from "./flexbuffer";
@@ -60,7 +60,7 @@ export async function fixture(label="analogue"){
     const images:Record<string,Uint8Array>={};let coordinate=0,crc32c=0;
     for(const event of events){
       for(const [id,raw] of Object.entries(deltasAt(event).turso)){const delta=raw as WalDelta;images[id]=ingestWal(images[id]??delta.logical.base!,delta.physical.segments);}
-      coordinate+=coordinateLength(event);crc32c=crcAppend(crc32c,trimRetryMargins(event));
+      coordinate+=coordinateLength(event);crc32c=crcAppend(crc32c,trimMargins(event));
     }
     const databases:Record<string,{id:string;revision:string;length:number;sha384:string}>={};
     for(const [name,image] of Object.entries(images)){
@@ -70,7 +70,7 @@ export async function fixture(label="analogue"){
     assert.deepEqual(Object.keys(databases).sort(),["default.turso","kernel.turso"]);
     const graph={version:deltasAt(events.at(-1)!).turso["default.turso"].version,milestone:String(events.length),coordinate:String(coordinate),crc32c:crcHex(crc32c),parent:entryDigest(events.at(-1)!),databases};
     const blob=new Uint8Array(flexEncode(graph)),Key=`${objectKeys.basinEpilogue}${lex(-1n)}`;
-    await s3.send(new PutObjectCommand({Bucket,Key,Body:concat([wrap(blob,0),wrap(new Uint8Array(8),MARGIN)]),Metadata:{milestone:graph.milestone,coordinate:graph.coordinate,crc32c:graph.crc32c,"event-sha384":graph.parent,sha384:sha384(blob),"turso-version":graph.version}}));
+    await s3.send(new PutObjectCommand({Bucket,Key,Body:wrap(blob,0),Metadata:{milestone:graph.milestone,coordinate:graph.coordinate,crc32c:graph.crc32c,"event-sha384":graph.parent,sha384:sha384(blob),"turso-version":graph.version}}));
     return s3.send(new HeadObjectCommand({Bucket,Key}));
   }
   async function close(){for(const child of children.reverse()){if(child.exitCode===null){child.kill("SIGKILL");await child.exited;}}for(const relay of relays)await relay.stop(true);s3.destroy();}

@@ -366,7 +366,7 @@ pub fn coordinate_length(bytes: &[u8]) -> Result<usize> {
 }
 
 /// Strip the separate storage suffix by borrowing the unchanged event envelope.
-pub fn trim_retry_margins(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+pub fn trim_margins(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     Ok(std::borrow::Cow::Borrowed(&bytes[..envelope(bytes)?.end]))
 }
 
@@ -498,9 +498,7 @@ impl FlowChunks {
                 .unwrap_or_default(),
         )?;
         crate::envbuf::append(&mut self.bytes, &content, crate::envbuf::FLEXBUFFERS)?;
-        let mut bytes = crate::envbuf::finish_nested(self.bytes)?;
-        crate::envbuf::append_counter_margin(&mut bytes, 0)?;
-        Ok(bytes)
+        crate::envbuf::finish_nested(self.bytes)
     }
 }
 
@@ -578,7 +576,7 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
     let last = envelopes.last().unwrap();
     ensure!(
         last.end == bytes.len(),
-        "retry margin must be outside event envelope"
+        "margins must be outside the event envelope"
     );
     let manifest = tuple(last.content)?;
     ensure!(
@@ -873,12 +871,9 @@ mod envelope_tests {
         assert_eq!(manifest_range(&old)?, None);
         let bytes = chunks.finish(delta)?;
         let frames = frames(&bytes)?;
-        // Published feeds end with a retry margin; the manifest is the last frame before it.
-        assert_eq!(frames.last().unwrap().format, crate::envbuf::MARGIN);
-        let last = frames
-            .iter()
-            .rfind(|f| f.format != crate::envbuf::MARGIN)
-            .unwrap();
+        // Published events end with their manifest, without a trailing margin.
+        let last = frames.last().unwrap();
+        assert_ne!(last.format, crate::envbuf::MARGIN);
         assert_eq!(manifest_range(&bytes)?, Some(last.start..last.end));
         let headers = crate::timeline::entry_headers(&bytes, 0)?;
         assert_eq!(headers["if-none-match"], "*");
@@ -890,10 +885,6 @@ mod envelope_tests {
             frames
                 .iter()
                 .all(|frame| (frame.end - frame.start).is_multiple_of(8))
-        );
-        assert_eq!(
-            crate::envbuf::before(&bytes, bytes.len())?.format,
-            crate::envbuf::MARGIN
         );
         assert_eq!(blob_ranges(&bytes)?, locations.clone());
         for location in locations {

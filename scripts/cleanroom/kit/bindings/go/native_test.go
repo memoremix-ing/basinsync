@@ -12,26 +12,20 @@ func TestMarginsFeedsEnvelopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	feed := append(append([]byte{}, msg...), EnvbufCounterMargin(41)...)
+	feed := append(append([]byte{}, msg...), EnvbufEmptyMargin()...)
 	if c, err := EnvbufValidateFeed(feed); err != nil || c != 2 {
 		t.Fatal(c, err)
 	}
 	if l, _ := EnvbufMarginFreeLen(feed); l != uint64(len(msg)) {
 		t.Fatal(l)
 	}
-	if v, err := EnvbufBumpCounterMargin(feed); err != nil || v != 42 {
-		t.Fatal(v, err)
-	}
 	last, err := EnvbufParseEndingAt(feed, uint64(len(feed)))
-	if err != nil || last.Offset != uint64(len(msg)) || last.Format != 6 || last.MessageLen != 8 {
+	if err != nil || last.Offset != uint64(len(msg)) || last.Format != 6 || last.MessageLen != 0 {
 		t.Fatal(last, err)
 	}
 	first, _ := EnvbufParseAt(feed, 0)
 	if !bytes.Equal(first.Message(feed), []byte{7}) {
 		t.Fatal(first)
-	}
-	if _, err := EnvbufStandaloneMargin(8); err == nil {
-		t.Fatal("margin 8 accepted")
 	}
 	if _, err := EnvbufValidateFeed([]byte{1, 2, 3}); err == nil {
 		t.Fatal("junk feed accepted")
@@ -62,7 +56,7 @@ func TestExtensionsJSON0Keys(t *testing.T) {
 	if s, _ := Json0Encode(KindText, []byte("0x")); s != "00x" {
 		t.Fatal(s)
 	}
-	if got := string(Call([]byte(`{"op":"keys.marginProbe","counter":3}`))); got != `{"ok":"kernelspace/sentinel/margin/3"}` {
+	if got := string(Call([]byte(`{"op":"keys.basinCommitMarker","viewpoint":"1"}`))); !strings.HasPrefix(got, `{"ok":"kernelspace/basin/epilogue/`) {
 		t.Fatal(got)
 	}
 }

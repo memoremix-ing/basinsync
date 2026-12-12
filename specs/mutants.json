@@ -1,22 +1,14 @@
 {
   "epilogue": [
-    ["acks despite the empty ETag", "if (etag == EMPTY) all {", "if (false) all {"],
-    ["creates over an existing entry", "if (store.get(w.vp).kind == \"absent\") all {", "if (w.vp >= 0) all {"],
-    ["replaces without If-Match", "if (o.kind != \"absent\" and o.etag == EMPTY) all {", "if (o.kind != \"absent\") all {"],
-    ["counts sentinels as published", "o.kind == \"data\" or o.kind == \"tombstone\"", "o.kind != \"absent\""],
-    ["compacts out of order", "VIEWPOINTS.forall(v => v < vp implies store.get(v).kind == \"tombstone\"),", "true,"],
-    ["compacts the latest marker", "VIEWPOINTS.exists(v => v > vp and store.get(v).kind == \"data\" and store.get(v).etag != EMPTY),", "true,"],
-    ["overwrites published entries with sentinels", "store.get(vp).kind == \"absent\",", "true,"],
+    ["creates over an existing entry", "if (bucket.get(w.vp).kind == \"absent\") all {", "if (w.vp >= 0) all {"],
+    ["answers 201 after 412", "lost(s),\n        events' = events.union(Set(\"raceLost\")),", "accepted(s, w),\n        events' = events.union(Set(\"raceLost\")),"],
+    ["counts tombstones as unpublished", "e.kind == \"data\" or e.kind == \"tombstone\"", "e.kind == \"data\"", "internal"],
+    ["compacts out of order", "VIEWPOINTS.forall(v => v < vp implies bucket.get(v).kind == \"tombstone\"),", "true,"],
+    ["compacts the latest marker", "VIEWPOINTS.exists(v => v > vp and bucket.get(v).kind == \"data\"),", "true,"],
     ["writes at the requested Viewpoint", "} else if (vp != expected.get(s)) all {", "} else if (vp < expected.get(s)) all {"],
-    ["materializes publications in progress", "if (t > 0 and store.get(t - 1).kind == \"data\" and store.get(t - 1).etag == EMPTY) all {", "if (false) all {"],
-    ["republishes without If-Match", "if (o.etag == EMPTY and o.kind != \"absent\") all {\n        val stored", "if (o.kind != \"absent\") all {\n        val stored"],
-    ["materializes an entry it gave up on", "recovered.union(VIEWPOINTS.filter(v => v < w.vp and stored", "recovered.union(VIEWPOINTS.filter(v => v <= w.vp and stored", "internal"],
     ["recovers at zero", "up' = up.set(s, true), expected' = expected.set(s, t),", "up' = up.set(s, true), expected' = expected.set(s, 0),", "trace"],
     ["advances on 409", "reply' = { server: s, status: 409, viewpoint: expected.get(s) }, write' = write,", "reply' = { server: s, status: 409, viewpoint: expected.get(s) + 1 }, write' = write,", "trace"],
-    ["loser keeps running", "up' = up.set(s, false),\n    expected' = expected.set(s, 0),\n    reply'", "up' = up,\n    expected' = expected,\n    reply'", "trace"],
-    ["takes over entries it never gave up on", "o.etag == EMPTY and abandoned.contains((s, w.vp))", "o.etag == EMPTY", "trace"],
-    ["retries past the limit", "if (etag == EMPTY and w.tries == RETRY_LIMIT) all {", "if (false) all {", "trace"],
-    ["stops when republication gives up", "up' = up.set(s, true), expected' = expected.set(s, w.vp),", "up' = up, expected' = expected,", "trace"]
+    ["loser keeps running", "up' = up.set(s, false),\n    expected' = expected.set(s, 0),\n    reply'", "up' = up,\n    expected' = expected,\n    reply'", "trace"]
   ],
   "timeline": [
     ["publishes over an event", "if (not(isEvent(timeline, b.milestone))) all {", "if (b.milestone > 0) all {"],

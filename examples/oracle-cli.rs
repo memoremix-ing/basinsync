@@ -110,7 +110,6 @@ fn answer(request: &Value) -> Result<Value> {
                 "kernelHeap": basinsync::kernel::YOUNG.trim_end_matches("young/"),
                 "userHeap": basinsync::heap::YOUNG.trim_end_matches("young/"),
                 "userFlows": &flows[..flows.find("x/").context("flow prefix")?],
-                "emptySentinel": basinsync::sequence::REFERENCE_KEY,
             })
         }
         _ => return Ok(json!({"unsupported": true})),

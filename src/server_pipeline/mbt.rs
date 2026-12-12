@@ -77,8 +77,8 @@ enum Release {
     Reads,
     /// Fail the next read, a write's probe.
     FailProbe,
-    /// The rest of the write on this key: replacing a sentinel takes a HEAD
-    /// and a PUT with `If-Match`, which fails if `fail` says whether it lands.
+    /// The rest of the write on this key, failing if `fail` says whether it
+    /// lands.
     Writing {
         key: String,
         fail: Option<bool>,
@@ -300,7 +300,6 @@ struct Stored {
 struct Layout {
     events: BTreeMap<u64, Stored>,
     digests: BTreeMap<String, u64>,
-    sentinels: BTreeSet<u64>,
 }
 
 impl Layout {
@@ -308,17 +307,12 @@ impl Layout {
         let mut layout = Self {
             events: BTreeMap::new(),
             digests: BTreeMap::new(),
-            sentinels: BTreeSet::new(),
         };
         for (key, object) in store.objects.range(timeline::PREFIX.to_owned()..) {
             if !key.starts_with(timeline::PREFIX) {
                 break;
             }
             let milestone = u64::try_from(&timeline::from_key(key)?)?;
-            if object.bytes.is_empty() {
-                layout.sentinels.insert(milestone);
-                continue;
-            }
             let (class, commits, parent) = classify(&object.bytes)?;
             layout
                 .digests
@@ -334,10 +328,6 @@ impl Layout {
         Ok(layout)
     }
 
-    fn tail(&self) -> u64 {
-        self.events.keys().next_back().copied().unwrap_or(0)
-    }
-
     /// The spec's Milestone for the server's `m`: events through `m` that the
     /// spec sees.
     fn spec(&self, m: u64) -> i64 {
@@ -345,12 +335,6 @@ impl Layout {
             .range(..=m)
             .filter(|(_, e)| e.class != Class::Reservation)
             .count() as i64
-    }
-
-    /// The server's Milestone past its tail for the spec's `m` past its tail.
-    fn beyond(&self, m: i64) -> Result<u64> {
-        let tail = self.tail();
-        Ok(tail + u64::try_from(m - self.spec(tail))?)
     }
 
     /// The commits of the event a digest names, looking through reservations.
@@ -483,7 +467,7 @@ impl PipelineDriver {
         while !recovery.is_finished() {
             while let Ok(held) = server.gate.try_recv() {
                 ensure!(is_read(&held), "{s} wrote {} while recovering", held.key);
-                held.serve(false);
+                held.serve();
             }
             ensure!(Instant::now() < deadline, "{s} did not recover");
             std::thread::sleep(Duration::from_millis(1));
@@ -553,22 +537,22 @@ impl PipelineDriver {
                     continue;
                 }
                 if (basin && is_read(&held)) || is_reservation(&held) {
-                    held.serve(false);
+                    held.serve();
                     continue;
                 }
                 match &release {
                     Release::Reads | Release::Pass if is_read(&held) => {
-                        held.serve(false);
+                        held.serve();
                     }
                     Release::FailProbe if is_read(&held) => {
                         held.fail(false);
                     }
                     Release::Pass | Release::Anchor if basin => {
-                        held.serve(false);
+                        held.serve();
                     }
                     Release::Writing { key, fail } if held.key == *key => match (held.kind, fail) {
                         (Kind::Head, _) | (Kind::PutMatch, None) => {
-                            held.serve(false);
+                            held.serve();
                         }
                         (Kind::PutMatch, Some(written)) => {
                             held.fail(*written);
@@ -702,26 +686,15 @@ impl PipelineDriver {
     fn publish(&mut self, s: &str) -> Result {
         let put = self.take_put(s)?;
         let key = put.key.clone();
-        put.serve(false);
+        put.serve();
         self.settle(s, Release::Writing { key, fail: None })
     }
 
-    /// The PUT that would store the event fails: over a sentinel, the one that
-    /// replaces it.
+    /// The PUT that would store the event fails.
     fn publish_fail(&mut self, s: &str, written: bool) -> Result {
         let put = self.take_put(s)?;
         let key = put.key.clone();
-        let sentinel = self
-            .fake
-            .store()
-            .objects
-            .get(&key)
-            .is_some_and(|object| object.bytes.is_empty());
-        if sentinel {
-            put.serve(false);
-        } else {
-            put.fail(written);
-        }
+        put.fail(written);
         let fail = Some(written);
         self.settle(s, Release::Writing { key, fail })
     }
@@ -758,7 +731,7 @@ impl PipelineDriver {
             let anchor = (0..server.held.len())
                 .find(|&i| !on_timeline(&server.held[i]))
                 .context("no anchor to publish")?;
-            server.held.remove(anchor).serve(false);
+            server.held.remove(anchor).serve();
             return self.settle(s, Release::Anchor);
         };
         for blob in batch {
@@ -769,13 +742,6 @@ impl PipelineDriver {
                 .map_err(|_| anyhow::anyhow!("{r} has no reply yet"))?;
             self.replies.insert(r, answer(reply)?);
         }
-        Ok(())
-    }
-
-    fn place_sentinel(&mut self, m: i64) -> Result {
-        let mut store = self.fake.store();
-        let m = Layout::read(&store)?.beyond(m)?;
-        store.place(timeline::key(&m.into())?, vec![]);
         Ok(())
     }
 }
@@ -823,7 +789,6 @@ impl Driver for PipelineDriver {
             crash(s: String) => self.crash(&s)?,
             restart(s: String) => self.restart(&s)?,
             backup(s: String) => self.backup(&s)?,
-            placeSentinel(m: i64) => self.place_sentinel(m)?,
         })
     }
 }
@@ -851,17 +816,6 @@ impl SpecState<PipelineDriver> for TimelineState {
                 parent: layout.parent(stored.parent.as_ref())?,
             };
             timeline.insert(layout.spec(m), event);
-        }
-        let tail = layout.tail();
-        for &m in &layout.sentinels {
-            ensure!(m > tail, "sentinel at {m} behind the tail {tail}");
-            let sentinel = Event {
-                kind: "sentinel".into(),
-                writer: String::new(),
-                commits: BTreeSet::new(),
-                parent: BTreeSet::new(),
-            };
-            timeline.insert(layout.spec(tail) + i64::try_from(m - tail)?, sentinel);
         }
         let mut anchors = BTreeSet::new();
         for (key, object) in store.objects.range(BASIN_PREFIX.to_owned()..) {

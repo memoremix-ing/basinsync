@@ -45,7 +45,7 @@ pub fn flow_promotion_key(
     event::valid_flow(flow)?;
     promotion_key(&flow_prefix(flow, revision), viewpoint)
 }
-/// A sign is a bucket-proven standalone margin envelope; confirmation also resolves ambiguous PUT replies.
+/// A sign is one empty margin envelope; confirmation also resolves ambiguous PUT replies.
 pub async fn confirm_promotion_sign(bucket: &Bucket, key: &str, upstream: &BigUint) -> Result<()> {
     ensure!(
         upstream > &BigUint::from(0u8),
@@ -56,7 +56,7 @@ pub async fn confirm_promotion_sign(bucket: &Bucket, key: &str, upstream: &BigUi
     }
     let mut headers = conditional_headers();
     headers.insert("x-amz-meta-upstream", upstream.to_string().parse()?);
-    let result = crate::sequence::put_margin(bucket, key, headers).await;
+    let result = crate::sequence::put_sign(bucket, key, headers).await;
     ensure!(
         promotion_sign_matches(bucket, key, upstream).await?,
         "PromotionSign not confirmed: {result:?}"
@@ -68,14 +68,8 @@ async fn promotion_sign_matches(bucket: &Bucket, key: &str, upstream: &BigUint) 
         .head_retrying(key)
         .await?;
     match status {
-        200 if head.content_length.is_some_and(|length| length < 16) => Ok(false),
+        200 if head.content_length == Some(0) => Err(crate::sequence::invalid_entry(bucket, key)),
         200 => {
-            if head.e_tag.as_deref().context("PromotionSign has no ETag")?
-                == crate::sequence::reference(bucket)?
-            {
-                crate::sequence::settle(bucket, key).await?;
-                return Ok(false);
-            }
             ensure!(
                 head.content_length
                     .is_some_and(|length| length >= 16 && length % 8 == 0),
@@ -134,17 +128,18 @@ async fn key_after(
         if object.size >= 16 {
             return Ok(Some((object.key.clone(), viewpoint)));
         }
-        if object.size > 0 {
-            let existing = crate::object_read::if_present(bucket)?
-                .get_retrying(&object.key)
-                .await?;
-            ensure!(
-                existing.status_code() == 200
-                    && existing.as_slice() == crate::sequence::tombstone(bucket)?,
-                "invalid Epilogue tombstone"
-            );
+        if object.size == 0 {
+            return Err(crate::sequence::invalid_entry(bucket, &object.key));
         }
-        // Sentinels and immutable tombstones are not recovery anchors.
+        let existing = crate::object_read::if_present(bucket)?
+            .get_retrying(&object.key)
+            .await?;
+        ensure!(
+            existing.status_code() == 200,
+            "Epilogue tombstone GET failed"
+        );
+        crate::sequence::check_short(bucket, &object.key, existing.as_slice())?;
+        // Immutable tombstones are not recovery anchors.
         after = Some(object.key.clone());
     }
 }
@@ -315,14 +310,6 @@ pub async fn checkpoint_before(
             after = Some(key);
             continue;
         }
-        // A marker in progress is no anchor yet: read it again once republished,
-        // or else try the next older one.
-        if head.e_tag == Some(crate::sequence::reference(bucket)?) {
-            if !crate::sequence::settle(bucket, &key).await? {
-                after = Some(key);
-            }
-            continue;
-        }
         let headers = head
             .metadata
             .context("missing backup metadata")?
@@ -351,7 +338,7 @@ pub async fn replicate(
         // Resolve conflicts and ambiguous replies by verifying the immutable object.
         result => {
             ensure!(
-                crate::sequence::settle(bucket, &key).await?,
+                crate::sequence::present(bucket, &key).await?,
                 "Flow replication failed: {result:?}"
             );
             let existing = crate::object_read::if_present(bucket)?
@@ -455,7 +442,6 @@ mod tests {
         assert_eq!(format!("{}old/", table["kernelHeap"]), crate::kernel::OLD);
         assert_eq!(format!("{}young/", table["userHeap"]), crate::heap::YOUNG);
         assert_eq!(format!("{}old/", table["userHeap"]), crate::heap::OLD);
-        assert_eq!(table["emptySentinel"], crate::sequence::REFERENCE_KEY);
         let revision = uuid::Uuid::nil();
         assert_eq!(
             flow_prefix("f", &revision),

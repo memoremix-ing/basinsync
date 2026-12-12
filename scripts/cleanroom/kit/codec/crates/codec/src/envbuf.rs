@@ -55,8 +55,8 @@ pub const NESTED_DESCRIPTOR: u8 = 0x83;
 pub const RAW_DESCRIPTOR: u8 = 0x03;
 /// Default margin descriptor (`0xc3`).
 pub const MARGIN_DESCRIPTOR: u8 = 0xc3;
-/// Every margin is 24 bytes with default alignment.
-pub const MARGIN_LEN: usize = 24;
+/// An empty margin (a PromotionSign) is 16 bytes with default alignment.
+pub const EMPTY_MARGIN_LEN: usize = 16;
 
 /// Whether this build reads and writes `format`. `001`, `010`, `011` are
 /// reserved and `111` (larger headers) is pending, so all four are refused.
@@ -400,46 +400,12 @@ pub fn messages(feed: &[u8]) -> Result<Vec<(u8, &[u8])>> {
     Ok(out)
 }
 
-/// A feed's default trailing counter margin: a 24-byte format-`110`
-/// envelope whose eight-byte message is `counter` as little-endian `u64`.
-pub fn counter_margin(counter: u64) -> [u8; MARGIN_LEN] {
-    let mut out = [0u8; MARGIN_LEN];
-    encode_into(format::MARGIN, DEFAULT_ALIGNMENT_POWER, &counter.to_le_bytes(), &mut out)
-        .expect("24 bytes");
+/// An empty margin: a 16-byte format-`110` envelope with no message. Each
+/// PromotionSign is exactly these bytes.
+pub fn empty_margin() -> [u8; EMPTY_MARGIN_LEN] {
+    let mut out = [0u8; EMPTY_MARGIN_LEN];
+    encode_into(format::MARGIN, DEFAULT_ALIGNMENT_POWER, &[], &mut out).expect("16 bytes");
     out
-}
-
-/// A standalone margin: a 24-byte envelope with one `u8` message, 1..=7.
-pub fn standalone_margin(counter: u8) -> Result<[u8; MARGIN_LEN]> {
-    if !(1..=7).contains(&counter) {
-        return Err(Error::OutOfRange);
-    }
-    let mut out = [0u8; MARGIN_LEN];
-    encode_into(format::MARGIN, DEFAULT_ALIGNMENT_POWER, &[counter], &mut out)?;
-    Ok(out)
-}
-
-/// Read the counter of a 24-byte counter margin envelope.
-pub fn counter_margin_value(wire: &[u8]) -> Result<u64> {
-    let env = decode_one(wire)?;
-    if !env.is_margin() || env.message_len != 8 || env.alignment_power != DEFAULT_ALIGNMENT_POWER {
-        return Err(Error::BadPrefix);
-    }
-    let m = env.message(wire);
-    Ok(u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]]))
-}
-
-/// Read the counter of a standalone margin (1..=7).
-pub fn standalone_margin_value(wire: &[u8]) -> Result<u8> {
-    let env = decode_one(wire)?;
-    if !env.is_margin() || env.message_len != 1 || env.alignment_power != DEFAULT_ALIGNMENT_POWER {
-        return Err(Error::BadPrefix);
-    }
-    let c = env.message(wire)[0];
-    if !(1..=7).contains(&c) {
-        return Err(Error::OutOfRange);
-    }
-    Ok(c)
 }
 
 /// Length of the feed without its trailing margins (the margin-free prefix
@@ -454,19 +420,6 @@ pub fn margin_free_len(feed: &[u8]) -> Result<usize> {
         end = env.offset;
     }
     Ok(end)
-}
-
-/// Increment a feed's trailing counter margin in place, returning the new
-/// counter. The counter never wraps.
-pub fn bump_counter_margin(feed: &mut [u8]) -> Result<u64> {
-    if feed.len() < MARGIN_LEN {
-        return Err(Error::Truncated);
-    }
-    let start = feed.len() - MARGIN_LEN;
-    let current = counter_margin_value(&feed[start..])?;
-    let next = current.checked_add(1).ok_or(Error::Overflow)?;
-    feed[start..].copy_from_slice(&counter_margin(next));
-    Ok(next)
 }
 
 /// Incremental feed builder.
@@ -507,17 +460,10 @@ impl FeedBuilder {
         self.push(format::NESTED, DEFAULT_ALIGNMENT_POWER, feed)
     }
 
-    /// Append a counter margin.
-    pub fn push_counter_margin(&mut self, counter: u64) -> Envelope {
-        let offset = self.buf.len();
-        self.buf.extend_from_slice(&counter_margin(counter));
-        Envelope {
-            offset,
-            len: MARGIN_LEN,
-            format: format::MARGIN,
-            alignment_power: DEFAULT_ALIGNMENT_POWER,
-            message_len: 8,
-        }
+    /// Append a margin with the default descriptor. Margins carry no data;
+    /// readers skip them whatever their message.
+    pub fn push_margin(&mut self, message: &[u8]) -> Result<Envelope> {
+        self.push(format::MARGIN, DEFAULT_ALIGNMENT_POWER, message)
     }
 
     /// Current length.
@@ -535,14 +481,8 @@ impl FeedBuilder {
         &self.buf
     }
 
-    /// Finish without a trailing margin.
+    /// Finish.
     pub fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-
-    /// Finish with the default trailing counter margin starting at zero.
-    pub fn finish_with_margin(mut self) -> Vec<u8> {
-        self.push_counter_margin(0);
         self.buf
     }
 }
@@ -573,33 +513,27 @@ mod tests {
 
     #[test]
     fn margins() {
-        let m = counter_margin(0);
-        assert_eq!(m.len(), 24);
-        assert_eq!(m[3], 0xc3);
-        assert_eq!(counter_margin_value(&m).unwrap(), 0);
-        let s = standalone_margin(7).unwrap();
-        assert_eq!(&s[..9], &[b'e', b'n', b'V', 0xc3, 1, 0, 0, 0, 7]);
-        assert_eq!(standalone_margin_value(&s).unwrap(), 7);
-        assert!(standalone_margin(0).is_err());
-        assert!(standalone_margin(8).is_err());
+        let m = empty_margin();
+        assert_eq!(&m[..8], &[b'e', b'n', b'V', 0xc3, 0, 0, 0, 0]);
+        let env = decode_one(&m).unwrap();
+        assert!(env.is_margin());
+        assert_eq!((env.len, env.message_len), (16, 0));
 
         let mut f = FeedBuilder::new();
         f.push_flexbuffers(b"hello").unwrap();
-        let mut feed = f.finish_with_margin();
+        f.push_margin(&[]).unwrap();
+        f.push_margin(&7u64.to_le_bytes()).unwrap();
+        let feed = f.into_bytes();
         assert_eq!(margin_free_len(&feed).unwrap(), 24);
-        assert_eq!(bump_counter_margin(&mut feed).unwrap(), 1);
-        assert_eq!(bump_counter_margin(&mut feed).unwrap(), 2);
         assert_eq!(messages(&feed).unwrap(), vec![(5, &b"hello"[..])]);
-        let n = feed.len();
-        feed[n - 24..].copy_from_slice(&counter_margin(u64::MAX));
-        assert_eq!(bump_counter_margin(&mut feed), Err(Error::Overflow));
+        assert_eq!(margin_free_len(&m).unwrap(), 0);
     }
 
     #[test]
     fn nested() {
         let mut inner = FeedBuilder::new();
         inner.push_flexbuffers(b"cmd").unwrap();
-        inner.push_counter_margin(3);
+        inner.push_margin(&[3]).unwrap();
         inner.push_flexbuffers(b"manifest").unwrap();
         let inner = inner.into_bytes();
         let outer = encode(format::NESTED, 3, &inner).unwrap();
@@ -668,7 +602,7 @@ mod tests {
         let mut f = FeedBuilder::new();
         f.push_raw(b"a").unwrap();
         f.push(format::FLEXBUFFERS, 4, b"0123456789abcdef0").unwrap();
-        f.push_counter_margin(9);
+        f.push_margin(&[9]).unwrap();
         let feed = f.into_bytes();
         let fwd: Vec<_> = envelopes(&feed).map(|e| e.unwrap()).collect();
         let mut rev: Vec<_> = envelopes_rev(&feed).map(|e| e.unwrap()).collect();

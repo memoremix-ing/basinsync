@@ -128,7 +128,7 @@ available prefix of stored *CommitMarker*[~][commit-marker]/*PromotionSign*[~][p
 pairs. *Markers*[~][commit-marker] must have reached their *Epilogues*[~][epilogue]
 from the *Basin*[~][basin] *Timeline*[~][timeline]; a *recovery anchor*[~][recovery-anchor] alone
 is insufficient. Compact up to, but not through, the retained *Viewpoint*[~][viewpoint].
-Replace compacted *markers*[~][commit-marker] with bucket-proven
+Replace compacted *markers*[~][commit-marker] with
 *tombstones*[~][tombstone],
 retaining their keys and metadata, and DELETE their
 *PromotionSigns*[~][promotion-sign]. A sign LISTer checks the corresponding

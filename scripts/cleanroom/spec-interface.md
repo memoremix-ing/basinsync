@@ -29,28 +29,20 @@ reports zero for its numbers.
 ## `epilogue`: one sequence of conditionally written objects
 
 Servers `"s1"`, `"s2"`; Viewpoints `0.to(2)`; bodies `"x"`, `"y"`. Both servers
-start running on an empty bucket. A PUT that stores an object may `collide`
-with the empty-reference ETag only if the margin counter it stores is below 2; a
-PUT that stores nothing has `collide` false. `BASINSYNC_MARGIN_RETRY_LIMIT` is 1.
-Each server writes one commit at a time.
+start running on an empty bucket, and no operator places objects in it. Each
+server writes one commit at a time.
 
 | Action | Step |
 | --- | --- |
 | `submit(s, vp, body, valid)` | a client commit arrives; `valid` is false when its content fails validation. Rejections reply in this step |
-| `putNew(s, collide)` | `PutObject` with `If-None-Match: *` |
-| `inspect(s)` | read the key after 412 |
-| `putOver(s, collide)` | `If-Match` on the sentinel's ETag, or on an entry in progress the server gave up republishing |
-| `rewrite(s, collide)` | the ETag postcondition failed: bump the margin and PUT with `If-Match` |
-| `crash(s)` | the process dies, serving or recovering |
-| `restart(s)` | it starts and recovers, or reads what it must republish first; it is up once it has recovered, or has given up republishing. Repeated after losing a republication |
-| `republish(s, collide)` | recovery republishes a publication in progress |
-| `placeSentinel(vp)` | an operator places a trailing sentinel |
+| `putNew(s)` | `PutObject` with `If-None-Match: *`, and its reply |
+| `crash(s)` | the process dies |
+| `restart(s)` | it starts, recovers, and is up |
 | `compact(vp)` | Epilogue compaction replaces a retired marker |
 
 ```quint
-var bucket: int -> { kind: str, body: str, pending: bool }
-  // kind "absent" | "sentinel" | "data" | "tombstone"; body "" unless data;
-  // pending: nonempty, with the empty-reference ETag
+var bucket: int -> { kind: str, body: str }
+  // kind "absent" | "data" | "tombstone"; body "" unless data
 var up: str -> bool
 var expected: str -> int          // the server's next Viewpoint
 var reply: { server: str, status: int, viewpoint: int }
@@ -81,13 +73,12 @@ running on an empty Timeline.
 | `catchUp(s)` | ingest the next event |
 | `crash(s)`, `restart(s)` | the process dies; it starts, recovers, and repairs missing anchors |
 | `backup(s)` | only while none of the server's own backups is in its pipeline: publish every missing anchor of a backup event in the server's applied prefix; then, whenever activity still passes the latest anchor it knows, it must pin its applied Milestone and queue the backup's event, probing first where required |
-| `placeSentinel(m)` | an operator places a trailing sentinel |
 
 ```quint
 var timeline: int -> { kind: str, writer: str,
   commits: Set[{ req: str, flow: str, viewpoint: int }],
   parent: Set[{ req: str, flow: str, viewpoint: int }] }
-  // partial: only Milestones holding an object. kind "event" | "backup" | "sentinel".
+  // partial: only Milestones holding an object. kind "event" | "backup".
   // parent: the commits of the event whose digest this one names as its
   // predecessor, empty for none
 var up: str -> bool

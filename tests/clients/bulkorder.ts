@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { all, before, concat, wrap, nestedMessage, NESTED, MARGIN } from "./envbuf";
 import { encode, toReference, VT_VECTOR_UINT } from "./flexbuffer";
 import { encode as lex, decode as unlex } from "./lexidecimal";
-import {coordinateLength,trimRetryMargins,eventEnvelope} from "./events";
+import {coordinateLength,trimMargins,eventEnvelope} from "./events";
 import { objectKeys } from "./object-keys";
-export {coordinateLength,trimRetryMargins} from "./events";
+export {coordinateLength,trimMargins} from "./events";
 
 export const bulkmanifestPath="sts/0/databasin/bulkmanifest";
 export type BulkIndex={lowest:bigint;ends:number[];coordinate:bigint};
@@ -19,9 +19,9 @@ export function fromKey(keyText:string):{lowest:bigint;highest:bigint;start:numb
 export function encodeBulkOrder(lowest:bigint,events:Uint8Array[]):Uint8Array {
   assert(lowest>0n&&events.length>0);const ends:number[]=[];
   const coordinate=eventCoordinate(events[0])??0n;let end=0;const trimmed:Uint8Array[]=[];
-  for(const event of events){eventEnvelope(event);const at=eventCoordinate(event);if(at!==undefined)assert.equal(at,coordinate+BigInt(end));assert(end%(2**(event[3]&31))===0,"event alignment incompatible with BulkOrder boundary");const bytes=trimRetryMargins(event);trimmed.push(bytes);end+=bytes.length;ends.push(end);}
+  for(const event of events){eventEnvelope(event);const at=eventCoordinate(event);if(at!==undefined)assert.equal(at,coordinate+BigInt(end));assert(end%(2**(event[3]&31))===0,"event alignment incompatible with BulkOrder boundary");const bytes=trimMargins(event);trimmed.push(bytes);end+=bytes.length;ends.push(end);}
   const footer=wrap(encode([Symbol.species,"sync.memoremix.com",bulkmanifestPath,{lowest,ends,coordinate}]));
-  return concat([...trimmed,footer,wrap(new Uint8Array(8),MARGIN)]);
+  return concat([...trimmed,footer]);
 }
 export function decodeBulkOrder(bytes:Uint8Array):{index:BulkIndex;events:Uint8Array[];range:{start:number;end:number}} {
   const frames=all(bytes),readable=frames.filter(e=>e.format!==MARGIN),footer=readable.pop()!;
@@ -35,7 +35,7 @@ export function decodeBulkOrder(bytes:Uint8Array):{index:BulkIndex;events:Uint8A
   index.ends.forEach(end=>{assert(Number.isSafeInteger(end)&&end%8===0&&end>previous);previous=end;});
   assert.equal(index.ends.at(-1),footer.start);assert.equal(readable.length,index.ends.length);
   const events=readable.map((frame,i)=>{assert.equal(frame.format,NESTED);assert.equal(frame.start,boundary(index,i));assert.equal(frame.end,index.ends[i]);return bytes.subarray(frame.start,frame.end);});
-  events.forEach((event,i)=>{const at=eventCoordinate(event);if(at!==undefined)assert.equal(at,index.coordinate+BigInt(boundary(index,i)));assert.equal(coordinateLength(event),event.length,"archived event must have no retry margin");});
+  events.forEach((event,i)=>{const at=eventCoordinate(event);if(at!==undefined)assert.equal(at,index.coordinate+BigInt(boundary(index,i)));assert.equal(coordinateLength(event),event.length,"archived events carry no trailing margin");});
   assert(frames.slice(readable.length+1).every(frame=>frame.format===MARGIN));
   assert.equal(before(bytes,footer.end).format,5);
   return {index,events,range:{start:footer.start,end:footer.end}};

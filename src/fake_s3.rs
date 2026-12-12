@@ -3,8 +3,7 @@
 //! server, share one store, and a gate holds every object request on keys under
 //! the given prefixes until the test releases it. Writes and conditions follow
 //! S3: a PUT honours `If-None-Match: *` and `If-Match`, reads honour `If-Match`
-//! and `If-None-Match`, zero bytes take the empty MD5 ETag, and a released PUT
-//! may `collide` to take it too.
+//! and `If-None-Match`, and zero bytes take the empty MD5 ETag.
 //!
 //! The library's sequence-writer driver and the server's pipeline driver both
 //! include this file.
@@ -37,9 +36,7 @@ pub enum Kind {
 }
 
 enum Verdict {
-    Serve {
-        collide: bool,
-    },
+    Serve,
     /// Answer 500; a PUT first stores its bytes if `store` and its condition holds.
     Fail {
         store: bool,
@@ -56,9 +53,9 @@ pub struct Held {
 }
 
 impl Held {
-    /// Serve the request; a stored object takes the empty ETag if `collide`.
-    pub fn serve(self, collide: bool) -> bool {
-        self.release.send(Verdict::Serve { collide }).is_ok()
+    /// Serve the request.
+    pub fn serve(self) -> bool {
+        self.release.send(Verdict::Serve).is_ok()
     }
     /// Fail with 500, storing a PUT's bytes first if `store`.
     pub fn fail(self, store: bool) -> bool {
@@ -114,9 +111,9 @@ impl Store {
         verdict: Verdict,
     ) -> Response {
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-        let (collide, fail) = match verdict {
-            Verdict::Serve { collide } => (collide, None),
-            Verdict::Fail { store } => (false, Some(store)),
+        let fail = match verdict {
+            Verdict::Serve => None,
+            Verdict::Fail { store } => Some(store),
         };
         if method != Method::PUT && fail.is_some() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -152,7 +149,7 @@ impl Store {
             if fail == Some(false) {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
-            let etag = if body.is_empty() || collide {
+            let etag = if body.is_empty() {
                 EMPTY.to_owned()
             } else {
                 self.fresh()
@@ -298,7 +295,7 @@ async fn object(
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     } else {
-        Verdict::Serve { collide: false }
+        Verdict::Serve
     };
     let mut store = shared.store.lock().unwrap();
     let response = store.serve(&bucket, &method, &key, &headers, body, verdict);

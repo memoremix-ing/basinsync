@@ -54,7 +54,7 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
         let selected = index.range(&m, &(&m + 1u8))?;
         assert_eq!(
             &bytes[selected.clone()],
-            event::trim_retry_margins(original)?.as_ref()
+            event::trim_margins(original)?.as_ref()
         );
         assert_eq!(
             event::entry_digest(&bytes[selected.clone()])?,
@@ -89,9 +89,7 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
     bad[range.end - 1] ^= 1;
     assert!(analogue::decode(&bad, &order).is_err());
     let mut margins = bytes.clone();
-    let margin = basinsync::envbuf::before(&margins, margins.len())?;
-    let start = margin.content_start;
-    margins[start] = 7;
+    basinsync::envbuf::append(&mut margins, &[7], basinsync::envbuf::MARGIN)?;
     analogue::verify_same_events(&margins, &bytes, &order)?;
     let marker = event::blob_ranges(&events[0])?.remove(0);
     margins[usize::try_from(marker.offset)?] ^= 1;
@@ -204,7 +202,7 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
 }
 
 #[test]
-fn retry_margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()> {
+fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()> {
     let originals = events()?;
     let mut variants = vec![];
     let mut builder = Builder::new(1u8.into())?;
@@ -250,7 +248,7 @@ fn retry_margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Resu
             event::entry_digest(&aligned)?,
             event::entry_digest(original)?
         );
-        let trimmed = event::trim_retry_margins(&aligned)?;
+        let trimmed = event::trim_margins(&aligned)?;
         assert_eq!(trimmed.len(), event::coordinate_length(&aligned)?);
         assert_eq!(&trimmed[..4], &aligned[..4]);
         assert_eq!(
@@ -277,10 +275,10 @@ fn retry_margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Resu
         let selected = index.range(&(i + 1).into(), &(i + 2).into())?;
         assert_eq!(
             &bytes[selected.clone()],
-            event::trim_retry_margins(variant)?.as_ref()
+            event::trim_margins(variant)?.as_ref()
         );
         assert!(matches!(
-            event::trim_retry_margins(&bytes[selected.clone()])?,
+            event::trim_margins(&bytes[selected.clone()])?,
             std::borrow::Cow::Borrowed(_)
         ));
         recovered.apply_entry((i + 1).into(), &bytes[selected])?;
@@ -304,7 +302,7 @@ fn crc32c_accumulates_exactly_the_margin_free_coordinate_run() -> Result<()> {
     let mut before = 0;
     let mut state = Basin::default();
     for (i, original) in originals.iter().enumerate() {
-        let trimmed = event::trim_retry_margins(original)?;
+        let trimmed = event::trim_margins(original)?;
         accumulated.extend_from_slice(&trimmed);
         let after = basinsync::checksum::event(before, original)?;
         assert_eq!(after, crc32c::crc32c(&accumulated));
@@ -329,7 +327,7 @@ fn crc32c_accumulates_exactly_the_margin_free_coordinate_run() -> Result<()> {
                 basinsync::envbuf::NESTED,
                 power,
             )?;
-            let normalized = event::trim_retry_margins(&aligned)?;
+            let normalized = event::trim_margins(&aligned)?;
             assert_eq!(
                 basinsync::checksum::event(0, &aligned)?,
                 crc32c::crc32c(&normalized)

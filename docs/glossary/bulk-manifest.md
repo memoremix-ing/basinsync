@@ -39,7 +39,7 @@ Starts are implicit: zero for the first event, then the preceding end.
 Require positive, strictly increasing eight-byte boundaries; the last end is
 the footer's start. Derive the exclusive upper *Milestone*[~][milestone] as
 `lowest + BigInt(ends.length)` and each global end by adding `coordinate`.
-Trimmed events have no trailing retry *margins*[~][margin], so logical and
+Trimmed events have no trailing *margins*[~][margin], so logical and
 physical offsets coincide throughout the event prefix.
 
 For example, `lowest: 42`, `coordinate: 65536`, `ends: [488, 1360, 1976]`
@@ -61,4 +61,4 @@ enter the key when trimmed event bytes are identical. S3 metadata
 
 Known event-boundary coordinates translate directly into HTTP Ranges by subtracting
 the order's starting coordinate, without first fetching its manifest. Neither
-the footer nor the order's own trailing *margin*[~][margin] has logical extent.
+the footer nor any trailing *margin*[~][margin] has logical extent.

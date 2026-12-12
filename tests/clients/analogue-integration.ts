@@ -4,8 +4,8 @@ import {GetObjectCommand,HeadObjectCommand,ListObjectsV2Command,PutObjectCommand
 import {fixture,eventually} from "./analogue-fixture";
 import {key as indexedKey,fromKey,encodeBulkOrder,decodeBulkOrder,boundary} from "./bulkorder";
 import {key as timelineKey,fromKey as timelineFromKey} from "./timeline";
-import {rangesAt,trimRetryMargins} from "./events";
-import {at,concat,wrap,MARGIN} from "./envbuf";
+import {rangesAt,trimMargins} from "./events";
+import {at,concat,wrap} from "./envbuf";
 import {commit} from "./client";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
@@ -19,7 +19,7 @@ try{
     const selected=events.slice(0,4),ts=encodeBulkOrder(lowest,selected);
     const rustIndex=JSON.parse(new TextDecoder().decode(await f.binary(["--decode"],{},ts)));
     const rust=await f.binary(["--pack",String(lowest)],{},concat(selected)),decoded=decodeBulkOrder(rust);
-    assert.equal(decoded.index.lowest,lowest);assert.deepEqual(decoded.events,selected.map(trimRetryMargins));assert.deepEqual(decoded.index.ends,rustIndex.ends);
+    assert.equal(decoded.index.lowest,lowest);assert.deepEqual(decoded.events,selected.map(trimMargins));assert.deepEqual(decoded.index.ends,rustIndex.ends);
   }
   const baseline=await f.recover(bucket,"sequential");assert.equal(baseline.milestone,"64");
   async function put(low:number,high:number,bytes=encodeBulkOrder(BigInt(low),events.slice(low-1,high-1))){const {range}=decodeBulkOrder(bytes);await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:key(BigInt(low),BigInt(high)),Body:bytes,Metadata:{"bulkmanifest-range":`bytes=${range.start}-${range.end-1}`}}));}
@@ -45,7 +45,7 @@ try{
   {
     const b=await f.bucket();await f.seed(b,events);
     const original=encodeBulkOrder(1n,events),a=decodeBulkOrder(original),footer=at(original,a.range.start);
-    const alternative=concat([...a.events,wrap(concat([new Uint8Array(8),footer.content])),wrap(new Uint8Array(8),MARGIN)]),decoded=decodeBulkOrder(alternative),name=indexedKey(1n,65n,decoded.range.start,decoded.index.coordinate);
+    const alternative=concat([...a.events,wrap(concat([new Uint8Array(8),footer.content]))]),decoded=decodeBulkOrder(alternative),name=indexedKey(1n,65n,decoded.range.start,decoded.index.coordinate);
     assert.notEqual(decoded.range.end,a.range.end);assert.equal(name,indexedKey(1n,65n,a.range.start,a.index.coordinate));
     await f.s3.send(new PutObjectCommand({Bucket:b,Key:name,Body:alternative,IfNoneMatch:"*",Metadata:{"bulkmanifest-range":`bytes=${decoded.range.start}-${decoded.range.end-1}`}}));
     await assert.rejects(()=>f.s3.send(new PutObjectCommand({Bucket:b,Key:indexedKey(1n,65n,a.range.start,a.index.coordinate),Body:original,IfNoneMatch:"*"})),(error:any)=>error.$metadata?.httpStatusCode===412);
@@ -168,7 +168,7 @@ try{
     for(let n=1;n<8;n++)assert.equal((await commit(app.url,"live",new Uint8Array([n]),BigInt(n))).status,201);
     release.resolve();await f.stop(app.process);assert(sources>0,"overflow catches up from durable Timeline");
     const orders=(await f.s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue}))).Contents!;assert.equal(orders.length,8);
-    for(const object of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const bytes=await response.Body!.transformToByteArray();const {index,events,range}=decodeBulkOrder(bytes);assert.equal(events.length,1);assert.equal(response.Metadata!["bulkmanifest-range"],`bytes=${range.start}-${range.end-1}`);assert.equal(fromKey(object.Key!).start,range.start);const original=await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(index.lowest)}));assert.deepEqual(events[0],trimRetryMargins(await original.Body!.transformToByteArray()));}
+    for(const object of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const bytes=await response.Body!.transformToByteArray();const {index,events,range}=decodeBulkOrder(bytes);assert.equal(events.length,1);assert.equal(response.Metadata!["bulkmanifest-range"],`bytes=${range.start}-${range.end-1}`);assert.equal(fromKey(object.Key!).start,range.start);const original=await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(index.lowest)}));assert.deepEqual(events[0],trimMargins(await original.Body!.transformToByteArray()));}
     let puts=0;const observed=f.relay(async(request,next)=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.analogue}`))puts++;return next();});
     const resumed=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1"},observed);await f.stop(resumed.process);assert.equal(puts,0,"resume existing contiguous archive coverage");
   }

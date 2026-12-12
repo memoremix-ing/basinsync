@@ -4,8 +4,8 @@
  * Docs: basin-timeline.md, epilogue-protocol.md, turso-state.md (predecessor
  * digests), basin-backup.md; diy/0zg1, diy/0zg3/261024.
  *
- * Creating an event is atomic here; epilogue.qnt covers sentinels, ETag
- * postconditions and margins. A request names one commit, and the materialized
+ * Creating an event is atomic here; epilogue.qnt covers conditional creates.
+ * A request names one commit, and the materialized
  * state is each Flow's next Viewpoint. Content checks (400, 422) happen before
  * queuing. An event's digest is its unique `id`. A backup's reservation and
  * `commitkernel` events are one `backup` event, which commits no Flow and is
@@ -62,7 +62,7 @@ module timeline {
   var happened: Set[str]
 
   // ----------------------------------------------------------------- helpers
-  pure def isEvent(tl: int -> Event, m: int): bool = tl.keys().contains(m) and tl.get(m).kind.in(Set("event", "backup"))
+  pure def isEvent(tl: int -> Event, m: int): bool = tl.keys().contains(m)
   pure def writes(b: Batch): bool = b.accepted != Set() or b.backup >= 0
   // Activity: the last Milestone through m whose event is not a backup's.
   pure def activity(tl: int -> Event, m: int): int =
@@ -354,15 +354,6 @@ module timeline {
     }
   }
 
-  action placeSentinel(m: int): bool = all {
-    m > tailOf(timeline),
-    not(timeline.keys().contains(m)),
-    timeline' = timeline.put(m, { kind: "sentinel", writer: "", commits: Set(), parent: Set() }),
-    links' = links, sameAnchors,
-    up' = up, applied' = applied, replies' = replies, view' = view, pipeline' = pipeline,
-    queue' = queue, holder' = holder, ids' = ids, probed' = probed, happened' = happened,
-  }
-
   action step = any {
     nondet s = SERVERS.oneOf()
     nondet r = REQUESTS.oneOf()
@@ -387,14 +378,11 @@ module timeline {
     restart(s),
     nondet s = SERVERS.oneOf()
     backup(s),
-    nondet m = MILESTONES.oneOf()
-    placeSentinel(m),
   }
 
   // ------------------------------------------------------------- invariants
   val pipelineBound = SERVERS.forall(s => occupied(s) <= PIPELINE)
   val gapless = MILESTONES.forall(m => m <= tailOf(timeline) implies isEvent(timeline, m))
-  val sentinelsTrail = timeline.keys().forall(m => timeline.get(m).kind == "sentinel" implies m > tailOf(timeline))
   // Each event names its predecessor's digest; the first has none.
   val parentChain = MILESTONES.forall(m => isEvent(timeline, m) implies
     links.get(m).parent == if (m == 1) 0 else links.get(m - 1).id)
@@ -445,7 +433,7 @@ module timeline {
   val losesOnlyLaterRaces = not(happened.contains("staleLoss"))
 
   val safety = and {
-    pipelineBound, gapless, sentinelsTrail, parentChain, flowsGapless, flowsOrdered, committedOnce,
+    pipelineBound, gapless, parentChain, flowsGapless, flowsOrdered, committedOnce,
     noEmptyEvents, ackedDurable, repliesDurable, viewIsReplay, durableIsPublished, publishesNext,
     anchorsAreReplay, backupsAdvance, anchorsFollowTheirEvents, anchorsGapless, losesOnlyLaterRaces,
   }

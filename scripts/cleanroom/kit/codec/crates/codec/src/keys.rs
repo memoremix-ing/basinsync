@@ -18,12 +18,8 @@ pub const KERNEL_HEAP: &str = "kernelspace/basin/heap/";
 pub const USER_HEAP: &str = "userspace/heap/";
 /// UserSpace Flows.
 pub const USER_FLOWS: &str = "userspace/flows/";
-/// The empty-validator reference object (a full key).
-pub const EMPTY_SENTINEL: &str = "kernelspace/sentinel/empty";
-/// Tombstone probe prefix (followed by decimal length).
-pub const TOMBSTONE_PROBES: &str = "kernelspace/sentinel/tombstone/";
-/// Margin probe prefix (followed by decimal counter).
-pub const MARGIN_PROBES: &str = "kernelspace/sentinel/margin/";
+/// A tombstone's bytes.
+pub const TOMBSTONE: &[u8] = &[0xde, 0xad];
 /// S3 key length limit in bytes.
 pub const MAX_KEY_LEN: usize = 1024;
 /// Longest Flow id.
@@ -256,28 +252,6 @@ pub fn retainer_id(kind: RetainerKind, owner: Option<&str>, version: &BigInt, vi
     Ok(format!("{tag}{owner}/v.{}/e.{}", lexidecimal::encode(version), lexidecimal::encode(viewpoint)))
 }
 
-/// Tombstone probe key (`length` is decimal 2, 4, ..., 14).
-pub fn tombstone_probe_key(length: u8) -> Result<String> {
-    if length < 2 || length > 14 || length % 2 != 0 {
-        return Err(Error::OutOfRange);
-    }
-    Ok(format!("{TOMBSTONE_PROBES}{length}"))
-}
-
-/// Margin probe key (`counter` 1..=7).
-pub fn margin_probe_key(counter: u8) -> Result<String> {
-    if !(1..=7).contains(&counter) {
-        return Err(Error::OutOfRange);
-    }
-    Ok(format!("{MARGIN_PROBES}{counter}"))
-}
-
-/// Tombstone candidate bytes of `length` (repetitions of `0xdead`).
-pub fn tombstone_candidate(length: u8) -> Result<Vec<u8>> {
-    tombstone_probe_key(length)?;
-    Ok([0xde, 0xad].iter().copied().cycle().take(length as usize).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,9 +309,6 @@ mod tests {
             retainer_id(RetainerKind::Staging, None, &b(0), &b(3)).unwrap(),
             "_a_basin/v.0zg0/e.0zg3"
         );
-        assert_eq!(tombstone_candidate(6).unwrap(), vec![0xde, 0xad, 0xde, 0xad, 0xde, 0xad]);
-        assert!(tombstone_probe_key(16).is_err());
-        assert_eq!(margin_probe_key(7).unwrap(), "kernelspace/sentinel/margin/7");
     }
 
     proptest! {

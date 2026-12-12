@@ -13,9 +13,8 @@
 A batch of *Reservoir*[~][reservoir] commands stored at one *Milestone*[~][milestone]
 in its *Timeline*[~][timeline]. One nested *EnvBuf*[~][envbuf] (`100`) wraps its
 command feed of *FlexBuffers*[~][flexbuffers] envelopes and final manifest.
-Storage appends a separate retry *margin EnvBuf*[~][margin] after the event's
-outer footer. Retry changes leave the complete event envelope unchanged;
-archives concatenate those event envelopes without their storage suffixes.
+Archives concatenate complete event envelopes, without any trailing
+*margins*[~][margin] after their outer footers.
 
 Its *range manifest*[~][range-manifest] records its starting *byte coordinate*[~][byte-coordinate].
 

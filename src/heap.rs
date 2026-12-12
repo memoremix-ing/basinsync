@@ -531,10 +531,7 @@ mod tests {
         let bytes = event::encode_wal(vec![], delta)?;
         let envelopes = crate::envbuf::all(crate::event::envelope(&bytes)?.content)?;
         assert_eq!(envelopes.len(), 2);
-        assert_eq!(
-            crate::envbuf::before(&bytes, bytes.len())?.content,
-            &0u64.to_le_bytes()
-        );
+        assert_eq!(crate::event::envelope(&bytes)?.end, bytes.len());
         assert!(event::blob_ranges(&bytes)?.is_empty());
         assert!(!bytes.windows(secret.len()).any(|w| w == secret));
         let mut recovered = crate::timeline::Basin::default();

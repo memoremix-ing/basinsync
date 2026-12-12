@@ -4,7 +4,7 @@ Harnesses live in `src/kani_proofs.rs`, compiled only under `cfg(kani)`. They
 target the allocation-free cores (`lexidecimal::{parse, encode_hex_into,
 encode_i128, decode_i128, write_size_prefix}`, the same for `diffuse16`,
 `envbuf::{encode_into, parse_at, parse_ending_at, decode_envelope,
-validate_feed}`, `flexbuffers::{parse_root, element, validate, encode_into}`,
+validate_feed, margin_free_len}`, `flexbuffers::{parse_root, element, validate, encode_into}`,
 `keys::normalize_flow_id_into`, `crc32c::{append, parse}`,
 `hex::{encode_into, decode_lower_into}`, and `json0::{literal_offset,
 is_json_number, base64_*_into}`). The allocating public API wraps
@@ -17,6 +17,9 @@ maximum RSS reported by `/usr/bin/time`. "Bytes ≤ N" means a symbolic byte
 array of length N with a symbolic length 0..=N; every byte value is covered.
 
 ## Results (kit as committed; all 28 harnesses PASS, 2026-12-01)
+
+`envbuf_trailing_margin_any_content` replaced the counter-margin harness on
+2026-12-11, when servers stopped writing counter margins; it was run alone then.
 
 Other work shared the CPUs during this run, so times are upper bounds; the
 room's own run proved `envbuf_validate_feed_no_panic` in 288 s and
@@ -39,7 +42,7 @@ room's own run proved `envbuf_validate_feed_no_panic` in 288 s and
 | `envbuf_nested_shell` | a nested envelope is accepted iff its 16-byte symbolic inner feed is one valid envelope | 16 symbolic inner bytes | PASS | 620.9 s | 8.40 GB |
 | `envbuf_roundtrip` | encode→decode returns format, power and message; length aligned; backward parse agrees | message ≤ 8, power ≤ 4, formats 000/101/110 | PASS | 28.7 s | 0.76 GB |
 | `envbuf_accepted_is_canonical` | any accepted envelope equals the encoder's output for its fields (padding, footer, length canonical) | bytes ≤ 32 | PASS | 17.1 s | 0.54 GB |
-| `envbuf_counter_margin_any_u64` | the counter margin is 24 bytes and decodes to its counter | all `u64` | PASS | 4.7 s | 0.34 GB |
+| `envbuf_trailing_margin_any_content` | a trailing margin of any content trims back to the margin-free prefix | 8 symbolic margin bytes | PASS | 6.5 s | 0.32 GB |
 | `fb_validate_no_panic` | extension validation never panics; accepted bigints have minimal magnitudes | bytes ≤ 10 | PASS | 565.0 s | 8.99 GB |
 | `fb_roundtrip` | `x`/`~` minimal magnitudes and ASCII `$` names round-trip through encode/validate | payload ≤ 4 | PASS | 257.1 s | 5.06 GB |
 | `fb_minimal_is_canonical` | an accepted extension no longer than its minimal encoding is that encoding | bytes ≤ 7 | PASS | 391.1 s | 5.15 GB |

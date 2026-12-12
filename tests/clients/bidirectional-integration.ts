@@ -4,7 +4,7 @@ import {PutObjectCommand} from "@aws-sdk/client-s3";
 import {fixture,eventually} from "./analogue-fixture";
 import {encodeBulkOrder,decodeBulkOrder,key,coordinateLength} from "./bulkorder";
 import {fromKey} from "./timeline";
-import {trimRetryMargins,manifestRange} from "./events";
+import {trimMargins,manifestRange} from "./events";
 import {wrap,concat,MARGIN,NESTED} from "./envbuf";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
@@ -20,7 +20,7 @@ try {
   // The same events can have different physical retry tails without shifting coordinates.
   {
     const variants=events.map((event,i)=>{
-      const plain=trimRetryMargins(event);
+      const plain=trimMargins(event);
       const margins=i%3===0?[]:i%3===1?[wrap(new Uint8Array(i%17),MARGIN)]:[wrap(new Uint8Array(1),MARGIN),wrap(new Uint8Array(i%31),MARGIN)];
       const bytes=concat([plain,...margins]);
       assert.equal(coordinateLength(bytes),coordinateLength(event));if(!margins.length)assert.equal(coordinateLength(bytes),bytes.length);

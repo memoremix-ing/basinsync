@@ -994,6 +994,16 @@ impl Worker {
             signal,
             batches: batches.clone(),
         };
+        // An invalid entry found by any task stops publication as a lost race does.
+        let mut invalid = basinsync::sequence::invalid_entries(&self.bucket);
+        let invalid_stop = stop.clone();
+        let invalid_watch = tokio::spawn(async move {
+            if invalid.wait_for(Option::is_some).await.is_ok() {
+                invalid_stop.stop();
+            }
+            std::future::pending::<()>().await;
+        });
+        let invalid_bucket = self.bucket.clone();
         let publisher = tokio::spawn(publish(
             self.bucket.clone(),
             receiver,
@@ -1083,6 +1093,13 @@ impl Worker {
             .context("kernel request bridge panicked")?;
         if let Some(job) = analogue_job {
             job.await.context("Analogue worker panicked")?;
+        }
+        invalid_watch.abort();
+        if let Some(key) = basinsync::sequence::invalid_entries(&invalid_bucket)
+            .borrow()
+            .clone()
+        {
+            anyhow::bail!("stopped at a zero-byte invalid entry: {key}");
         }
         result.and(publication)
     }

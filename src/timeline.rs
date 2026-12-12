@@ -574,7 +574,7 @@ impl Prepared {
                 && event::coordinate(&self.bytes)? == Some(prefix.coordinate.clone()),
             "publication prefix mismatch"
         );
-        let (response, accepted) = crate::sequence::put_feed_returning(
+        let response = crate::sequence::put_feed(
             bucket,
             &key(&self.milestone)?,
             &self.bytes,
@@ -586,10 +586,7 @@ impl Prepared {
             "conditional PUT returned HTTP {}",
             response.status_code()
         );
-        let bytes = match accepted {
-            std::borrow::Cow::Borrowed(_) => self.bytes,
-            std::borrow::Cow::Owned(bytes) => bytes,
-        };
+        let bytes = self.bytes;
         Ok((
             Prefix {
                 milestone: self.milestone,
@@ -950,12 +947,11 @@ pub async fn recover(bucket: &Bucket) -> Result<Basin> {
 }
 
 pub async fn recover_with(bucket: &Bucket, config: crate::recovery::Config) -> Result<Basin> {
-    crate::sequence::initialize(bucket).await?;
     let mut state = Basin {
         recovery: config,
         ..Default::default()
     };
-    advance(bucket, &mut state, true).await?;
+    advance(bucket, &mut state).await?;
     Ok(state)
 }
 
@@ -965,12 +961,12 @@ pub async fn recover_with(bucket: &Bucket, config: crate::recovery::Config) -> R
 pub async fn refresh_if_advanced(bucket: &Bucket, state: &mut Basin) -> Result<()> {
     let next = &state.milestone + 1u8;
     if exists(bucket, &next).await? {
-        advance(bucket, state, false).await?;
+        advance(bucket, state).await?;
     }
     Ok(())
 }
 
-async fn advance(bucket: &Bucket, state: &mut Basin, recovering: bool) -> Result<()> {
+async fn advance(bucket: &Bucket, state: &mut Basin) -> Result<()> {
     let mut anchor = crate::epilogue::latest_checkpoint(bucket).await?;
     while let Some(checkpoint) = anchor {
         if checkpoint.milestone > state.milestone {
@@ -1002,39 +998,25 @@ async fn advance(bucket: &Bucket, state: &mut Basin, recovering: bool) -> Result
     }
 
     let tail = if state.milestone == 0u8.into() {
-        // Descending keys list the newest Milestone first. Skip replaceable sentinels.
-        let mut after = None;
-        loop {
-            let (page, status) = bucket
-                .list_page(PREFIX.into(), None, None, after.clone(), Some(1))
-                .await?;
-            ensure!(status == 200, "Timeline LIST returned HTTP {status}");
-            let Some(object) = page.contents.first() else {
-                return Ok(());
-            };
-            ensure!(
-                after.as_ref().is_none_or(|key: &String| object.key > *key),
-                "Timeline LIST did not advance"
-            );
-            let milestone = from_key(&object.key)?;
-            if object.size > 0 && crate::sequence::settle(bucket, &object.key).await? {
-                break milestone;
-            }
-            after = Some(object.key.clone());
+        // Descending keys list the newest Milestone first.
+        let (page, status) = bucket
+            .list_page(PREFIX.into(), None, None, None, Some(1))
+            .await?;
+        ensure!(status == 200, "Timeline LIST returned HTTP {status}");
+        let Some(object) = page.contents.first() else {
+            return Ok(());
+        };
+        let milestone = from_key(&object.key)?;
+        if object.size == 0 {
+            return Err(crate::sequence::invalid_entry(bucket, &object.key));
         }
+        milestone
     } else {
         // A Basin Epilogue supplies the seed; no Timeline listing is needed.
-        let mut tail = state.milestone.clone();
-        loop {
-            tail = last_existing(tail, |m| async move { exists(bucket, &m).await }).await?;
-            // Probes take a publication in progress for an exclusive bound. A
-            // recovering server cannot wait for its writer, which may be gone.
-            let next = &tail + 1u8;
-            if !recovering || !crate::sequence::settle(bucket, &key(&next)?).await? {
-                break tail;
-            }
-            tail = next;
-        }
+        last_existing(state.milestone.clone(), |m| async move {
+            exists(bucket, &m).await
+        })
+        .await?
     };
     replay(bucket, state, tail).await?;
     Ok(())

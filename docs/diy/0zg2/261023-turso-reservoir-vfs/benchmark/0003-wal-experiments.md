@@ -2,7 +2,6 @@
 [0003-s3-latency]: <0003-s3-latency.md>
 [0003-wal-samples]: <data/0003-wal-samples.gz>
 [0003-wal-summary]: <data/0003-wal-summary.json>
-[commit-marker]: <../../../../glossary/commit-marker.md>
 [conditional-write]: <../../../../glossary/conditional-write.md>
 [differential-event]: <../../../../glossary/differential-event.md>
 [diy/0zg2/261023-turso-reservoir-vfs]: <../README.md>

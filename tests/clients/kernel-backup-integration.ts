@@ -5,7 +5,7 @@ import {commit,epilogueStatus,sha384} from "./client";
 import {toObject} from "./flexbuffer";
 import {message} from "./envbuf";
 import {fromKey,key} from "./timeline";
-import {deltasAt,eventTuples,entriesAt,manifestRange,trimRetryMargins,type WalDelta} from "./events";
+import {deltasAt,eventTuples,entriesAt,manifestRange,trimMargins,type WalDelta} from "./events";
 import {append,hex} from "./crc32c";
 import {ingestWal} from "./wal";
 import { objectKeys } from "./object-keys";
@@ -152,7 +152,7 @@ try {
   // A first event whose initial image is padded supplies a large database, not a second server backup mode.
   const large=await f.bucket(),fixture=Bun.spawn([`${f.root}/target/debug/examples/frame-fixture`,"--padded"],{stdin:"pipe",stdout:"pipe",stderr:"inherit"});
   fixture.stdin.write(JSON.stringify({large:{viewpoint:"0",blob:[1],sha384:sha384(new Uint8Array([1])),context:{},edges:[]}}));fixture.stdin.end();
-  const payload=new Uint8Array(await new Response(fixture.stdout).arrayBuffer());assert.equal(await fixture.exited,0);const range=manifestRange(payload)!;await f.s3.send(new PutObjectCommand({Bucket:large,Key:key(1n),Body:payload,IfNoneMatch:"*",Metadata:{coordinate:"0","base-crc32c":hex(0),crc32c:hex(append(0,trimRetryMargins(payload))),"manifest-range":`bytes=${range.start}-${range.end-1}`}}));
+  const payload=new Uint8Array(await new Response(fixture.stdout).arrayBuffer());assert.equal(await fixture.exited,0);const range=manifestRange(payload)!;await f.s3.send(new PutObjectCommand({Bucket:large,Key:key(1n),Body:payload,IfNoneMatch:"*",Metadata:{coordinate:"0","base-crc32c":hex(0),crc32c:hex(append(0,trimMargins(payload))),"manifest-range":`bytes=${range.start}-${range.end-1}`}}));
   let largePuts=0,posts=0;
   const observing=f.relay(async(request,next)=>{const path=new URL(request.url).pathname;if(path.includes(`/${objectKeys.kernelHeap}young/`)){if(request.method==="POST")posts++;if(request.method==="PUT"&&Number(request.headers.get("content-length"))>8*1024*1024){largePuts++;assert.equal(request.headers.get("if-none-match"),"*");}}return next();});
   const big=await f.server(large,{BASINSYNC_BACKUP_INTERVAL_MS:"30"},observing);

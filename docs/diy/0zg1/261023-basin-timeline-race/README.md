@@ -12,7 +12,6 @@ prerequisites:
 [development]: <../../../development.md>
 [differential-event]: <../../../glossary/differential-event.md>
 [downstream]: <../../../glossary/downstream.md>
-[empty-sentinel]: <../../../glossary/empty-sentinel.md>
 [envbuf]: <../../../glossary/envbuf.md>
 [epilogue]: <../../../glossary/epilogue.md>
 [epilogue-protocol]: <../../../epilogue-protocol.md>
@@ -36,8 +35,7 @@ Give the *Basin*[~][basin] a shared *Timeline*[~][timeline] for changes across
 and refresh.
 
 1. Number *Milestones*[~][milestone] from one; name objects with complemented
-   *Lexidecimal*[~][lexidecimal]. LIST the lowest published key to find the latest,
-   skipping zero-byte *sentinels*[~][empty-sentinel].
+   *Lexidecimal*[~][lexidecimal]. LIST the lowest key to find the latest.
 2. Replay every *DifferentialEvent*[~][differential-event] to recover the mapping
    from *Flow*[~][flow] id to latest *Viewpoint*[~][viewpoint].
 3. Add `flow` to the multipart `details` field. Race to conditionally append the
@@ -92,13 +90,10 @@ Append a final *range manifest*[~][range-manifest] indexing preceding
 Reserve the outer header before assembling chunks; translate blob offsets to the
 containing object. Set `x-amz-meta-manifest-range: bytes=start-end` on the S3
 object to the complete manifest *envelope's*[~][envbuf] inclusive decimal byte range,
-excluding the default trailing *counter margin*[~][margin], so clients can fetch it directly.
-Finalize the outer header and footer, then append that margin as a separate envelope.
+so clients can fetch it directly. Finalize the outer header and footer.
 Later appended commands must preserve earlier blob offsets.
 A *Timeline*[~][timeline] predecessor's *SHA-384*[~][sha384] covers the complete
-event *EnvBuf*[~][envbuf], including header, message, padding, and footer; separate
-trailing *margins*[~][margin] are excluded. A retry can
-therefore update its trailing *margin*[~][margin] without changing already-prepared successor bindings.
+event *EnvBuf*[~][envbuf], including header, message, padding, and footer.
 
 Track each *Flow*[~][flow] and *downstream*[~][downstream]
 *Viewpoint's*[~][viewpoint] *upstream*[~][upstream] *Milestone*[~][milestone],
@@ -121,6 +116,6 @@ replay, forward/backward framing, *margins*[~][margin], padding and width bounda
 blob slices. Fetch signed ranges and reject omitted, expanded, or changed
 headers, including when other sensitive payloads share the object.
 
-Maintain cumulative *CRC32C*[~][crc32c] over the margin-free *coordinate run*[~][byte-coordinate].
+Maintain cumulative *CRC32C*[~][crc32c] over the *coordinate run*[~][byte-coordinate].
 Publish its starting and ending values in each *DifferentialEvent's*[~][differential-event]
 S3 metadata.

@@ -72,27 +72,20 @@ pub fn if_present(bucket: &Bucket) -> Result<Bucket> {
 }
 
 pub async fn exists(bucket: &Bucket, key: &str) -> Result<bool> {
-    let mut probe = if_present(bucket)?;
-    probe.add_header("if-none-match", &crate::sequence::reference(bucket)?);
-    let (head, status) = probe.head_retrying(key).await?;
+    let (head, status) = if_present(bucket)?.head_retrying(key).await?;
     match status {
-        // A provider that ignores preconditions can still answer correctly.
         200 => match head.content_length {
-            Some(0) => Ok(false),
+            Some(0) => Err(crate::sequence::invalid_entry(bucket, key)),
             Some(length) if (1..16).contains(&length) => {
-                let expected = crate::sequence::tombstone(bucket)?;
                 let object = if_present(bucket)?.get_retrying(key).await?;
-                ensure!(
-                    object.status_code() == 200 && object.as_slice() == expected,
-                    "invalid sub-EnvBuf sequence object"
-                );
+                ensure!(object.status_code() == 200, "sequence GET failed");
+                crate::sequence::check_short(bucket, key, object.as_slice())?;
                 // An immutable tombstone occupies an older position: a lower bound.
                 Ok(true)
             }
-            Some(length) if length >= 16 => Ok(true),
-            _ => bail!("sequence HEAD has no valid content length"),
+            Some(_) => Ok(true),
+            None => bail!("sequence HEAD has no content length"),
         },
-        304 => Ok(false),
         // Some providers check If-Match before absence; others return 404 first.
         404 | 412 => Ok(false),
         _ => bail!("object existence HEAD returned HTTP {status}"),

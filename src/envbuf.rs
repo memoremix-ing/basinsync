@@ -150,10 +150,6 @@ pub fn readable(bytes: &[u8]) -> Result<Vec<Envelope<'_>>> {
         .collect())
 }
 
-pub fn append_counter_margin(bytes: &mut Vec<u8>, counter: u64) -> Result<usize> {
-    append(bytes, &counter.to_le_bytes(), MARGIN)
-}
-
 /// Finalize a nested feed constructed after an eight-byte header reservation.
 pub fn finish_nested(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
     ensure!(
@@ -189,7 +185,6 @@ pub fn nested_message(bytes: &[u8]) -> Result<&[u8]> {
 pub fn wrap(message: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = vec![];
     append(&mut bytes, message, 0)?;
-    append_counter_margin(&mut bytes, 0)?;
     Ok(bytes)
 }
 
@@ -208,60 +203,19 @@ pub fn encoded_length(message_length: u64) -> Result<u64> {
     Ok(frame_length(length, 1 << ALIGNMENT_POWER)? as u64)
 }
 
-/// Wrap an exported image on disk, retaining bounded memory and one PUT.
-pub fn wrap_file(path: &std::path::Path) -> Result<tempfile::NamedTempFile> {
-    use std::io::{Read, Write};
-    let mut source = std::fs::File::open(path)?;
-    let length = source.metadata()?.len();
-    let end = encoded_length(length)?;
-    let word = u32::try_from(length)?.to_le_bytes();
-    let mut output = tempfile::NamedTempFile::new()?;
-    let mut write = |bytes: &[u8]| -> Result<()> {
-        output.write_all(bytes)?;
-        Ok(())
-    };
-    write(b"enV")?;
-    write(&[ALIGNMENT_POWER])?;
-    write(&word)?;
-    let mut buffer = [0u8; 64 * 1024];
-    let mut copied = 0;
-    loop {
-        let n = source.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        write(&buffer[..n])?;
-        copied += n as u64;
-    }
-    ensure!(copied == length, "snapshot image changed while enveloping");
-    write(&vec![0xee; (end - length - 16) as usize])?;
-    write(&word)?;
-    write(&[ALIGNMENT_POWER])?;
-    write(b"vNE")?;
-    let mut margin = vec![];
-    append_counter_margin(&mut margin, 0)?;
-    write(&margin)?;
-    Ok(output)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
     #[test]
-    fn empty_sentinel_and_wrapped_messages_are_distinct() -> Result<()> {
-        use std::io::Write;
+    fn wrapped_messages_are_framed() -> Result<()> {
         let mut empty_feed = vec![];
         append(&mut empty_feed, &[], MARGIN)?;
         for length in [0, 1, 7, 8, 15, 16, 17, 65536] {
             let original = vec![42; length];
             let bytes = wrap(&original)?;
             assert_eq!(message(&bytes)?, original);
-            assert_eq!(bytes.len() as u64, encoded_length(length as u64)? + 24);
-            let mut raw = tempfile::NamedTempFile::new()?;
-            raw.write_all(&original)?;
-            let file = wrap_file(raw.path())?;
-            assert_eq!(std::fs::read(file.path())?, bytes);
+            assert_eq!(bytes.len() as u64, encoded_length(length as u64)?);
         }
         let prefixed = [empty_feed.clone(), wrap(b"data")?].concat();
         assert!(

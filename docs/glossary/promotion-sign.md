@@ -1,16 +1,14 @@
 [basin]: <basin.md>
 [commit-marker]: <commit-marker.md>
-[empty-sentinel]: <empty-sentinel.md>
-[envbuf]: <envbuf.md>
 [epilogue]: <epilogue.md>
 [epilogue-compaction]: <epilogue-compaction.md>
-[etag]: <etag.md>
-[lexidecimal]: <lexidecimal.md>
 [flow]: <flow.md>
+[lexidecimal]: <lexidecimal.md>
 [margin]: <margin.md>
 [milestone]: <milestone.md>
 [node-promotion]: <node-promotion.md>
 [object-keys]: <../object-keys.md>
+[tombstone]: <tombstone.md>
 [upstream]: <upstream.md>
 [viewpoint]: <viewpoint.md>
 
@@ -19,10 +17,8 @@
 The S3 complement of a *CommitMarker*[~][commit-marker], stored in the same
 *Epilogue*[~][epilogue] using its uncomplemented *Lexidecimal*[~][lexidecimal]
 *Viewpoint*[~][viewpoint]; see the *object-key patterns*[~][object-keys].
-Its object uses a bucket-proven *margin*[~][margin] (`110`) with a one-byte
-message counting from 1 through 7, rather than a zero-byte *sentinel*[~][empty-sentinel]. Startup checks
-that its *ETag*[~][etag] differs from the empty reference; publication verifies
-that postcondition again. Its presence certifies that the entire graph has completed *promotion*[~][node-promotion],
+Its object is one empty *margin*[~][margin] (`110`), sixteen bytes, so a LIST
+tells it apart from a *tombstone*[~][tombstone] by length. Its presence certifies that the entire graph has completed *promotion*[~][node-promotion],
 including an empty graph. A *Flow's*[~][flow] sign does not wait for its marker to be
 replicated into its *Epilogue*[~][epilogue]; a *Basin*[~][basin] sign requires the stored marker. Its `x-amz-meta-upstream` records the source
 *upstream*[~][upstream] *Milestone*[~][milestone] as canonical decimal.

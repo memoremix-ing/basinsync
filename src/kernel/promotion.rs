@@ -240,15 +240,12 @@ async fn confirm(bucket: &s3::Bucket, task: Task) -> Result<ConfirmedSign> {
     let vp = Viewpoint::parse(&task.commit.viewpoint)?;
     let cp = task.commit.graph.checkpoint(vp.clone(), &task.blob)?;
     let reader = crate::object_read::if_present(bucket)?;
-    let (mut head, mut status) = reader.head_retrying(vp.key()?).await?;
-    if status == 200 && head.e_tag == Some(crate::sequence::reference(bucket)?) {
-        crate::sequence::settle(bucket, &vp.key()?).await?;
-        (head, status) = reader.head_retrying(vp.key()?).await?;
+    let (head, status) = reader.head_retrying(vp.key()?).await?;
+    if status == 200 && head.content_length == Some(0) {
+        return Err(crate::sequence::invalid_entry(bucket, &vp.key()?));
     }
     ensure!(
-        status == 200
-            && head.content_length.is_some_and(|n| n >= 16)
-            && head.e_tag.as_deref() != Some(crate::sequence::reference(bucket)?.as_str()),
+        status == 200 && head.content_length.is_some_and(|n| n >= 16),
         "kernel marker is not stored"
     );
     let headers = head

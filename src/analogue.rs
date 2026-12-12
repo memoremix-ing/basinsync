@@ -220,7 +220,7 @@ impl Builder {
             self.bytes.len().is_multiple_of(1usize << (bytes[3] & 31)),
             "event alignment incompatible with BulkOrder boundary"
         );
-        let trimmed = event::trim_retry_margins(bytes)?;
+        let trimmed = event::trim_margins(bytes)?;
         self.bytes.extend_from_slice(&trimmed);
         self.index.ends.push(self.bytes.len());
         Ok(())
@@ -248,7 +248,6 @@ impl Builder {
         )?;
         let start = self.bytes.len();
         let end = envbuf::append(&mut self.bytes, &message, envbuf::FLEXBUFFERS)?;
-        envbuf::append_counter_margin(&mut self.bytes, 0)?;
         Ok((order, self.bytes, start..end))
     }
 }
@@ -283,7 +282,7 @@ pub fn decode(bytes: &[u8], order: &Order) -> Result<Index> {
         envbuf::nested_message(event)?;
         ensure!(
             event::coordinate_length(event)? == event.len(),
-            "BulkOrder event has retry margins"
+            "BulkOrder event has trailing margins"
         );
         if let Some(coordinate) = event::coordinate(event)? {
             ensure!(
@@ -319,7 +318,7 @@ pub async fn publish(
     let response = crate::sequence::put_feed(bucket, &key, bytes, headers).await?;
     if response.status_code() == 412 {
         ensure!(
-            crate::sequence::settle(bucket, &key).await?,
+            crate::sequence::present(bucket, &key).await?,
             "existing BulkOrder is not published"
         );
         let existing = crate::object_read::if_present(bucket)?
@@ -328,16 +327,6 @@ pub async fn publish(
         ensure!(
             existing.status_code() == 200,
             "existing BulkOrder GET failed"
-        );
-        let validator = existing
-            .headers()
-            .into_iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
-            .map(|(_, value)| value)
-            .context("existing BulkOrder has no ETag")?;
-        ensure!(
-            validator != crate::sequence::reference(bucket)?,
-            "existing BulkOrder shares the empty validator"
         );
         ensure!(
             footer(existing.as_slice())?.1.start == range.start,

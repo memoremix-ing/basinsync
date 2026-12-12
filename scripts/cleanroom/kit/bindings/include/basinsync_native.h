@@ -69,13 +69,7 @@ int32_t bsn_envbuf_parse_ending_at(const uint8_t *feed, size_t len, uint64_t end
 int32_t bsn_envbuf_decode_one(const uint8_t *wire, size_t len, bsn_envelope *env, bsn_buf *err);
 int32_t bsn_envbuf_validate_feed(const uint8_t *feed, size_t len, uint64_t *count, bsn_buf *err);
 int32_t bsn_envbuf_margin_free_len(const uint8_t *feed, size_t len, uint64_t *out, bsn_buf *err);
-void bsn_envbuf_counter_margin(uint64_t counter, uint8_t out[24]);
-int32_t bsn_envbuf_standalone_margin(uint8_t counter, uint8_t out[24], bsn_buf *err);
-int32_t bsn_envbuf_counter_margin_value(const uint8_t *wire, size_t len, uint64_t *out,
-                                        bsn_buf *err);
-int32_t bsn_envbuf_standalone_margin_value(const uint8_t *wire, size_t len, uint8_t *out,
-                                           bsn_buf *err);
-int32_t bsn_envbuf_bump_counter_margin(uint8_t *feed, size_t len, uint64_t *out, bsn_buf *err);
+void bsn_envbuf_empty_margin(uint8_t out[16]);
 
 /* FlexBuffers extensions and layout; JSON0 string values. */
 int32_t bsn_flexbuffers_check_layout(const uint8_t *doc, size_t len, bsn_buf *err);

@@ -36,7 +36,7 @@ envelopes*[~][margin] has one `null` entry at the last envelope's exclusive end.
 The manifest omits itself. Containing S3 objects carry
 `x-amz-meta-manifest-range: bytes=start-end`, its complete *EnvBuf's*[~][envbuf]
 inclusive decimal byte range, excluding trailing *margins*[~][margin]. Fetch that range directly,
-or scan backward over separate storage *margins*[~][margin] to find the event's
+or scan backward over any trailing *margins*[~][margin] to find the event's
 outer footer. Its last inner *envelope*[~][envbuf] is the manifest.
 
 *FlexBuffers*[~][flexbuffers] sorts these keys lexicographically, so neighboring

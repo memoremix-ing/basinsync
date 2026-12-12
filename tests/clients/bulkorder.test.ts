@@ -1,6 +1,6 @@
 import {expect,test} from "bun:test";
 import {encodeBulkOrder,decodeBulkOrder,key,fromKey,eventCoordinate,coordinateLength} from "./bulkorder";
-import {encodeTuples,entryDigest,trimRetryMargins} from "./events";
+import {encodeTuples,entryDigest,trimMargins} from "./events";
 import {at,all,concat,wrap,MARGIN,nestedMessage} from "./envbuf";
 import {encode} from "./flexbuffer";
 import { objectKeys } from "./object-keys";
@@ -20,7 +20,7 @@ test("BulkOrder rejects malformed bounds, framing, and dense indexes",()=>{
   for(const text of [`${objectKeys.analogue}0yvf/0yve`,`${objectKeys.analogue}0yve/0yve`,`${objectKeys.analogue}0zg1/0zg2`,`${objectKeys.analogue}0yve/0yvd/x`])expect(()=>fromKey(text)).toThrow();
   const valid=encodeBulkOrder(1n,[event]),bad=new Uint8Array(valid);bad[coordinateLength(event)-1]^=1;expect(()=>decodeBulkOrder(bad)).toThrow();
   for(const ends of [[],[0],[1],[coordinateLength(event)+8],[-1],[1.5],[coordinateLength(event),coordinateLength(event)]]){
-    const bytes=new Uint8Array([...trimRetryMargins(event),...wrap(encode([Symbol.species,"sync.memoremix.com","sts/0/databasin/bulkmanifest",{lowest:1n,coordinate:0n,ends}])),...wrap(new Uint8Array(8),MARGIN)]);
+    const bytes=new Uint8Array([...trimMargins(event),...wrap(encode([Symbol.species,"sync.memoremix.com","sts/0/databasin/bulkmanifest",{lowest:1n,coordinate:0n,ends}])),...wrap(new Uint8Array(8),MARGIN)]);
     expect(()=>decodeBulkOrder(bytes)).toThrow();
   }
 });
@@ -47,8 +47,8 @@ test("byte coordinates retain bigint precision and exclude length-changing margi
 
 test("trimming preserves internal margins, messages, alignment, and digest",()=>{
   const original=encodeTuples([{margin:new Uint8Array([1,2,3])},[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]],0n);
-  const trimmed=trimRetryMargins(original);
-  expect(trimRetryMargins(trimmed)).toBe(trimmed);
+  const trimmed=trimMargins(original);
+  expect(trimMargins(trimmed)).toBe(trimmed);
   expect(entryDigest(trimmed)).toBe(entryDigest(original));
   expect(coordinateLength(original)).toBe(trimmed.length);
   expect(Array.from(trimmed.subarray(0,4))).toEqual(Array.from(original.subarray(0,4)));

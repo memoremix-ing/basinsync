@@ -3,7 +3,6 @@
 [0003-snapshot-readers-summary]: <data/0003-snapshot-readers-summary.json>
 [basin]: <../../../../glossary/basin.md>
 [flow]: <../../../../glossary/flow.md>
-[logical-frame]: <../../../../glossary/logical-frame.md>
 [mvcc]: <../../../../glossary/mvcc.md>
 [timeline]: <../../../../glossary/timeline.md>
 [turso]: <../../../../glossary/turso.md>

@@ -11,11 +11,11 @@
 
 An *EnvBuf feed*[~][envbuf] in an *Analogue*[~][analogue]: complete, contiguous
 *DifferentialEvents*[~][differential-event], followed by a *BulkManifest*[~][bulk-manifest]
-footer and a *counter margin*[~][margin]. Its *object key*[~][object-keys] carries
+footer. Its *object key*[~][object-keys] carries
 the event interval, exclusive end of the event bytes, and starting *Timeline byte coordinate*[~][byte-coordinate].
 
-Omit each *event's*[~][differential-event] separate trailing retry *margins*[~][margin]
-and copy its complete *EnvBuf*[~][envbuf] unchanged, preserving all bytes and digests. Retain one *counter margin*[~][margin] for the order itself.
+Omit any trailing *margins*[~][margin] after each *event's*[~][differential-event]
+outer footer and copy its complete *EnvBuf*[~][envbuf] unchanged, preserving all bytes and digests.
 
 S3 metadata records cumulative *CRC32C*[~][crc32c] at the order's start and
-exclusive event end; footer bytes and the order's *margin*[~][margin] are excluded.
+exclusive event end; footer bytes are excluded.

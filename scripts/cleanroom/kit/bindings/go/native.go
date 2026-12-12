@@ -27,8 +27,9 @@ const (
 	KindGlobalSymbol    = 4
 )
 
-// MarginLen is the length of counter and standalone margins.
-const MarginLen = 24
+// EmptyMarginLen is the length of an empty margin, the bytes of a
+// PromotionSign.
+const EmptyMarginLen = 16
 
 // Envelope locates one EnvBuf envelope in a feed.
 type Envelope struct {
@@ -207,47 +208,12 @@ func EnvbufMarginFreeLen(feed []byte) (uint64, error) {
 	return uint64(v), err
 }
 
-// EnvbufCounterMargin returns the counter margin holding counter.
-func EnvbufCounterMargin(counter uint64) []byte {
-	out := make([]byte, MarginLen)
-	C.bsn_envbuf_counter_margin(C.uint64_t(counter), (*C.uint8_t)(unsafe.Pointer(&out[0])))
+// EnvbufEmptyMargin returns the 16-byte empty margin, the bytes of a
+// PromotionSign.
+func EnvbufEmptyMargin() []byte {
+	out := make([]byte, EmptyMarginLen)
+	C.bsn_envbuf_empty_margin((*C.uint8_t)(unsafe.Pointer(&out[0])))
 	return out
-}
-
-// EnvbufStandaloneMargin returns the standalone margin holding counter (1-7).
-func EnvbufStandaloneMargin(counter uint8) ([]byte, error) {
-	out := make([]byte, MarginLen)
-	var e C.bsn_buf
-	err := check(C.bsn_envbuf_standalone_margin(C.uint8_t(counter), (*C.uint8_t)(unsafe.Pointer(&out[0])), &e), e)
-	return out, err
-}
-
-// EnvbufCounterMarginValue reads a counter margin.
-func EnvbufCounterMarginValue(wire []byte) (uint64, error) {
-	p, n := ptr(wire)
-	var v C.uint64_t
-	var e C.bsn_buf
-	err := check(C.bsn_envbuf_counter_margin_value(p, n, &v, &e), e)
-	return uint64(v), err
-}
-
-// EnvbufStandaloneMarginValue reads a standalone margin.
-func EnvbufStandaloneMarginValue(wire []byte) (uint8, error) {
-	p, n := ptr(wire)
-	var v C.uint8_t
-	var e C.bsn_buf
-	err := check(C.bsn_envbuf_standalone_margin_value(p, n, &v, &e), e)
-	return uint8(v), err
-}
-
-// EnvbufBumpCounterMargin increments feed's trailing counter margin in
-// place and returns the new counter.
-func EnvbufBumpCounterMargin(feed []byte) (uint64, error) {
-	p, n := ptr(feed)
-	var v C.uint64_t
-	var e C.bsn_buf
-	err := check(C.bsn_envbuf_bump_counter_margin(p, n, &v, &e), e)
-	return uint64(v), err
 }
 
 // FlexbuffersCheckLayout checks a whole document's layout rule; parse it with

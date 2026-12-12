@@ -233,7 +233,7 @@ impl Checker {
     }
     fn object(&mut self, key: &str, bytes: &[u8], origin: &str) {
         if bytes.is_empty() || !bytes.starts_with(b"enV") {
-            return; // sentinels, tombstones, and probes carry no message
+            return; // tombstones carry no message
         }
         let result = if key.starts_with("kernelspace/basin/timeline/")
             || key.starts_with("kernelspace/basin/analogue/")

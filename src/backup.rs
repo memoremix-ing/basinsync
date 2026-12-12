@@ -122,7 +122,7 @@ async fn publish_roots(
             Ok(response) if (200..300).contains(&response.status_code()) => {}
             result => {
                 ensure!(
-                    crate::sequence::settle(bucket, &key).await?,
+                    crate::sequence::present(bucket, &key).await?,
                     "Basin graph marker not published: {result:?}"
                 );
                 let existing = crate::object_read::if_present(bucket)?

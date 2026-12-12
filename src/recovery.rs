@@ -507,7 +507,7 @@ async fn get_coordinate_order(
         );
         ensure!(
             crate::event::coordinate_length(&bytes[range.clone()])? == range.len(),
-            "BulkOrder event has retry margins"
+            "BulkOrder event has trailing margins"
         );
         coordinate += range.len();
         entries.push((

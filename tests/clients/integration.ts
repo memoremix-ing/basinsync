@@ -11,7 +11,7 @@ import { parse, stringify } from "./json0";
 import { key, fromKey } from "./timeline";
 import { decodeBulkOrder } from "./bulkorder";
 import { key as epilogueKey, encode as lex, decode as unlex } from "./lexidecimal";
-import { encodeEvent, markerAt, deltasAt, legacyDeltasAt, entriesAt, rangesAt, eventTuples, encodeTuples, encodeWalEvent, entryDigest, commandFrames, trimRetryMargins, type WalDelta, type Marker } from "./events";
+import { encodeEvent, markerAt, deltasAt, legacyDeltasAt, entriesAt, rangesAt, eventTuples, encodeTuples, encodeWalEvent, entryDigest, commandFrames, trimMargins, type WalDelta, type Marker } from "./events";
 import { ingestWal } from "./wal";
 import { all as envelopes, before as previousEnvelope, message as envelopeMessage, wrap as wrapEnvelope } from "./envbuf";
 import { stress } from "./stress";
@@ -265,7 +265,7 @@ try {
   await ready(gateway,async()=>{await s3.send(new CreateBucketCommand({Bucket:"readiness"}));});
   const b = await bucket();
   // A successful COPY alone does not prove its destination conditions are atomic.
-  await scenario("0zg1 timeline race", "bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (1/7)", async () => {
+  await scenario("0zg1 timeline race", "conditional COPY enforces source ETags and atomic destination preconditions", async () => {
     const sources=await Promise.all(Array.from({length:8},async(_,n)=>{
       const Key=`conformance/source-${n}`,Body=bytes(`source-${n}`);
       const result=await s3.send(new PutObjectCommand({Bucket:b,Key,Body}));return {Key,Body,etag:result.ETag!};
@@ -283,60 +283,29 @@ try {
     await assert.rejects(s3.send(new CopyObjectCommand({Bucket:b,Key,CopySource:`${b}/${winner.Key}`,IfMatch:'"incorrect"'})),(error:any)=>error.$metadata?.httpStatusCode===412);
     console.log("put of success: COPY enforces source ETags and atomic destination preconditions");
   });
-  const probeBucket=await bucket();
-  const reference=await s3.send(new PutObjectCommand({Bucket:probeBucket,Key:objectKeys.emptySentinel,Body:new Uint8Array(),IfNoneMatch:"*"}));
-  const emptyETag=reference.ETag!;assert(emptyETag);
-  // Bootstrap learns opaque validators, preserves an existing reference, and rejects a nonempty one.
-  await scenario("0zg1 timeline race", "bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (2/7)", async () => {
-    const name=await bucket(),opaque='"bucket-empty-validator"';let probes=0;
-    await s3.send(new PutObjectCommand({Bucket:name,Key:objectKeys.emptySentinel,Body:new Uint8Array(),Metadata:{preserved:"yes"}}));
-    await s3.send(new PutObjectCommand({Bucket:name,Key:key(1n),Body:new Uint8Array()}));
-    const proxy=relay(async (request,response)=>{
-      const path=new URL(request.url).pathname;
-      // Servers may observe the reference validator by HEAD or GET; rewrite both.
-      if((request.method==="HEAD"||request.method==="GET")&&path.endsWith(`/${objectKeys.emptySentinel}`)&&response.status===200){const headers=new Headers(response.headers);headers.set("etag",opaque);return new Response(request.method==="GET"?await response.arrayBuffer():null,{status:200,headers});}
-      if(request.method==="HEAD"&&path.includes(`/${objectKeys.timeline}`)&&request.headers.has("if-none-match")){assert.equal(request.headers.get("if-none-match"),opaque);probes++;}
-      return response;
-    });
-    const app=await server(name,proxy.url);await status(await commit(app.url,"opaque-validator",bytes("data"),0n),201);await stop(app.process);assert(probes>0);
-    assert.equal((await s3.send(new HeadObjectCommand({Bucket:name,Key:objectKeys.emptySentinel}))).Metadata!.preserved,"yes");
-    const invalid=await bucket();await s3.send(new PutObjectCommand({Bucket:invalid,Key:objectKeys.emptySentinel,Body:bytes("not empty")}));await badStartup(invalid);
-    assert.deepEqual(await (await s3.send(new GetObjectCommand({Bucket:invalid,Key:objectKeys.emptySentinel}))).Body!.transformToByteArray(),bytes("not empty"));
-  });
   const a = bytes("359");assert(sha384(a).startsWith("00"));
-  // Probe collisions bound tombstones below sixteen bytes and standalone margins to u8 values 1–7.
-  for(const mode of ["selected","all-tombstones","all-margins"]){
-    await scenario("0zg1 timeline race", `bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (mode=${mode})`, async () => {
-    const b=await bucket(),writes:string[]=[];
-    const proxy=relay(async(request,response)=>{
+  // Sequence writes are plain conditional creates: no validator is required to differ from anything.
+  await scenario("0zg1 timeline race", "conditional creates without validator checks, empty-margin signs, two-byte tombstones, immutable tombstones, and halting at zero-byte invalid entries (1/3)", async () => {
+    const b=await bucket();
+    const proxy=relay((_,response)=>response,async request=>{
       const path=new URL(request.url).pathname;
-      const tomb=path.match(/\/sentinel\/tombstone\/(\d+)$/),pad=path.match(/\/sentinel\/margin\/(\d+)$/);
-      const collide=!!tomb&&(mode==="all-tombstones"||mode==="selected"&&Number(tomb[1])<6)||!!pad&&(mode==="all-margins"||mode==="selected"&&Number(pad[1])<7);
-      if(response.ok&&collide){const headers=new Headers(response.headers);headers.set("etag",emptyETag);return new Response(await response.arrayBuffer(),{status:response.status,headers});}
-      return response;
-    },async request=>{const path=new URL(request.url).pathname;if(request.method==="PUT"&&path.includes("/kernelspace/sentinel/")){assert.equal(request.headers.get("if-none-match"),"*");writes.push(path);
-      const pad=path.match(/\/sentinel\/margin\/(\d+)$/);if(pad){const frames=envelopes(new Uint8Array(await request.clone().arrayBuffer()));assert.equal(frames.length,1);assert.equal(frames[0]!.end,24);assert.equal(frames[0]!.format,6);assert.deepEqual(frames[0]!.content,new Uint8Array([Number(pad[1])]));}
-    }});
-    if(mode!=="selected"){
-      const process=serverProcess(b,proxy.url,"127.0.0.1:0");assert.equal(await timeout(process.exited),1);
-      if(mode==="all-tombstones")assert(writes.some(p=>p.includes("/tombstone/")),"probe tombstones before refusing to start");
-      assert(!writes.some(p=>p.endsWith("/tombstone/16")),"sixteen-byte tombstones must never be written");
-      if(mode==="all-margins")assert.deepEqual(writes.filter(p=>p.includes("/margin/")).map(p=>p.split("/").at(-1)),Array.from({length:7},(_,i)=>String(i+1)));
-      return;
-    }
-    let app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_BACKUP_INTERVAL_MS:"10"});
-    assert.deepEqual(writes.filter(p=>p.includes("/tombstone/")).map(p=>p.split("/").at(-1)),["2","4","6"]);
-    assert.deepEqual(writes.filter(p=>p.includes("/margin/")).map(p=>p.split("/").at(-1)),Array.from({length:7},(_,i)=>String(i+1)));
-    await status(await commit(app.url,"probed",a,0n),201);
-    const sign=await signKey(b,"probed",0n);await eventually(()=>s3.send(new HeadObjectCommand({Bucket:b,Key:sign})),head=>head.ContentLength===24);
-    const signFrames=envelopes(await (await s3.send(new GetObjectCommand({Bucket:b,Key:sign}))).Body!.transformToByteArray());assert.equal(signFrames.length,1);assert.equal(signFrames[0]!.format,6);assert.deepEqual(signFrames[0]!.content,new Uint8Array([7]));
-    await eventually(()=>basinBackup(b),Boolean);await stop(app.process);
-    const cp=await basinBackup(b);assert(cp);const vp=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));
-    await s3.send(new PutObjectCommand({Bucket:b,Key:epilogueKey(vp+1n),Body:new Uint8Array([0xde,0xad,0xde,0xad,0xde,0xad])}));
-    app=await server(b,proxy.url);assert.equal((await fullStatus(app.url,"probed")).latest?.viewpoint,0n);await stop(app.process);
+      if(request.method==="PUT"&&(path.includes(`/${objectKeys.timeline}`)||path.includes("/epilogue/"))&&!request.headers.has("if-match")){
+        assert.equal(request.headers.get("if-none-match"),"*","sequence entries are created only where absent");
+      }
     });
-  }
-  await scenario("0zg1 timeline race", "bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (3/7)", async () => {
+    let app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_BACKUP_INTERVAL_MS:"10"});
+    await status(await commit(app.url,"signed",a,0n),201);
+    // A PromotionSign is one empty margin, so a LIST tells it from a tombstone by length.
+    const sign=await signKey(b,"signed",0n);await eventually(()=>s3.send(new HeadObjectCommand({Bucket:b,Key:sign})),head=>head.ContentLength===16);
+    const signFrames=envelopes(await (await s3.send(new GetObjectCommand({Bucket:b,Key:sign}))).Body!.transformToByteArray());
+    assert.equal(signFrames.length,1);assert.equal(signFrames[0]!.format,6);assert.equal(signFrames[0]!.content.length,0);
+    await eventually(()=>basinBackup(b),Boolean);await stop(app.process);
+    // A tombstone past the latest checkpoint is not a checkpoint.
+    const cp=await basinBackup(b);assert(cp);const vp=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));
+    await s3.send(new PutObjectCommand({Bucket:b,Key:epilogueKey(vp+1n),Body:new Uint8Array([0xde,0xad])}));
+    app=await server(b,proxy.url);assert.equal((await fullStatus(app.url,"signed")).latest?.viewpoint,0n);await stop(app.process);
+  });
+  await scenario("0zg1 timeline race", "conditional creates without validator checks, empty-margin signs, two-byte tombstones, immutable tombstones, and halting at zero-byte invalid entries (2/3)", async () => {
     const b=await bucket();let armed=false;
     const proxy=relay((_,response)=>response,async request=>{
       if(armed&&request.method==="PUT"&&new URL(request.url).pathname.endsWith(`/${key(1n)}`)){armed=false;await s3.send(new PutObjectCommand({Bucket:b,Key:key(1n),Body:new Uint8Array([0xde,0xad])}));}
@@ -344,225 +313,59 @@ try {
     const app=await server(b,proxy.url);armed=true;await status(await commit(app.url,"tombstone",a,0n),503);assert.equal(await timeout(app.process.exited),1);
     assert.deepEqual(await get(b,1n),new Uint8Array([0xde,0xad]),"a competing tombstone can never be replaced");await badStartup(b);
   });
-  // This provider adapter gives one successful upload the empty ETag, then honors its CAS retry.
-  function collisionProxy(b:string,select:(request:Request)=>boolean,hold=false,missing=false,collisions=1){
-    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-    const originals=new Map<string,{body:Uint8Array;etag:string}>(),bodies=new Map<string,Uint8Array>(),validators=new Map<string,string>(),counts=new Map<string,number>();let retries=0;
+  // A zero-byte object at a sequence key is an invalid entry, perhaps an operator's poison pill; a server that reads one halts.
+  for(const at of ["timeline","basin epilogue"]){
+    await scenario("0zg1 timeline race", `conditional creates without validator checks, empty-margin signs, two-byte tombstones, immutable tombstones, and halting at zero-byte invalid entries (3/3, at=${at})`, async () => {
+      const b=await bucket();let app=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
+      await status(await commit(app.url,"poisoned",a,0n),201);await eventually(()=>basinBackup(b),Boolean);await stop(app.process);
+      const cp=await basinBackup(b);assert(cp);const vp=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));
+      const tail=(await committedKeys(s3,b,objectKeys.timeline)).map(fromKey).reduce((x,y)=>x>y?x:y),Key=at==="timeline"?key(tail+1n):epilogueKey(vp+1n),poison={Bucket:b,Key,Body:new Uint8Array(),Metadata:{control:"plane"}};
+      await s3.send(new PutObjectCommand(poison));await badStartup(b);
+      assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key}))).ContentLength,0,"the invalid entry is left in place");
+    });
+  }
+  // Publication pipelines: the next batch is admitted while the first upload is held, and its digest chains to the stored bytes.
+  await scenario("0zg1 timeline race", "stable pipelined Timeline digest, archive handoff, and recovery", async () => {
+    const b=await bucket(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
     const proxy=relay(async(request,response)=>{
-      const Key=decodeURIComponent(new URL(request.url).pathname.slice(b.length+2));
-      if(request.method==="HEAD"&&originals.has(Key)&&(counts.get(Key)??0)<collisions&&response.ok){
-        const headers=new Headers(response.headers);headers.set("etag",emptyETag);
-        return new Response(null,{status:request.headers.get("if-none-match")===emptyETag?304:response.status,headers});
-      }
-      if(request.method==="PUT"&&select(request)&&response.ok){
-        const Key=decodeURIComponent(new URL(request.url).pathname.slice(b.length+2));
-        if(!originals.has(Key)){
-          originals.set(Key,{body:bodies.get(Key)!,etag:response.headers.get("etag")!});validators.set(Key,response.headers.get("etag")!);entered.resolve();if(hold)await release.promise;
-          const headers=new Headers(response.headers);if(missing)headers.delete("etag");else headers.set("etag",emptyETag);
-          return new Response(await response.arrayBuffer(),{status:response.status,headers});
-        }
-      }
+      if(request.method==="PUT"&&new URL(request.url).pathname.endsWith(`/${key(1n)}`)&&response.ok){entered.resolve();await release.promise;}
       return response;
-    },async request=>{
-      if(request.method!=="PUT"||!select(request))return;
-      const Key=decodeURIComponent(new URL(request.url).pathname.slice(b.length+2)),body=new Uint8Array(await request.clone().arrayBuffer());bodies.set(Key,body);
-      const original=originals.get(Key);
-      if(original&&request.headers.get("if-match")===emptyETag){
-        retries++;assert.equal(request.headers.get("if-none-match"),null);
-        const frames=(b:Uint8Array)=>{const outer=envelopes(b);return outer.length===1&&outer[0].format===4?commandFrames(b):outer;};
-        const previous=frames(original.body).at(-1)!,margin=frames(body).at(-1)!;
-        assert.equal(previous.format,6);assert.equal(margin.format,6);assert.equal(body.length,original.body.length);
-        assert.deepEqual(body.subarray(0,previous.start),original.body.subarray(0,previous.start));assert.equal(margin.start,previous.start);
-        assert.deepEqual(body.subarray(margin.end),original.body.subarray(previous.end),"retry preserves the outer footer");
-        const counter=(counts.get(Key)??0)+1;counts.set(Key,counter);
-        if(previous.content.length===1){assert.equal(margin.content.length,1);assert.equal(margin.content[0],previous.content[0]+counter);assert(margin.content[0]<=7);}
-        else{assert.equal(previous.content.length,8);assert.deepEqual(previous.content,new Uint8Array(8));assert.equal(margin.content.length,8);assert.equal(new DataView(margin.content.buffer,margin.content.byteOffset,8).getBigUint64(0,true),BigInt(counter));}
-        const Metadata=Object.fromEntries([...request.headers].filter(([name])=>name.startsWith("x-amz-meta-")).map(([name,value])=>[name.slice(11),value]));
-        const put=await s3.send(new PutObjectCommand({Bucket:b,Key,Body:body,IfMatch:validators.get(Key),Metadata}));validators.set(Key,put.ETag!);return new Response(null,{status:200,headers:{etag:counter<collisions?emptyETag:put.ETag!}});
-      }
     });
-    return {...proxy,entered,release,originals,retries:()=>retries};
-  }
-  await scenario("0zg1 timeline race", "bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (4/7)", async () => {
-    const b=await bucket(),proxy=collisionProxy(b,r=>new URL(r.url).pathname.endsWith(`/${key(1n)}`),true,false,259);
-    const app=await server(b,proxy.url,{BASINSYNC_MARGIN_RETRY_LIMIT:"259",BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1",BASINSYNC_BATCH_MAX:"1",BASINSYNC_BATCH_WAIT_MS:"0",RUST_LOG:"basinsync=debug"});let done=0;
-    const first=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("collision",a,0n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await timeout(proxy.entered.promise);
-    const next=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("collision",bytes("second"),1n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await reach(app,"batches",2);assert.equal(done,0);
-    proxy.release.resolve();await status(await first,201);await status(await next,201);assert.equal(proxy.retries(),259);
-    const payload=await get(b,1n),original=proxy.originals.get(key(1n))!.body;assert.equal(entryDigest(payload),entryDigest(original));assert.notEqual(sha384(payload),sha384(original));
+    const app=await server(b,proxy.url,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1",BASINSYNC_BATCH_MAX:"1",BASINSYNC_BATCH_WAIT_MS:"0"});let done=0;
+    const first=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",a,0n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await timeout(entered.promise);
+    const next=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",bytes("second"),1n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await reach(app,"batches",2);assert.equal(done,0);
+    release.resolve();await status(await first,201);await status(await next,201);
+    const payload=await get(b,1n);assert.equal(envelopes(payload).at(-1)!.format===6,false,"servers append no margins");
     const archives=await eventually(()=>s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue})),r=>r.KeyCount===1);
-    const archived=await s3.send(new GetObjectCommand({Bucket:b,Key:archives.Contents![0].Key!}));assert.deepEqual(decodeBulkOrder(await archived.Body!.transformToByteArray()).events[0],trimRetryMargins(payload),"archive handoff trims the accepted event without changing its command bytes");
+    const archived=await s3.send(new GetObjectCommand({Bucket:b,Key:archives.Contents![0].Key!})),body=await archived.Body!.transformToByteArray(),order=decodeBulkOrder(body);
+    assert.deepEqual(order.events[0],payload,"archive handoff keeps the accepted event's bytes");
+    assert.equal(archived.Metadata!["bulkmanifest-range"],`bytes=${order.range.start}-${order.range.end-1}`);
     assert.equal((deltasAt(await get(b,2n)).turso["default.turso"] as WalDelta).physical.parent,entryDigest(payload));await assertManifestRange(b,1n,payload);await stop(app.process);
-    const replayed=await server(b);assert.equal((await fullStatus(replayed.url,"collision")).latest?.viewpoint,1n);await stop(replayed.process);
+    const replayed=await server(b);assert.equal((await fullStatus(replayed.url,"pipelined")).latest?.viewpoint,1n);await stop(replayed.process);
     const backed=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});await eventually(()=>basinBackup(b),cp=>cp?.milestone===2n);await stop(backed.process);
-    const restored=await server(b);assert.deepEqual(await latestBlob((await fullStatus(restored.url,"collision")).latest!),bytes("second"));await stop(restored.process);
+    const restored=await server(b);assert.deepEqual(await latestBlob((await fullStatus(restored.url,"pipelined")).latest!),bytes("second"));await stop(restored.process);
   });
-  for(const kind of ["marker","backup","sign"]){
-    await scenario("0zg1 timeline race", `bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (kind=${kind})`, async () => {
-    const b=await bucket(),proxy=collisionProxy(b,r=>{const path=new URL(r.url).pathname;return kind==="marker"?path.includes(`/${objectKeys.userFlows}`):kind==="backup"?isBasinPut(r):path.includes("/epilogue/0z");},false,false,3);
-    const app=await server(b,proxy.url,{BASINSYNC_BACKUP_INTERVAL_MS:"10",BASINSYNC_CLEANUP_INTERVAL_MS:kind==="sign"?"10":"0"});await status(await commit(app.url,"collision",a,0n),201);
-    await eventually(()=>basinBackup(b),Boolean);await eventually(async()=>proxy.retries(),n=>n>0);await stop(app.process);
-    const cp=await basinBackup(b);assert(cp);assert.equal((await inspectImage(cp.blob)).flows.collision,"0");
-    const restored=await server(b);assert.deepEqual(await latestBlob((await fullStatus(restored.url,"collision")).latest!),a);await stop(restored.process);
-    });
-  }
-  await scenario("0zg1 timeline race", "bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (5/7)", async () => {
-    const b=await bucket(),proxy=collisionProxy(b,r=>new URL(r.url).pathname.includes(`/${objectKeys.timeline}`),false,true);
-    const app=await server(b,proxy.url);await status(await commit(app.url,"missing-validator",a,0n),503);assert.equal(await timeout(app.process.exited),1);
-    const restored=await server(b);assert.equal((await fullStatus(restored.url,"missing-validator")).latest?.viewpoint,0n);await stop(restored.process);
-  });
-  await scenario("0zg1 timeline race", "a Timeline writer that spends its margin retry limit fails its batch and stops", async () => {
-    const b=await bucket(),proxy=collisionProxy(b,r=>new URL(r.url).pathname.endsWith(`/${key(1n)}`),false,false,1000);
-    const app=await server(b,proxy.url,{BASINSYNC_MARGIN_RETRY_LIMIT:"3"});await status(await commit(app.url,"exhausted",a,0n),503);
-    assert.equal(await timeout(app.process.exited),1);assert.equal(proxy.retries(),3,"margin retries stop at the limit");
-  });
-  await scenario("0zg1 timeline race", "bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (6/7)", async () => {
-    const b=await bucket(),proxy=collisionProxy(b,r=>new URL(r.url).pathname.includes(`/${objectKeys.userFlows}`)&&new URL(r.url).pathname.includes("/epilogue/0z"),false,false,8);
-    const app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10"});await status(await commit(app.url,"bounded-sign",a,0n),201);
-    await eventually(async()=>proxy.retries(),retries=>retries>=6);await Bun.sleep(100);
-    assert.equal(proxy.retries(),6,"standalone margins stop at counter 7");const Key=await signKey(b,"bounded-sign",0n);
-    const sign=envelopes(await (await s3.send(new GetObjectCommand({Bucket:b,Key}))).Body!.transformToByteArray());
-    assert.equal(sign.length,1);assert.deepEqual(sign[0]!.content,new Uint8Array([7]));await stop(app.process);
-  });
-  await scenario("0zg1 timeline race", "bounded tombstone/margin probes, immutable tombstones, upload postconditions, margin retries across all sequence writers, and stable pipelined Timeline digest/recovery (7/7)", async () => {
-    const b=await bucket(),proxy=collisionProxy(b,r=>new URL(r.url).pathname.includes(`/${objectKeys.analogue}`),false,false,3);
-    const app=await server(b,proxy.url,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1"});
-    await status(await commit(app.url,"bulk-margin",a,0n),201);
-    await eventually(async()=>proxy.retries(),n=>n===3);
-    // The last counted retry may still be uploading; VersityGW lists its temporary file until the PUT completes.
-    const archives=await eventually(()=>s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.analogue})),r=>r.KeyCount===1);
-    const {object,body}=await eventually(async()=>{const object=await s3.send(new GetObjectCommand({Bucket:b,Key:archives.Contents![0].Key!}));return {object,body:await object.Body!.transformToByteArray()};},r=>envelopes(r.body).at(-1)!.content[0]===3);
-    const order=decodeBulkOrder(body);
-    assert.deepEqual(order.events[0],trimRetryMargins(await get(b,1n)));assert.equal(envelopes(body).at(-1)!.content[0],3);
-    assert.equal(object.Metadata!["bulkmanifest-range"],`bytes=${order.range.start}-${order.range.end-1}`);
-    await stop(app.process);
-  });
-  // Serves chosen keys with the empty ETag, as if their writers died before their margin retries, until a republication lands.
-  // A conditional PUT that collide accepts stores its bytes but answers with the empty ETag again.
-  function orphanProxy(b:string,orphans:Set<string>,race?:(Key:string)=>Promise<void>,collide:(body:Uint8Array)=>boolean=()=>false){
-    const republished:string[]=[];let attempts=0;
-    const keyOf=(request:Request)=>decodeURIComponent(new URL(request.url).pathname.slice(b.length+2));
-    const proxy=relay((request,response)=>{
-      // A LIST reports the same ETag as a HEAD or GET of the key.
-      if(request.method==="GET"&&new URL(request.url).searchParams.has("list-type")&&response.ok)
-        return response.text().then(xml=>{
-          const headers=new Headers(response.headers);
-          // Elements come in any order inside each <Contents>; keep the quoting style.
-          const hex=emptyETag.replace(/"/g,"");
-          const body=xml.replace(/<Contents>[\s\S]*?<\/Contents>/g,entry=>[...orphans].some(Key=>entry.includes(`<Key>${Key}</Key>`))
-            ?entry.replace(/<ETag>(&#34;|&quot;|")?[^<&"]*(&#34;|&quot;|")?<\/ETag>/,(_,open="",close="")=>`<ETag>${open}${hex}${close}</ETag>`):entry);
-          assert(body!==xml||![...orphans].some(Key=>xml.includes(`<Key>${Key}</Key>`)),"the orphan's LIST entry was rewritten");
-          headers.set("content-length",String(new TextEncoder().encode(body).length));
-          return new Response(body,{status:response.status,headers});
-        });
-      if(!["GET","HEAD"].includes(request.method)||!orphans.has(keyOf(request))||!response.ok)return response;
-      const headers=new Headers(response.headers);headers.set("etag",emptyETag);
-      return request.headers.get("if-none-match")===emptyETag?new Response(null,{status:304,headers}):new Response(request.method==="HEAD"?null:response.body,{status:response.status,headers});
-    },async request=>{
-      const Key=keyOf(request);if(request.method!=="PUT"||!orphans.has(Key))return;
-      if(request.headers.get("if-match")!==emptyETag)return new Response(null,{status:412});
-      assert.equal(request.headers.get("if-none-match"),null);const body=new Uint8Array(await request.clone().arrayBuffer());
-      if(race){await race(Key);orphans.delete(Key);return new Response(null,{status:412});}
-      const Metadata=Object.fromEntries([...request.headers].filter(([name])=>name.startsWith("x-amz-meta-")).map(([name,value])=>[name.slice(11),value]));
-      const put=await s3.send(new PutObjectCommand({Bucket:b,Key,Body:body,Metadata}));attempts++;
-      if(collide(body))return new Response(null,{status:200,headers:{etag:emptyETag}});
-      orphans.delete(Key);republished.push(Key);
-      return new Response(null,{status:200,headers:{etag:put.ETag!}});
-    });
-    return {...proxy,republished,attempts:()=>attempts};
-  }
-  const timelineTail=async(b:string)=>(await s3.send(new ListObjectsV2Command({Bucket:b,Prefix:objectKeys.timeline,MaxKeys:1}))).Contents![0]!.Key!;
-  const object=async(b:string,Key:string)=>{const r=await s3.send(new GetObjectCommand({Bucket:b,Key}));return {body:await r.Body!.transformToByteArray(),metadata:r.Metadata};};
-  for(const [anchored,margined] of [[false,true],[true,true],[false,false]]){
-    await scenario("0zg1 timeline race", `recovery republishes an interrupted publication before building on it (anchored=${anchored}, trailing margin=${margined})`, async () => {
-      const b=await bucket(),first=await server(b,endpoint,anchored?{BASINSYNC_BACKUP_INTERVAL_MS:"10"}:{});
-      await status(await commit(first.url,"orphan",a,0n),201);if(anchored)await eventually(()=>basinBackup(b),Boolean);
-      await status(await commit(first.url,"orphan",bytes("second"),1n),201);await stop(first.process);
-      const tail=await timelineTail(b),before=await object(b,tail),proxy=orphanProxy(b,new Set([tail]));
-      const margins=(body:Uint8Array)=>envelopes(body).at(-1)!,counter=(m:ReturnType<typeof margins>)=>new DataView(m.content.buffer,m.content.byteOffset,8).getBigUint64(0,true);
-      if(!margined){before.body=before.body.slice(0,margins(before.body).start);assert.notEqual(margins(before.body).format,6);await s3.send(new PutObjectCommand({Bucket:b,Key:tail,Body:before.body,Metadata:before.metadata}));}
-      const app=await server(b,proxy.url);assert.deepEqual(proxy.republished,[tail]);
-      const after=await object(b,tail),old=margins(before.body),margin=margins(after.body),start=margined?old.start:before.body.length;
-      assert.deepEqual(after.metadata,before.metadata,"republication keeps the metadata");
-      assert.equal(margin.start,start);assert.equal(after.body.length,start+24);assert.deepEqual(after.body.subarray(0,start),before.body.subarray(0,start),"only the trailing margin changes");
-      assert.equal(margin.format,6);if(margined)assert.equal(counter(margin),counter(old)+1n,"republication increments the trailing margin");
-      assert.equal((await fullStatus(app.url,"orphan")).latest?.viewpoint,1n);
-      await status(await commit(app.url,"orphan",bytes("third"),2n),201);await stop(app.process);
-      const restored=await server(b);assert.deepEqual(await latestBlob((await fullStatus(restored.url,"orphan")).latest!),bytes("third"));await stop(restored.process);
-    });
-  }
-  await scenario("0zg1 timeline race", "recovery that spends its margin retry limit republishing starts below the entry in progress, and its next batch replaces it", async () => {
-    const b=await bucket(),first=await server(b);await status(await commit(first.url,"orphan",a,0n),201);
-    const stuck=bytes("second"),holds=(body:Uint8Array)=>Buffer.from(body).includes(Buffer.from(stuck));
-    await status(await commit(first.url,"orphan",stuck,1n),201);await stop(first.process);
-    const tail=await timelineTail(b),proxy=orphanProxy(b,new Set([tail]),undefined,holds);
-    const app=await server(b,proxy.url,{BASINSYNC_MARGIN_RETRY_LIMIT:"2"});
-    assert.equal(proxy.attempts(),2,"republication stops at the limit");assert.deepEqual(proxy.republished,[]);
-    assert.equal((await fullStatus(app.url,"orphan")).latest?.viewpoint,0n,"the entry in progress is not recovered");
-    await status(await commit(app.url,"orphan",bytes("third"),1n),201);assert.deepEqual(proxy.republished,[tail]);
-    assert(!holds((await object(b,tail)).body),"the new batch replaced the stuck entry");await stop(app.process);
-    const restored=await server(b);assert.deepEqual(await latestBlob((await fullStatus(restored.url,"orphan")).latest!),bytes("third"));await stop(restored.process);
-  });
-  await scenario("0zg1 timeline race", "recovery that loses its republication takes what won", async () => {
-    const b=await bucket(),rival=await bucket(),first=await server(b);await status(await commit(first.url,"orphan",a,0n),201);
-    const base=await object(b,key(1n));await s3.send(new PutObjectCommand({Bucket:rival,Key:key(1n),Body:base.body,Metadata:base.metadata}));
-    await status(await commit(first.url,"orphan",bytes("interrupted"),1n),201);await stop(first.process);
-    const other=await server(rival);await status(await commit(other.url,"orphan",bytes("rival"),1n),201);await stop(other.process);
-    const won=await object(rival,key(2n)),proxy=orphanProxy(b,new Set([key(2n)]),async Key=>{await s3.send(new PutObjectCommand({Bucket:b,Key,Body:won.body,Metadata:won.metadata}));});
-    const app=await server(b,proxy.url);assert.deepEqual(proxy.republished,[]);assert.deepEqual((await object(b,key(2n))).body,won.body);
-    assert.deepEqual(await latestBlob((await fullStatus(app.url,"orphan")).latest!),bytes("rival"));
-    await status(await commit(app.url,"orphan",bytes("third"),2n),201);await stop(app.process);
-  });
-  // Sequence sentinels are excluded from search and replaced only with their observed ETag.
-  await scenario("0zg1 timeline race", "bucket-derived empty sentinel validators, atomic conditional replacement, metadata-only ETag caveat, exclusive search bounds, wrapped empty markers, margin signs, and snapshot recovery (1/3)", async () => {
-    const b=await bucket(),replaced=new Set<string>();
-    async function sentinel(Key:string){const r=await s3.send(new PutObjectCommand({Bucket:b,Key,Body:new Uint8Array(),Metadata:{reserved:"yes"}}));assert.equal(r.ETag,emptyETag);}
-    await sentinel(key(1n));await sentinel(epilogueKey(0n));await sentinel(`${objectKeys.basinEpilogue}${lex(0n)}`);
-    const proxy=relay((request,response)=>{
-      if(request.method==="PUT"&&request.headers.get("if-match")===emptyETag)replaced.add(decodeURIComponent(new URL(request.url).pathname.slice(b.length+2)));
-      return response;
-    });
-    let app=await server(b,proxy.url);
-    assert.equal((await fullStatus(app.url,"sentinel")).latest,null);
-    await status(await commit(app.url,"sentinel",new Uint8Array(),0n),201);
-    const markerKey=await flowKey(b,"sentinel",0n),sign=await signKey(b,"sentinel",0n);
-    await sentinel(markerKey);await sentinel(sign);await stop(app.process);
-    app=await server(b,proxy.url,{BASINSYNC_BACKUP_INTERVAL_MS:"10",BASINSYNC_CLEANUP_INTERVAL_MS:"10"});
-    await eventually(()=>basinBackup(b),Boolean);await eventually(()=>s3.send(new HeadObjectCommand({Bucket:b,Key:sign})),r=>r.ContentLength===24);
-    const markerObject=await s3.send(new GetObjectCommand({Bucket:b,Key:markerKey}));
-    const markerBytes=await markerObject.Body!.transformToByteArray();assert.equal(envelopeMessage(markerBytes).length,0);assert(markerBytes.length>0);assert.notEqual(markerObject.ETag,emptyETag);
-    for(const signKey of [sign]){
-      await eventually(()=>s3.send(new HeadObjectCommand({Bucket:b,Key:signKey})),head=>head.ContentLength!>=16);
-      const signObject=await s3.send(new GetObjectCommand({Bucket:b,Key:signKey}));const frames=envelopes(await signObject.Body!.transformToByteArray());assert.equal(frames.length,1);assert.equal(frames[0].format,6);assert.deepEqual(frames[0].content,new Uint8Array([1]));assert.notEqual(signObject.ETag,emptyETag);
-    }
-    await stop(app.process);
-    for(const Key of [key(1n),epilogueKey(0n),markerKey,sign])assert(replaced.has(Key),`ETag-guarded replacement: ${Key}`);
-    const saved=await basinBackup(b);assert(saved);await sentinel(epilogueKey((~unlex(saved.key.slice(objectKeys.basinEpilogue.length)))+1n));
-    const restored=await server(b);assert.equal((await fullStatus(restored.url,"sentinel")).latest?.viewpoint,0n);await stop(restored.process);
-  });
-  await scenario("0zg1 timeline race", "bucket-derived empty sentinel validators, atomic conditional replacement, metadata-only ETag caveat, exclusive search bounds, wrapped empty markers, margin signs, and snapshot recovery (2/3)", async () => {
+  // Without a recovery anchor, LIST is the documented way to find the tail.
+  await scenario("0zg1 timeline race", "unanchored recovery finds the Timeline tail with one ordered LIST", async () => {
     const b=await bucket(),unanchored={BASINSYNC_BACKUP_INTERVAL_MS:"0"},writer=await server(b,endpoint,unanchored);
     for(let n=0;n<3;n++)await status(await commit(writer.url,"bounds",bytes(`marker-${n}`),BigInt(n)),201);
     await stop(writer.process);
-    for(const n of [4n,16n,1n<<64n])await s3.send(new PutObjectCommand({Bucket:b,Key:key(n),Body:new Uint8Array()}));
-    // Empty sentinels sort before published entries. Ignore conditional reads to exercise length-based detection too.
-    // Without a recovery anchor, LIST is the documented way to find the tail.
     const reads:{method:string;url:URL}[]=[];
-    const proxy=relay((request,response)=>{reads.push({method:request.method,url:new URL(request.url)});return request.method==="HEAD"&&response.status===304?new Response(null,{status:200,headers:{"content-length":"0"}}):response;});
+    const proxy=relay((request,response)=>{reads.push({method:request.method,url:new URL(request.url)});return response;});
     const restored=await server(b,proxy.url,unanchored);
-    assert(reads.some(r=>r.method==="GET"&&r.url.searchParams.get("prefix")===objectKeys.timeline),"find the tail with an ordered LIST that skips sentinels");
+    assert(reads.some(r=>r.method==="GET"&&r.url.searchParams.get("prefix")===objectKeys.timeline),"find the tail with an ordered LIST");
     assert(!reads.some(r=>r.method==="HEAD"&&r.url.pathname.includes(`/${objectKeys.timeline}`)&&![key(3n),key(4n)].some(k=>r.url.pathname.endsWith(`/${k}`))),"LIST gives the tail without exponential probes; only the tail and the position past it may be checked");
     assert.equal((await fullStatus(restored.url,"bounds")).latest?.viewpoint,2n);
     await status(await commit(restored.url,"bounds",bytes("marker-3"),3n),201);
     assert.equal(markerAt(await get(b,4n),"bounds").viewpoint,"3");await stop(restored.process);
   });
-  await scenario("0zg1 timeline race", "bucket-derived empty sentinel validators, atomic conditional replacement, metadata-only ETag caveat, exclusive search bounds, wrapped empty markers, margin signs, and snapshot recovery (3/3)", async () => {
+  // Compaction replaces a marker with a tombstone by If-Match on the marker's ETag; replacement must have one winner.
+  await scenario("0zg1 timeline race", "conditional replacement by If-Match chooses one winner and rejects stale validators", async () => {
     const b=await bucket(),Key=epilogueKey(42n);
-    const original=await s3.send(new PutObjectCommand({Bucket:b,Key,Body:new Uint8Array(),Metadata:{owner:"first"}}));assert.equal(original.ETag,emptyETag);
-    const updated=await s3.send(new PutObjectCommand({Bucket:b,Key,Body:new Uint8Array(),IfMatch:original.ETag,Metadata:{owner:"second"}}));assert.equal(updated.ETag,original.ETag,"metadata-only changes do not supply a new fencing token");
+    const original=await s3.send(new PutObjectCommand({Bucket:b,Key,Body:wrapEnvelope(bytes("marker"),0),IfNoneMatch:"*"}));
     const outcomes=await Promise.all(Array.from({length:8},async(_,n)=>{try{await s3.send(new PutObjectCommand({Bucket:b,Key,Body:wrapEnvelope(bytes(`winner-${n}`),0),IfMatch:original.ETag}));return 200;}catch(e){return (e as {$metadata:{httpStatusCode:number}}).$metadata.httpStatusCode;}}));
     assert.equal(outcomes.filter(s=>s===200).length,1);assert.equal(outcomes.filter(s=>s===412).length,7);
-    await assert.rejects(s3.send(new PutObjectCommand({Bucket:b,Key,Body:wrapEnvelope(bytes("stale"),0),IfMatch:original.ETag})),(e:any)=>e.$metadata.httpStatusCode===412);
+    await assert.rejects(s3.send(new PutObjectCommand({Bucket:b,Key,Body:new Uint8Array([0xde,0xad]),IfMatch:original.ETag})),(e:any)=>e.$metadata.httpStatusCode===412);
   });
   // Flow Epilogue contents must never become a source of Basin state.
   await s3.send(new PutObjectCommand({Bucket:b,Key:`${objectKeys.userFlows}unrelated/epilogue/0`,Body:bytes("legacy, not a Timeline")}));
@@ -1060,7 +863,7 @@ try {
       const manifestBytes=await last.Body!.transformToByteArray(),manifest=previousEnvelope(manifestBytes,manifestBytes.length);
       query=toObject(new Uint8Array(manifest.content)) as any[];break;
     }
-    assert.equal(skipped,1);assert.equal(query[2],"sts/0/databasin/rangemanifest");
+    assert.equal(skipped,0,"servers append no margins");assert.equal(query[2],"sts/0/databasin/rangemanifest");
     const frames=commandFrames(stored);for(const frame of frames){assert.equal(frame.start%8,0);assert.equal(frame.end%8,0);}
     assert.deepEqual(Object.keys(query[3].envelopes),frames.slice(0,-1).map(e=>lex(BigInt(e.end-8))));
     const current=(await fullStatus(app.url,"public")).latest!;
@@ -1203,10 +1006,9 @@ try {
     await status(invalid,400);
     await stop(writer.process);await stop(observer.process);
   });
-  // Conditional sequence HEADs distinguish live entries from empty sentinels. Exercise both missing-key
-  // responses, an endpoint ignoring conditions, and failures that must not look absent.
-  for(const mode of ["native","missing-412","ignored","denied","unavailable"]){
-    await scenario("0zg1 timeline race", `conditional reads, 304/412/404 probe compatibility, and fail-closed authorization/service errors (mode=${mode})`, async () => {
+  // Sequence HEADs carry If-Match: *. Exercise both missing-key responses and failures that must not look absent.
+  for(const mode of ["native","missing-412","denied","unavailable"]){
+    await scenario("0zg1 timeline race", `conditional reads, 412/404 absence compatibility, and fail-closed authorization/service errors (mode=${mode})`, async () => {
     const b=await bucket();let present=0,absent=0;
     const proxy=relay((request,response)=>{
       const url=new URL(request.url),object=url.pathname.split("/").slice(2).join("/");
@@ -1214,10 +1016,10 @@ try {
       if(request.method!=="HEAD"||!object)return response;
       const probe=url.pathname.includes(`/${objectKeys.timeline}`);
       if(probe){
-        assert.equal(request.headers.get("if-none-match"),emptyETag);
+        assert.equal(request.headers.get("if-none-match"),null,"no validator is required to differ from anything");
         if(mode==="denied")return new Response(null,{status:403});
         if(mode==="unavailable")return new Response(null,{status:500});
-        if(response.status===200){present++;if(mode==="ignored")return new Response(null,{status:200,headers:response.headers});}
+        if(response.status===200)present++;
       }
       if(response.status===404){absent++;if(mode==="missing-412")return new Response(null,{status:412});}
       return response;
@@ -1240,7 +1042,7 @@ try {
     await stop(writer.process);await stop(observer.process);
     });
   }
-  passed("0zg1 timeline race", "conditional reads, 304/412/404 probe compatibility, and fail-closed authorization/service errors");
+  passed("0zg1 timeline race", "conditional reads, 412/404 absence compatibility, and fail-closed authorization/service errors");
   // Heap staging journals derived identifiers, never authentication material.
   await scenario("0zg3 shallow heap", "shallow heap reservations, partial errors, length-bound first-writer uploads, both generations, retries, Viewpoint checks, snapshots, service limits, and no persisted tokens", async () => {
     const b=await bucket(),stateDir=`${artifacts}/heap-state`;
@@ -1272,7 +1074,7 @@ try {
     for(const action of [actions.preview,actions.read]){assert.equal(action.headers["If-Match"],"*");const r=await fetch(action.url,{headers:action.headers});assert([404,412].includes(r.status));await r.arrayBuffer();}
     const first=await get(b,1n),tuples=eventTuples(first);
     assert.equal(tuples.length,1);assert.equal(tuples[0][2],"sts/0/databasin/ingestturso");
-    assert.equal(envelopes(first).length,2);assert.equal(commandFrames(first).length,2);assert.deepEqual(envelopes(first).at(-1)!.content,new Uint8Array(8));assert.deepEqual(rangesAt(first),[]);
+    assert.equal(envelopes(first).length,1);assert.equal(commandFrames(first).length,2);assert.deepEqual(rangesAt(first),[]);
     const delta=deltasAt(first).turso["default.turso"] as WalDelta;
     let image=ingestWal(delta.logical.base!,delta.physical.segments);
     const original=await inspectHeap(image,secret);assert.equal(original.length,7);assert.equal(original.etag,"");assert.equal(original.promoted,"");assert(original.retained);assert(Number.isFinite(Date.parse(original.reserved)));

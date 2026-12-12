@@ -48,7 +48,7 @@ on the same properties for the same reasons:
 | Lexidecimal: size prefixes | | ✓ | ✓ | | ✓ | ✓ |
 | Diffuse16: no panic, round trip, canonical | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | EnvBuf: no panic, round trip, canonical | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| EnvBuf: counter margins | | | ✓ | | ✓ | ✓ |
+| EnvBuf: margins | | | ✓ | | ✓ | ✓ |
 | FlexBuffers extensions: no panic, round trip, minimal magnitudes | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | FlexBuffers extensions: the minimal layout is unique | | ✓ | ✓ | | | ✓ |
 | CRC32C: appending is incremental | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -57,6 +57,10 @@ on the same properties for the same reasons:
 | JSON0: literals, reserved prefixes | ✓ | | ✓ | | | ✓ |
 | JSON0: base64 | | | | ✓ | ✓ | ✓ |
 | Flow ids | | | ✓ | | ✓ | ✓ |
+
+The rooms' margin proofs covered retry counter margins, which docs round 33
+removed; the kit now proves instead that a trailing margin of any content trims
+back to the margin-free prefix.
 
 A room's row may cover only part of a property, or a smaller bound. The kit
 (`scripts/cleanroom/kit/codec`, 28 harnesses) proves every row; `KANI.md` there
@@ -82,7 +86,7 @@ invariants:
 
 | Protocol | In every room (r3–r6) | In some, now in the kit |
 | --- | --- | --- |
-| Epilogue | acknowledged commits durable; one winner per position; gapless; rejections do not advance; nothing expected past the tail | sentinels trail (r3, r6); latest marker never compacted (r3) |
+| Epilogue | acknowledged commits durable; one winner per position; gapless; rejections do not advance; nothing expected past the tail | latest marker never compacted (r3) |
 | Timeline | 201s durable at their Milestone; Milestones and Flow Viewpoints gapless; state is the replay of its prefix; two-batch pipeline | predecessor chain (r3–r5); loses only races that begin after its probe (r5); anchors equal replay (r6); no request twice (r6) |
 | Heap | nothing retained is reclaimed; freed iff unretained; edges well formed; children before parents in marking and promotion; signs only for promoted graphs; tasks until signed | late and repeated DELETEs after id reuse (r3–r5); staging released only by its sweep (r3, r4) |
 
@@ -103,11 +107,9 @@ against another server's prepared batch.
 
 A finding from the kit: r4, r5, and r6 each reported that the docs could not both
 protect a publication in progress (a nonempty object with the empty-reference
-ETag) and replace sentinels with `If-Match` on that same ETag. A recovering
-server counted such an object as published and materialized it; a writer that
-had read the earlier sentinel could then replace it, leaving the server's state
-naming an entry that no longer existed. Recovery now republishes it first, or
-takes whatever wins that race.
+ETag) and replace sentinels with `If-Match` on that same ETag. Recovery then
+republished such an entry first. Docs round 33 removed sentinels, and with them
+the empty-reference ETag, so an entry is published once its bytes are there.
 
 The rooms' own proofs and specs are on their branches of the private
 [basinsync-cleanrooms](https://github.com/memoremix-ing/basinsync-cleanrooms)

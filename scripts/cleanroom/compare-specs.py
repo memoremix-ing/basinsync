@@ -18,13 +18,10 @@ import argparse, collections, concurrent.futures, importlib.util, json, pathlib,
 
 INTERFACE = {
     "epilogue": ("bucket up expected reply", {
-        "submit": "s vp body valid", "putNew": "s collide", "inspect": "s", "putOver": "s collide",
-        "rewrite": "s collide", "crash": "s", "restart": "s", "republish": "s collide",
-        "placeSentinel": "vp", "compact": "vp"}),
+        "submit": "s vp body valid", "putNew": "s", "crash": "s", "restart": "s", "compact": "vp"}),
     "timeline": ("timeline up applied replies anchors", {
         "submit": "s r", "prepare": "s batch", "publish": "s", "publishFail": "s written",
-        "probeFail": "s", "ack": "s", "catchUp": "s", "crash": "s", "restart": "s", "backup": "s",
-        "placeSentinel": "m"}),
+        "probeFail": "s", "ack": "s", "catchUp": "s", "crash": "s", "restart": "s", "backup": "s"}),
     "heap": ("rows edges young old viewpoint sweeping marking signs", {
         "reserve": "n", "upload": "n rev", "verify": "n", "commit": "roots", "sweepEdge": "vp n",
         "finishSweep": "vp", "releaseChild": "p c", "issueErase": "n", "landErase": "n rev",

@@ -12,14 +12,13 @@
 An arbitrary-precision nonnegative logical byte offset in a *Reservoir's*[~][reservoir]
 *Timeline*[~][timeline]. Start at zero and advance by each *DifferentialEvent's*[~][differential-event]
 *EnvBuf's*[~][envbuf] exact size, including its header, message, alignment padding,
-and footer. Separate trailing storage *margins*[~][margin] have no coordinate extent. Cleanup never renumbers coordinates.
+and footer. Trailing *margins*[~][margin] have no coordinate extent. Cleanup never renumbers coordinates.
 
-Changing, adding, or removing trailing retry *margins*[~][margin] does not change
-coordinates. *BulkManifest*[~][bulk-manifest] bytes and *BulkOrder*[~][bulk-order]
-*margins*[~][margin] also contribute nothing. *BulkOrders*[~][bulk-order] omit event
-storage suffixes and copy each event envelope unchanged. Physical
+*BulkManifest*[~][bulk-manifest] bytes contribute nothing either.
+*BulkOrders*[~][bulk-order] omit trailing *margins*[~][margin] and copy each event
+envelope unchanged. Physical
 offsets within their event prefix therefore equal relative logical coordinates;
 the *BulkManifest*[~][bulk-manifest] records plain exclusive ends.
 
-*CRC32C*[~][crc32c] accumulates over this entire run, independently of storage
+*CRC32C*[~][crc32c] accumulates over this entire run, independently of
 *margins*[~][margin] and archive footers.

@@ -71,7 +71,7 @@ fn concatenated_events_keep_boundaries_alignment_ranges_and_recovery() -> Result
     }
     let mut recovered = Basin::default();
     let frames = basinsync::envbuf::all(&feed)?;
-    assert_eq!(frames.len(), 7);
+    assert_eq!(frames.len(), 4);
     let mut end = feed.len();
     for frame in frames.iter().rev() {
         assert_eq!(*frame, basinsync::envbuf::before(&feed, end)?);
@@ -220,10 +220,10 @@ proptest::proptest! {
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(32)))]
-    /// Writers rewrite the trailing counter margin and may append more margins when they
-    /// retry a conditional PUT; none of that may change the entry's identity.
+    /// Servers write no margins, but readers skip any that follow an event; none may
+    /// change the entry's identity.
     #[test]
-    fn trailing_retry_margins_never_change_an_entry(
+    fn trailing_margins_never_change_an_entry(
         counter in proptest::prelude::any::<u64>(),
         margins in proptest::collection::vec(proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64), 0..4),
     ) {
@@ -232,11 +232,8 @@ proptest::proptest! {
         let second = stager.prepare(vec![command("f", "1")]).unwrap();
         let original = first.bytes();
         let mut stored = original.to_vec();
-        let mut margin = vec![];
-        basinsync::envbuf::append(&mut margin, &counter.to_le_bytes(), basinsync::envbuf::MARGIN).unwrap();
-        let start = event::envelope(original).unwrap().end;
-        stored[start..start + margin.len()].copy_from_slice(&margin);
-        proptest::prop_assert_eq!(stored.len(), original.len());
+        proptest::prop_assert_eq!(event::envelope(original).unwrap().end, original.len());
+        basinsync::envbuf::append(&mut stored, &counter.to_le_bytes(), basinsync::envbuf::MARGIN).unwrap();
         for margin in &margins {
             basinsync::envbuf::append(&mut stored, margin, basinsync::envbuf::MARGIN).unwrap();
         }
@@ -313,7 +310,11 @@ fn entries_reject_non_margin_suffixes_truncation_and_internal_margins() -> Resul
     // Margins within the command feed belong in its manifest; they cannot trail it.
     let mut internal = vec![0; 8];
     internal.extend_from_slice(event::envelope(original)?.content);
-    basinsync::envbuf::append_counter_margin(&mut internal, 0)?;
+    basinsync::envbuf::append(
+        &mut internal,
+        &0u64.to_le_bytes(),
+        basinsync::envbuf::MARGIN,
+    )?;
     let internal = basinsync::envbuf::finish_nested(internal)?;
     assert!(event::decode_entry(&internal).is_err());
     Ok(())

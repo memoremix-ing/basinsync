@@ -225,14 +225,17 @@ fn envbuf_accepted_is_canonical() {
     }
 }
 
-/// Counter margins are 24 bytes and carry any u64.
+/// A trailing margin of any eight-byte content trims back to the
+/// margin-free prefix.
 #[kani::proof]
-#[kani::unwind(26)]
-fn envbuf_counter_margin_any_u64() {
-    let c: u64 = kani::any();
-    let m = envbuf::counter_margin(c);
-    assert!(m.len() == 24);
-    assert!(envbuf::counter_margin_value(&m) == Ok(c));
+#[kani::unwind(50)]
+fn envbuf_trailing_margin_any_content() {
+    let bytes: [u8; 8] = kani::any();
+    let mut feed = [0u8; 48];
+    let prefix = envbuf::encode_into(envbuf::format::RAW, 3, b"x", &mut feed).unwrap();
+    let total = prefix + envbuf::encode_into(envbuf::format::MARGIN, 3, &bytes, &mut feed[prefix..]).unwrap();
+    assert!(total == 48);
+    assert!(envbuf::margin_free_len(&feed) == Ok(prefix));
 }
 
 // ------------------------------------------------------------ FlexBuffers

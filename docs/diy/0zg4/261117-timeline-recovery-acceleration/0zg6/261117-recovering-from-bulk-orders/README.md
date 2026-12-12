@@ -3,7 +3,6 @@ prerequisites:
   - 0zg4/261117-timeline-recovery-acceleration/0zg5/261117-creating-bulk-orders
 ---
 
-[analogue]: <../../../../../glossary/analogue.md>
 [basin]: <../../../../../glossary/basin.md>
 [basin-backup]: <../../../../../basin-backup.md>
 [benchmark]: <benchmark/benchmark.md>
@@ -15,7 +14,6 @@ prerequisites:
 [conditional-read]: <../../../../../glossary/conditional-read.md>
 [differential-event]: <../../../../../glossary/differential-event.md>
 [jet]: <../../../../../glossary/jet.md>
-[lexidecimal]: <../../../../../glossary/lexidecimal.md>
 [margin]: <../../../../../glossary/margin.md>
 [milestone]: <../../../../../glossary/milestone.md>
 [sha384]: <../../../../../glossary/sha384.md>

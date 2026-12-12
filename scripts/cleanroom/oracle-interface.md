@@ -29,7 +29,7 @@ an `error`, and an unknown `op` with `{"unsupported": true}`.
 | `timeline.key` | `milestone` | object key |
 | `timeline.milestone` | `key` | decimal string |
 | `flow.normalize` | `id` | canonical Flow ID |
-| `keys.prefixes` | none | object naming the longest stem shared by each family's object-key patterns: `timeline`, `basinEpilogue`, `analogue`, `kernelHeap`, `userHeap`, `userFlows` (each ending in `/`), and `emptySentinel` (the full key) |
+| `keys.prefixes` | none | object naming the longest stem shared by each family's object-key patterns: `timeline`, `basinEpilogue`, `analogue`, `kernelHeap`, `userHeap`, and `userFlows`, each ending in `/` |
 
 Name the program in `README.md` and make it buildable with your workspace's
 normal build command.

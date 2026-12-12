@@ -4,8 +4,8 @@ Quint specs of basinsync's protocols, following
 `../scripts/cleanroom/spec-interface.md`. They began as the clean rooms' spec kit
 and converged on 2026-12-10; change a protocol here before changing the server.
 
-- `epilogue.qnt`: one sequence of conditionally written objects, with sentinels,
-  ETag postconditions, races, recovery, and compaction;
+- `epilogue.qnt`: one sequence of conditionally created objects, with races,
+  recovery, and compaction;
 - `timeline.qnt`: the Basin Timeline's pipeline, races, catch-up, anchors, and
   recovery;
 - `heap.qnt`: reservations, sweeping, reclamation, marking, promotion, and signs;
@@ -106,3 +106,19 @@ bar, and the specs were declared converged on 2026-12-10. Their integration
 failures exposed two gaps outside what the specs model, which round 32 closes:
 which writes are sequence writes (markers, backup roots, and PromotionSigns
 retry their margins too) and how logs tie a request to its batch.
+
+Docs round 33 removes sequence sentinels. Sequence entries are plain
+conditional creates (`If-None-Match: *`): no reference object, no
+empty-object ETag that a write must avoid, and no margin retries, so servers
+append no margins and an entry is published once its bytes are there. A
+PromotionSign is one empty margin and a tombstone is the two bytes `de ad`; a
+zero-byte object at a sequence key is an invalid entry that halts any server
+reading it. `epilogue` loses `collide`, the retry limit, republication, and
+`start_orphaned`, and `timeline` loses `placeSentinel`. Operators lose the
+sentinel as a way to fence writers.
+
+Protocol room 13 (docs round 33) matched the kit both ways on every spec and
+rejected every mutant once "counts tombstones as unpublished" was marked
+`internal`: it changes no step, since the latest entry is always a data marker,
+and only the kit's own `gapless` sees it. The room found no contradiction; its
+gaps are ambiguities earlier rooms also raised.

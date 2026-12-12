@@ -27,7 +27,7 @@ export function encodeTuples(commands:(unknown[]|{margin:Uint8Array})[],coordina
     if(margin){if(lastMargin!==null)delete envelopes[lastMargin];envelopes[key]=null;lastMargin=key;}
     else{envelopes[key]=tuple.slice(0,3);lastMargin=null;}
   }
-  chunks.push(wrap(encode([Symbol.species,namespace,manifestPath,{envelopes,...(coordinate===undefined?{}:{coordinate})}])));return concat([wrap(concat(chunks),NESTED),wrap(new Uint8Array(8),MARGIN)]);
+  chunks.push(wrap(encode([Symbol.species,namespace,manifestPath,{envelopes,...(coordinate===undefined?{}:{coordinate})}])));return wrap(concat(chunks),NESTED);
 }
 export function encodeWalEvent(commands:Record<string,Marker>[],delta:WalDelta):Uint8Array {
   return encodeTuples([...commands.map(markers=>[Symbol.species,namespace,command,{markers}]),[Symbol.species,namespace,ingest,{turso:{"default.turso":delta}}]]);
@@ -41,7 +41,7 @@ function tuples(bytes:Uint8Array):{tuple:Reference;base:number}[] {
   const enveloped=bytes[0]===0x65&&bytes[1]===0x6e&&bytes[2]===0x56;
   if(enveloped){
     const physical=all(eventEnvelope(bytes).content),frames=physical.filter(e=>e.format!==MARGIN);assert(frames.length>=2);
-    assert.equal(physical.at(-1)!.end,frames.at(-1)!.end,"retry margin must be outside event envelope");
+    assert.equal(physical.at(-1)!.end,frames.at(-1)!.end,"margins must be outside the event envelope");
     const refs=frames.map(e=>{assert.equal(e.format,5);return toReference(new Uint8Array(e.content).buffer);});
     const manifest=refs.pop()!;assert.equal(manifest.get(0).symbolValue(),Symbol.species);assert.equal(manifest.get(1).stringValue(),namespace);assert.equal(manifest.get(2).stringValue(),manifestPath);
     const index=manifest.get(3).get("envelopes").toObject() as Record<string,unknown>;
@@ -101,4 +101,4 @@ export function manifestRange(bytes:Uint8Array):{start:number;end:number}|null {
 }
 export function entryDigest(bytes:Uint8Array):string {return createHash("sha384").update(coordinateBytes(bytes)).digest("hex");}
 export function coordinateLength(bytes:Uint8Array):number {return coordinateBytes(bytes).length;}
-export function trimRetryMargins(bytes:Uint8Array):Uint8Array {eventEnvelope(bytes);return coordinateBytes(bytes);}
+export function trimMargins(bytes:Uint8Array):Uint8Array {eventEnvelope(bytes);return coordinateBytes(bytes);}

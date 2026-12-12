@@ -7,7 +7,6 @@
 [context]: <glossary/context.md>
 [differential-event]: <glossary/differential-event.md>
 [diy/0zg2/261023-turso-reservoir-vfs]: <diy/0zg2/261023-turso-reservoir-vfs/README.md>
-[empty-sentinel]: <glossary/empty-sentinel.md>
 [envbuf]: <glossary/envbuf.md>
 [epilogue-protocol]: <epilogue-protocol.md>
 [flexbuffers]: <glossary/flexbuffers.md>
@@ -40,19 +39,15 @@ it covers may already be evicted. When its prefix is older than the anchor it ma
 load the anchor's snapshot instead of ingesting each event up to it, with the same result.
 Encode complemented *Milestones*[~][milestone] as *Lexidecimal*[~][lexidecimal],
 so newer entries sort first. Without a *CommitMarker*[~][commit-marker], LIST the
-lowest published key, skipping zero-byte *sentinels*[~][empty-sentinel], and
-replay from the beginning through that *Milestone*[~][milestone].
-Treat trailing *empty sentinels*[~][empty-sentinel] as exclusive upper search
-bounds. Recovery republishes a *publication in progress*[~][empty-sentinel] before
-ingesting it, whether LIST finds it at the tail or, after a search by probes, a
-read finds it at the position past the tail.
+lowest key, which is the latest published, and replay from the beginning through
+that *Milestone*[~][milestone].
 A nonempty object under the *Timeline*[~][timeline] prefix whose key is not a
 canonical complemented *Milestone*[~][milestone], among those recovery lists, is corruption; refuse to start. Leading *tombstones*[~][tombstone] occupy retired positions, not replayable
 entries; recovery needs a snapshot covering them. An empty *Timeline*[~][timeline] expects *Milestone*[~][milestone] one.
 Use *conditional reads*[~][conditional-read] for GETs and HEADs, including search probes.
 Retry a read that fails, by transport error or HTTP 408, 429, or 5xx, up to
 `BASINSYNC_READ_RETRY_LIMIT` (3) more times with exponential backoff from 100 ms; an
-answer such as 404, 304, or 412 is not a failure. A probe or catch-up read that
+answer such as 404 or 412 is not a failure. A probe or catch-up read that
 still fails, rather than finding the position absent, stops the server like a lost race.
 
 Commitflow tuples begin with `Symbol.species`, using the
@@ -67,7 +62,7 @@ map; readers accept any grouping that keeps each *Flow's*[~][flow]
 arbitrates competing writers. Concatenate zero or more *EnvBuf-wrapped*[~][envbuf]
 commitflow or `sts/0/databasin/commitkernel` tuples, one `sts/0/databasin/ingestturso` tuple, then a
 *range manifest*[~][range-manifest]. Wrap that command feed in one nested
-*EnvBuf*[~][envbuf] (`100`), then append a separate *counter margin*[~][margin]. Each tuple is its own
+*EnvBuf*[~][envbuf] (`100`). Each tuple is its own
 *FlexBuffers*[~][flexbuffers] document. The ingestion command's
 *state deltas*[~][turso-state] carry the Turso changes
 that materialize the recorded state; all requests wait for publication.
@@ -106,8 +101,8 @@ Regardless of in-flight limits, publication must follow
 Complete one *conditional PUT*[~][conditional-write] before starting the next;
 acknowledge a batch only after it and all predecessors are *published*[~][publication].
 Predecessor *digests*[~][sha384] cover the complete event *EnvBuf*[~][envbuf],
-including its header, message, alignment padding, and footer. Separate trailing
-retry *margins*[~][margin] are outside that identity.
+including its header, message, alignment padding, and footer, and no trailing
+*margins*[~][margin].
 
 `PUT /api/v0/epilogue` adds a `flow` string to the
 *commit details*[~][epilogue-protocol] and validates against that

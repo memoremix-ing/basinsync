@@ -10,7 +10,7 @@
  * The server's backup also publishes a reservation event before its
  * `commitkernel`, which timeline.qnt folds into the one backup event. The
  * reservation is invisible to the spec but takes a Milestone, so passes run
- * only where it cannot race: every pipeline drained, no sentinel past the tail.
+ * only where it cannot race: every pipeline drained.
  *
  * `start_racing` and `start_backedUp` are further initial states for the
  * driver to explore from.
@@ -32,7 +32,6 @@ module timeline_server {
     queue.get(s).length() == 0,
     not(isEvent(timeline, applied.get(s) + 1)),
     known.get(s) >= latestAnchor,
-    timeline.keys().forall(m => isEvent(timeline, m)),
     activity(timeline, applied.get(s)) > repairedAnchor(s) implies MILESTONES.contains(applied.get(s) + 1),
   }
 
@@ -59,8 +58,6 @@ module timeline_server {
     restart(s),
     nondet s = SERVERS.oneOf()
     all { passes(s), backup(s) },
-    nondet m = MILESTONES.oneOf()
-    placeSentinel(m),
   }
 
   // Both servers have prepared Milestone 1 from a drained pipeline: one of

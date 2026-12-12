@@ -1,6 +1,6 @@
 import { expect,test } from "bun:test";
 import { all,at,before,concat,wrap,readable,MARGIN, message, nestedMessage, NESTED } from "./envbuf";
-import { encodeWalEvent,encodeTuples,manifestPath,commandFrames,entryDigest,eventEnvelope,trimRetryMargins,rangesAt,eventTuples,deltasAt,type WalDelta } from "./events";
+import { encodeWalEvent,encodeTuples,manifestPath,commandFrames,entryDigest,eventEnvelope,trimMargins,rangesAt,eventTuples,deltasAt,type WalDelta } from "./events";
 import { encode,toObject } from "./flexbuffer";
 import { encode as lex } from "./lexidecimal";
 import { sha384 } from "./client";
@@ -61,13 +61,13 @@ test("independent EnvBuf event writer records absolute blob offsets across FlexB
   const bytes=encodeWalEvent(commands,{} as any),ranges=rangesAt(bytes);
   expect(eventTuples(bytes).length).toBe(commands.length+1);
   for(const range of ranges){expect(bytes.subarray(range.offset,range.offset+range.length)).toEqual(range.marker.blob);expect(sha384(range.marker.blob)).toBe(range.marker.sha384);}
-  const frames=commandFrames(bytes);expect(frames.length).toBe(commands.length+2);expect(before(bytes,bytes.length).format).toBe(MARGIN);for(const frame of frames)expect((frame.end-frame.start)%8).toBe(0);
+  const frames=commandFrames(bytes);expect(frames.length).toBe(commands.length+2);expect(eventEnvelope(bytes).end).toBe(bytes.length);for(const frame of frames)expect((frame.end-frame.start)%8).toBe(0);
 });
 
 test("ingestion-only events have one indexed command and no marker ranges",()=>{
   const delta:WalDelta={version:"test",logical:{base:null,header:new Uint8Array(),frames:[]},physical:{format:"sqlite-wal/1",base:"0",milestone:"1",parent:null,base_sha384:null,segments:[]}};
   const bytes=encodeWalEvent([],delta);
-  expect(all(bytes).length).toBe(2);expect(commandFrames(bytes).length).toBe(2);
+  expect(all(bytes).length).toBe(1);expect(commandFrames(bytes).length).toBe(2);
   expect(eventTuples(bytes).map(t=>t[2])).toEqual(["sts/0/databasin/ingestturso"]);
   expect(rangesAt(bytes)).toEqual([]);
   expect(deltasAt(bytes).turso["default.turso"]).toEqual(delta);
@@ -108,15 +108,15 @@ test("empty raw messages and empty margin are framed above the tombstone floor",
   }
 });
 
-test("Timeline identity excludes trailing retry margin while manifest ranges stay fixed",()=>{
+test("Timeline identity excludes trailing margins while manifest ranges stay fixed",()=>{
   const commands=[[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]];
   const bytes=encodeTuples(commands),identity=entryDigest(bytes),last=commandFrames(bytes).at(-1)!;
-  expect(all(bytes).at(-1)!.content).toEqual(new Uint8Array(8));
+  expect(identity).toBe(sha384(bytes));
   for(const counter of [0n,1n,256n,(1n<<64n)-1n]){
     const message=new Uint8Array(8);new DataView(message.buffer).setBigUint64(0,counter,true);
-    const retried=new Uint8Array(bytes);retried.set(wrap(message,MARGIN),eventEnvelope(bytes).end);expect(retried.length).toBe(bytes.length);
-    expect(entryDigest(retried)).toBe(identity);expect(sha384(retried)).not.toBe(identity);
-    expect(commandFrames(retried).filter(e=>e.format!==MARGIN).at(-1)!.start).toBe(last.start);
+    const padded=concat([bytes,wrap(message,MARGIN)]);
+    expect(entryDigest(padded)).toBe(identity);expect(sha384(padded)).not.toBe(identity);
+    expect(commandFrames(padded).filter(e=>e.format!==MARGIN).at(-1)!.start).toBe(last.start);
   }
 });
 
@@ -126,7 +126,7 @@ test("concatenated DifferentialEvents preserve borrowed feeds, relative manifest
     return encodeWalEvent([{flow:{viewpoint:"0",sha384:sha384(blob),blob,edges:[],context:{}}}],{} as any);
   });
   const bytes=concat([wrap(new Uint8Array([1]),MARGIN),...inputs]),frames=all(bytes);
-  expect(frames.map(f=>f.format)).toEqual([MARGIN,NESTED,MARGIN,NESTED,MARGIN,NESTED,MARGIN]);
+  expect(frames.map(f=>f.format)).toEqual([MARGIN,NESTED,NESTED,NESTED]);
   let end=bytes.length;for(const frame of [...frames].reverse()){expect(before(bytes,end)).toEqual(frame);end=frame.start;}expect(end).toBe(0);
   for(const [n,outer] of frames.filter(f=>f.format===NESTED).entries()){
     const event=bytes.subarray(outer.start,outer.end),feed=nestedMessage(event);
@@ -147,11 +147,11 @@ test("concatenated DifferentialEvents preserve borrowed feeds, relative manifest
 });
 
 test("external storage margins leave the complete event stable and reject other suffixes",()=>{
-  const stored=encodeTuples([[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]],0n),plain=trimRetryMargins(stored);
-  expect(all(stored).map(f=>f.format)).toEqual([NESTED,MARGIN]);
+  const stored=encodeTuples([[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]],0n),plain=trimMargins(stored);
+  expect(all(stored).map(f=>f.format)).toEqual([NESTED]);
   expect(entryDigest(stored)).toBe(sha384(plain));
   for(const margins of [[],[wrap(new Uint8Array(1),MARGIN)],[wrap(new Uint8Array(8),MARGIN),wrap(new Uint8Array(9),MARGIN)]]){
-    const bytes=concat([plain,...margins]);expect(trimRetryMargins(bytes)).toEqual(plain);expect(entryDigest(bytes)).toBe(entryDigest(stored));expect(eventTuples(bytes)).toEqual(eventTuples(stored));
+    const bytes=concat([plain,...margins]);expect(trimMargins(bytes)).toEqual(plain);expect(entryDigest(bytes)).toBe(entryDigest(stored));expect(eventTuples(bytes)).toEqual(eventTuples(stored));
   }
   for(const suffix of [wrap(new Uint8Array(),NESTED),wrap(new Uint8Array(),5),wrap(new Uint8Array(),0),wrap(new Uint8Array(8),MARGIN).subarray(0,23)]){
     const bytes=concat([plain,suffix]);expect(()=>eventTuples(bytes)).toThrow();expect(()=>entryDigest(bytes)).toThrow();

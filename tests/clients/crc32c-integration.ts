@@ -4,7 +4,7 @@ import {fixture} from "./analogue-fixture";
 import {commit} from "./client";
 import {key} from "./timeline";
 import {decodeBulkOrder} from "./bulkorder";
-import {trimRetryMargins,coordinateLength} from "./events";
+import {trimMargins,coordinateLength} from "./events";
 import {append,hex} from "./crc32c";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
@@ -18,7 +18,7 @@ try {
   for(let n=1;n<=count;n++){
     const response=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key(BigInt(n))})),body=await response.Body!.transformToByteArray();
     assert.equal(response.Metadata!.coordinate,String(coordinate));assert.equal(response.Metadata!["base-crc32c"],hex(prefix[n-1]));
-    prefix.push(append(prefix[n-1],trimRetryMargins(body)));coordinate+=coordinateLength(body);
+    prefix.push(append(prefix[n-1],trimMargins(body)));coordinate+=coordinateLength(body);
     assert.equal(response.Metadata!.crc32c,hex(prefix[n]));
   }
   async function verifyOrders(){
@@ -39,7 +39,7 @@ try {
   assert.equal((await f.recover(bucket,"bulk-parallel")).crc32c,hex(prefix[count]));
   const resumed=await f.server(bucket,{BASINSYNC_BULK_TARGET_BYTES:"262144",BASINSYNC_BULK_MAX_AGE_MS:"30000"});
   const response=await commit(resumed.url,"crc",new Uint8Array([99]),BigInt(count));assert.equal(response.status,201);await response.arrayBuffer();await f.stop(resumed.process);
-  const next=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key(BigInt(count+1))})),body=await next.Body!.transformToByteArray();prefix.push(append(prefix[count],trimRetryMargins(body)));
+  const next=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key(BigInt(count+1))})),body=await next.Body!.transformToByteArray();prefix.push(append(prefix[count],trimMargins(body)));
   assert.equal(next.Metadata!["base-crc32c"],hex(prefix[count]));assert.equal(next.Metadata!.crc32c,hex(prefix[count+1]));await verifyOrders();
   for(const mode of ["sequential","bulk-parallel","range-prefetch","bidirectional"])assert.equal((await f.recover(bucket,mode)).crc32c,hex(prefix[count+1]));
   await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:key(BigInt(count+1)),Body:body,Metadata:{...next.Metadata,crc32c:hex(prefix[count+1]^1)}}));

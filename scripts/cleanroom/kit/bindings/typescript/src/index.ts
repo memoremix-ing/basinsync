@@ -30,11 +30,7 @@ const lib = dlopen(path, {
   bsn_envbuf_decode_one: { args: [P, u64, P, P], returns: i32 },
   bsn_envbuf_validate_feed: { args: [P, u64, P, P], returns: i32 },
   bsn_envbuf_margin_free_len: { args: [P, u64, P, P], returns: i32 },
-  bsn_envbuf_counter_margin: { args: [u64, P], returns: V },
-  bsn_envbuf_standalone_margin: { args: [u8, P, P], returns: i32 },
-  bsn_envbuf_counter_margin_value: { args: [P, u64, P, P], returns: i32 },
-  bsn_envbuf_standalone_margin_value: { args: [P, u64, P, P], returns: i32 },
-  bsn_envbuf_bump_counter_margin: { args: [P, u64, P, P], returns: i32 },
+  bsn_envbuf_empty_margin: { args: [P], returns: V },
   bsn_flexbuffers_check_layout: { args: [P, u64, P], returns: i32 },
   bsn_flexbuffers_encode_extension: { args: [u8, P, u64, P], returns: i32 },
   bsn_flexbuffers_decode_extension: { args: [P, u64, P, P], returns: i32 },
@@ -48,7 +44,8 @@ const f = lib.symbols;
 /** Kinds of FlexBuffers extensions and JSON0 values. */
 export const Kind = { text: 0, bigint: 1, bytes: 2, wellKnownSymbol: 3, globalSymbol: 4 } as const;
 export type KindName = keyof typeof Kind;
-export const MARGIN_LEN = 24;
+/** Length of an empty margin, the bytes of a PromotionSign. */
+export const EMPTY_MARGIN_LEN = 16;
 
 /** An error the native library reported. */
 export class NativeError extends Error {}
@@ -197,41 +194,11 @@ export function envbufMarginFreeLen(feed: Uint8Array): number {
   return u64Out(f.bsn_envbuf_margin_free_len(b, len(b), v, err), v, err);
 }
 
-export function envbufCounterMargin(counter: bigint | number): Uint8Array {
-  const out = new Uint8Array(MARGIN_LEN);
-  f.bsn_envbuf_counter_margin(BigInt(counter), out);
+/** The 16-byte empty margin, the bytes of a PromotionSign. */
+export function envbufEmptyMargin(): Uint8Array {
+  const out = new Uint8Array(EMPTY_MARGIN_LEN);
+  f.bsn_envbuf_empty_margin(out);
   return out;
-}
-
-export function envbufStandaloneMargin(counter: number): Uint8Array {
-  const out = new Uint8Array(MARGIN_LEN);
-  const err = outBuf();
-  result(f.bsn_envbuf_standalone_margin(counter, out, err), err);
-  return out;
-}
-
-export function envbufCounterMarginValue(wire: Uint8Array): bigint {
-  const b = arg(wire);
-  const v = new BigUint64Array(1);
-  const err = outBuf();
-  result(f.bsn_envbuf_counter_margin_value(b, len(b), v, err), err);
-  return v[0]!;
-}
-
-export function envbufStandaloneMarginValue(wire: Uint8Array): number {
-  const b = arg(wire);
-  const v = new Uint8Array(1);
-  const err = outBuf();
-  result(f.bsn_envbuf_standalone_margin_value(b, len(b), v, err), err);
-  return v[0]!;
-}
-
-/** Increment `feed`'s trailing counter margin in place; returns the new counter. */
-export function envbufBumpCounterMargin(feed: Uint8Array): bigint {
-  const v = new BigUint64Array(1);
-  const err = outBuf();
-  result(f.bsn_envbuf_bump_counter_margin(arg(feed), feed.length, v, err), err);
-  return v[0]!;
 }
 
 /** Check a whole FlexBuffers document's layout rule; parse it with a FlexBuffers library afterwards. */

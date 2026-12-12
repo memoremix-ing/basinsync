@@ -136,11 +136,11 @@ impl Cache {
                     }
                     200 | 404 | 412 => {
                         if marker.status_code() == 200 {
-                            ensure!(
-                                marker.as_slice().is_empty()
-                                    || marker.as_slice() == crate::sequence::tombstone(bucket)?,
-                                "invalid kernel marker tombstone"
-                            );
+                            crate::sequence::check_short(
+                                bucket,
+                                &index.viewpoint.key()?,
+                                marker.as_slice(),
+                            )?;
                         }
                         let event = reader.get_retrying(timeline::key(&index.upstream)?).await?;
                         ensure!(
