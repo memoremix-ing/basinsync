@@ -1,3 +1,8 @@
+[workspace]
+members = ["rsocket"]
+# Turso and the clean-room kits are workspaces of their own.
+exclude = ["vendor", "scripts"]
+
 [package]
 name = "basinsync"
 version = "0.0.1"

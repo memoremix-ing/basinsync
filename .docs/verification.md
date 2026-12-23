@@ -3,6 +3,7 @@
 [epilogue-compaction]: <../docs/glossary/epilogue-compaction.md>
 [promotion-sign]: <../docs/glossary/promotion-sign.md>
 [retainer]: <../docs/glossary/retainer.md>
+[rsocket]: <../docs/glossary/rsocket.md>
 [tombstone]: <../docs/glossary/tombstone.md>
 [verus]: <https://github.com/verus-lang/verus>
 [young-generation]: <../docs/glossary/young-generation.md>
@@ -114,3 +115,20 @@ the empty-reference ETag, so an entry is published once its bytes are there.
 
 The rooms' own proofs and specs are on their branches of the private
 *basinsync-cleanrooms*[~][basinsync-cleanrooms] repository.
+
+## RSocket
+
+The *RSocket*[~][rsocket] crate is new, so its evidence is separate:
+
+| Evidence | Covers | Leaves out |
+| --- | --- | --- |
+| `specs/rsocket.qnt`, simulated | credit, order, single completion, cancellation, agreement of both ends, closing | sizes, encodings, time; no bounded proof: Apalache did not finish 3 steps in 15 minutes |
+| `quint-connect` traces | the Rust connection's state equals the spec's after every step | the Tokio driver |
+| Kani, `rsocket/src/kani_proofs.rs` | decoding never panics (40 bytes) and is stable (14 bytes, all but SETUP); SETUP and PAYLOAD round-trip; fragments fit and rejoin (6 bytes each of metadata and data) | longer frames, which proptests sample |
+| Interop matrix | every interaction against rsocket-java and rsocket-go | refusals, keepalive, and limits |
+
+The matrix agrees with rsocket-java throughout. As a client, rsocket-go sends one
+channel payload before any is granted, which fails its channels with this server;
+rsocket-java hides that by granting before it reads on. It also panics when a
+channel's responder cancels, and reports a response without a payload as an empty
+one. Its server showed no defect.

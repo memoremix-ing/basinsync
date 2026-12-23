@@ -1,4 +1,5 @@
 [development]: <../docs/development.md>
+[rsocket]: <../docs/glossary/rsocket.md>
 [turso]: <../docs/glossary/turso.md>
 
 # Repository development
@@ -23,7 +24,7 @@ both read them. Dependencies build optimized in the dev profile. Set
 
 `specs/` holds the protocols' Quint specs; change a protocol there before the
 server. The checks need the Quint CLI (`quint`, 0.33) on `PATH`: `specs/check.py`
-checks types, invariants, witnesses, and mutants (about ten minutes). Three
+checks types, invariants, witnesses, and mutants (about twelve minutes). Four
 drivers replay the specs' traces against this server, comparing state after
 every step:
 
@@ -36,10 +37,32 @@ every step:
   backup pass at `backup` (`basinsync::backup::hold`). The spec folds a
   backup's reservation into its `commitkernel` event, so the driver leaves
   reservations out of the Timeline it compares and numbers Milestones as the
-  spec does.
+  spec does;
+- `rsocket/src/connection/mbt.rs` runs `specs/rsocket.qnt` against two of the
+  `rsocket/` crate's connections, from each of the spec's starting states.
 
-The last two share an in-process S3 (`src/fake_s3.rs`) that holds requests
+The Epilogue and Timeline drivers share an in-process S3 (`src/fake_s3.rs`) that holds requests
 until the trace's step releases them. A `*_server.qnt` module pins the choices
 the server makes deterministically. `BASINSYNC_MBT_TRACES` (default 40)
 deepens these runs and `QUINT_SEED` reproduces one; the pipeline's take about
 a second a trace.
+
+## The `rsocket/` crate
+
+*RSocket*[~][rsocket] is a workspace crate of its own, so that its tests, traces,
+and proofs build without Turso. `frame` is the codec, `connection` the protocol
+without I/O, `socket` its Tokio driver, and `websocket` the transport. Change
+`specs/rsocket.qnt` before `connection`.
+
+`rsocket/interop/run.py` runs every client against every server among this
+crate, rsocket-java 1.1.5, and rsocket-go, about ten seconds once built. It needs
+Java 17 or later, fetches the jars locked in `interop/java/jars.txt` into
+`.local/`, and builds Go's peer from `interop/go`, pinned to a commit after its
+last release. It names rsocket-go's known defects and fails on anything else.
+
+Kani 0.68 proves the codec in about 90 seconds on five threads;
+`scripts/check.sh` leaves it out:
+
+```sh
+cargo kani -p basinsync-rsocket -j --output-format terse
+```

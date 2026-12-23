@@ -60,5 +60,24 @@
     ["records promotion before deleting young", "    retired.contains(key(n)),\n", "", "trace"],
     ["signs before promotion", "graph(committed.get(vp)).forall(n => live(n) and rows.get(n).promoted),\n    signs'", "signs'"],
     ["completes unsigned tasks", "signs.contains(vp),\n    marking'", "marking'"]
+  ],
+  "rsocket": [
+    ["handles requests before accepting the SETUP", "not(Set(\"closed\", \"awaiting\", \"deciding\").contains(ends.get(e).phase))\n  def stream", "not(Set(\"closed\", \"awaiting\").contains(ends.get(e).phase))\n  def stream"],
+    ["sends without credit", "known(e, id), s.outOpen, s.demand > 0, n <= PAYLOADS,", "known(e, id), s.outOpen, n <= PAYLOADS,", "with", "nondet x = knownWith(s => s.outOpen and s.demand > 0).oneOf()", "nondet x = knownWith(s => s.outOpen).oneOf()"],
+    ["charges credit per fragment", "else { end: update(end, id, { ...s, part: false, inOpen: not(last) })", "else { end: update(end, id, { ...s, part: false, credit: s.credit - 1, inOpen: not(last) })"],
+    ["replaces credit instead of adding to it", "demand: s.demand + f.n", "demand: f.n"],
+    ["delivers a payload's first fragment", "else if (f.part == 1) quiet(update(end, id, { ...s, credit: s.credit - 1, part: true }))", "else if (f.part == 1) { ...quiet(update(end, id, { ...s, credit: s.credit - 1, part: true })), signals: [signal(\"payload\", f.n, \"\")] }"],
+    ["a requester keeps sending after its CANCEL", "if (mine(e, id)) NOTHING else { ...stream(e, id), inOpen: false, part: false }", "{ ...stream(e, id), inOpen: false, part: false }"],
+    ["a responder's CANCEL ends the whole channel", "{ ...quiet(update(end, id, { ...s, outOpen: false })), signals: [signal(\"cancel\", 0, \"\")] }", "{ ...quiet(update(end, id, NOTHING)), signals: [signal(\"cancel\", 0, \"\")] }"],
+    ["ignores a requester's CANCEL once it completed", "if (not(mine(e, id)))\n        {", "if (not(mine(e, id)) and s.inOpen)\n        {", "with", "else if (s.outOpen)\n        {", "else if (s.outOpen and mine(e, id))\n        {"],
+    ["an ERROR ends only the peer's side", "{ ...quiet(update(end, id, NOTHING)), signals: ending(s, f.text) }", "{ ...quiet(update(end, id, { ...s, inOpen: false })), signals: ending(s, f.text) }"],
+    ["accepts payloads after COMPLETE", "    else if (not(s.inOpen)) quiet(end)\n", ""],
+    ["accepts a request on a stream in use", "if (live(s) or mine(e, id)) quiet(end)", "if (mine(e, id)) quiet(end)"],
+    ["accepts a request on its own stream number", "if (live(s) or mine(e, id)) quiet(end)", "if (live(s)) quiet(end)"],
+    ["a refusal closes an accepted connection", "if (e == \"client\" and not(end.accepted))", "if (e == \"client\")"],
+    ["processes a request it rejects", "{ ...quiet(end), out: if (f.text == \"fnf\") [] else [frame(\"ERROR\", \"REJECTED\", 0)] }", "{ ...asking(end, id, opened(f.text, f.n), f.last), out: [frame(\"ERROR\", \"REJECTED\", 0)] }"],
+    ["leaks a fire-and-forget stream", "outOpen: kind != \"fnf\", demand:", "outOpen: true, demand:"],
+    ["never answers a PING", "{ ...quiet(end), out: [frame(\"PONG\", \"\", f.n)] }", "quiet(end)"],
+    ["forgets streams still live when it closes", "    if (end.phase == \"closed\") { ...end, streams: IDS.mapBy(_ => NOTHING) } else end", "    end"]
   ]
 }

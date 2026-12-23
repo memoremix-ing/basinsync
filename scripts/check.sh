@@ -11,8 +11,9 @@ python3 specs/check.py
 mkdir -p .local/bin
 CGO_ENABLED=0 GOBIN="$PWD/.local/bin" go install github.com/versity/versitygw/cmd/versitygw@v1.11.0
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+python3 rsocket/interop/run.py
 cargo build --locked --examples
 cargo build --locked
 bun install --frozen-lockfile

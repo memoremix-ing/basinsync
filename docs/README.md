@@ -1,4 +1,5 @@
 [diy/0zg0/261022-shallow-epilogue-commits]: <diy/0zg0/261022-shallow-epilogue-commits/README.md>
+[diy/0zg0/261222-rsocket-over-websockets]: <diy/0zg0/261222-rsocket-over-websockets/README.md>
 [diy/0zg1/261023-basin-timeline-race]: <diy/0zg1/261023-basin-timeline-race/README.md>
 [diy/0zg2/261023-turso-reservoir-vfs]: <diy/0zg2/261023-turso-reservoir-vfs/README.md>
 [diy/0zg3/261024-basin-backup-recovery]: <diy/0zg3/261024-basin-backup-recovery/README.md>
@@ -49,6 +50,9 @@ Back up paired database graphs with
 
 Inspect request publication and background progress with
 *Observability*[~][diy/0zg8/261119-observability].
+
+Independently of the storage protocols, connect clients with
+*RSocket over WebSockets*[~][diy/0zg0/261222-rsocket-over-websockets].
 
 Audit storage layouts in the *object-key reference*[~][object-keys], and stored
 messages against the *message schemas*[~][message-schemas].
