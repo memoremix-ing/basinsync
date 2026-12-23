@@ -3,7 +3,8 @@
 //! Runs the server binary named by `BASINSYNC_SERVER` against an in-process S3 that
 //! delays every request, with clients that each keep `depth` requests unanswered
 //! on Flows of their own. Each argument is one run, `name=value` pairs joined by
-//! commas over the defaults below; each prints one JSON line.
+//! commas over the defaults below; each prints one JSON line. `follower=1` measures
+//! through a second server, and `takeover` that server's succession.
 use anyhow::{Context, Result, ensure};
 use basinsync::{
     deltaflow::{Append, Position, encode},
@@ -23,7 +24,7 @@ use std::{
 #[path = "../src/fake_s3.rs"]
 mod fake_s3;
 
-const DEFAULTS: [(&str, u64); 10] = [
+const DEFAULTS: [(&str, u64); 13] = [
     ("batch", 256),
     ("wait_ms", 2),
     ("latency_ms", 30),
@@ -34,6 +35,12 @@ const DEFAULTS: [(&str, u64); 10] = [
     ("bytes", 256),
     ("seconds", 3),
     ("backup_ms", 1000),
+    // 1: clients use a server that follows another.
+    ("follower", 0),
+    // Instead of throughput, time how long a follower takes to answer after its
+    // leader is killed (1) or told to stop (2).
+    ("takeover", 0),
+    ("timeout_ms", 10_000),
 ];
 
 struct Server(Child);
@@ -150,6 +157,30 @@ async fn client(
     Ok(latencies)
 }
 
+async fn ready(jet: &str) -> Result<()> {
+    for attempt in 0.. {
+        match tokio::net::TcpStream::connect(jet).await {
+            Ok(_) => break,
+            Err(error) => ensure!(attempt < 200, "server not ready: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// Append one event to the Flow that no client uses, on a connection of its own.
+async fn append(jet: &str, at: Position) -> Result<()> {
+    let event = envbuf::nest(&envbuf::wrap(b"event")?)?;
+    let update = if at.update.is_empty() { "one" } else { "two" };
+    let events = vec![(update.into(), event)];
+    let request = encode(&BTreeMap::from([("extra".into(), Append { at, events })]))?;
+    let url = format!("ws://{jet}");
+    let limits = Limits::default();
+    let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
+    let (_sender, mut receiver) = socket.request_channel(Payload::new(request), 1)?;
+    accepted(receiver.recv().await)
+}
+
 fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
     let runtime = tokio::runtime::Runtime::new()?;
     let (fake, mut gates) = Fake::start(&runtime, &["kernelspace/", "userspace/"], &["bench"]);
@@ -165,39 +196,83 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
     });
     let bucket = fake.bucket(&name);
     let flows = (0..run["clients"]).flat_map(|id| (0..run["flows"]).map(move |i| flow(id, i)));
+    let flows = flows.chain(["extra".into()]);
     runtime.block_on(create_flows(&bucket, flows.collect()))?;
 
-    let jet = format!("127.0.0.1:{}", free_port()?);
-    let server = std::env::var("BASINSYNC_SERVER").context("set BASINSYNC_SERVER")?;
-    let _server = Server(
-        Command::new(server)
-            .envs([
-                ("S3_ENDPOINT", fake.endpoint()),
-                ("S3_BUCKET", &name),
-                ("AWS_ACCESS_KEY_ID", "bench"),
-                ("AWS_SECRET_ACCESS_KEY", "bench"),
-                ("BASINSYNC_LISTEN", "127.0.0.1:0"),
-                ("BASINSYNC_JET_LISTEN", &jet),
-                ("BASINSYNC_JET_BATCH_MAX", &run["batch"].to_string()),
-                ("BASINSYNC_JET_BATCH_WAIT_MS", &run["wait_ms"].to_string()),
+    let start = |iroh: bool| -> Result<(Server, String)> {
+        let jet = format!("127.0.0.1:{}", free_port()?);
+        let server = std::env::var("BASINSYNC_SERVER").context("set BASINSYNC_SERVER")?;
+        let mut command = Command::new(server);
+        command.envs([
+            ("S3_ENDPOINT", fake.endpoint()),
+            ("S3_BUCKET", &name),
+            ("AWS_ACCESS_KEY_ID", "bench"),
+            ("AWS_SECRET_ACCESS_KEY", "bench"),
+            ("BASINSYNC_LISTEN", "127.0.0.1:0"),
+            ("BASINSYNC_JET_LISTEN", &jet),
+            ("BASINSYNC_JET_BATCH_MAX", &run["batch"].to_string()),
+            ("BASINSYNC_JET_BATCH_WAIT_MS", &run["wait_ms"].to_string()),
+            (
+                "BASINSYNC_BACKUP_INTERVAL_MS",
+                &run["backup_ms"].to_string(),
+            ),
+            ("RUST_LOG", "error"),
+        ]);
+        if iroh {
+            command.envs([
+                ("BASINSYNC_IROH_LISTEN", "127.0.0.1:0"),
                 (
-                    "BASINSYNC_BACKUP_INTERVAL_MS",
-                    &run["backup_ms"].to_string(),
+                    "BASINSYNC_LEADER_TIMEOUT_MS",
+                    &run["timeout_ms"].to_string(),
                 ),
-                ("RUST_LOG", "error"),
-            ])
-            .stdout(Stdio::null())
-            .spawn()?,
-    );
+            ]);
+        }
+        let server = Server(command.stdout(Stdio::null()).spawn()?);
+        runtime.block_on(ready(&jet))?;
+        Ok((server, jet))
+    };
+    let paired = run["follower"] != 0 || run["takeover"] != 0;
+    let (mut leader, mut jet) = start(paired)?;
+    let _follower = if paired {
+        // A follower finds its leader by the latest event.
+        runtime.block_on(append(&jet, Position::default()))?;
+        let (follower, address) = start(true)?;
+        jet = address;
+        Some(follower)
+    } else {
+        None
+    };
+    if run["takeover"] != 0 {
+        // Let it finish looking for its leader.
+        std::thread::sleep(Duration::from_secs(1));
+        let stopped = Instant::now();
+        if run["takeover"] == 1 {
+            leader.0.kill()?;
+        } else {
+            let pid = leader.0.id().to_string();
+            Command::new("kill").args(["-TERM", &pid]).status()?;
+        }
+        let at = Position {
+            milestone: 1u8.into(),
+            update: b"one".to_vec(),
+        };
+        let attempts = runtime.block_on(async {
+            for attempt in 1.. {
+                if append(&jet, at.clone()).await.is_ok() {
+                    return attempt;
+                }
+            }
+            0
+        });
+        let result = serde_json::json!({
+            "seconds": (stopped.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+            "attempts": attempts,
+        });
+        runtime.shutdown_background();
+        return Ok(serde_json::json!({"run": run, "result": result}));
+    }
     let url = format!("ws://{jet}");
     let mut latencies: Vec<f64> = runtime.block_on(async {
-        for attempt in 0.. {
-            match tokio::net::TcpStream::connect(&jet).await {
-                Ok(_) => break,
-                Err(error) => ensure!(attempt < 200, "server not ready: {error}"),
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
         // Leave out the first second, while Flows are looked up and credit grows.
         let start = Instant::now() + Duration::from_secs(1);
         let end = start + Duration::from_secs(run["seconds"]);

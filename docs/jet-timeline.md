@@ -14,6 +14,7 @@
 [etag]: <glossary/etag.md>
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
+[follower-protocol]: <follower-protocol.md>
 [jet]: <glossary/jet.md>
 [kernelspace]: <glossary/kernelspace.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -165,6 +166,8 @@ bytes. A *Jet*[~][jet] that loses a race, or whose *publication*[~][publication]
 fails, stops alone: answer what is unpublished with `stopped`, close its
 connections, and refuse new ones until the server restarts, while the
 *Basin*[~][basin] carries on. When the *Basin*[~][basin] stops, the server does.
+With an *iroh endpoint*[~][follower-protocol], a *Jet*[~][jet] repeats what failed,
+and follows the winner of a lost race, instead.
 
 `kernel.turso` is the *Basin's*[~][basin], with `jet` as the internal owner.
 `default.turso` holds what validation needs, and the index of every

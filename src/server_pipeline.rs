@@ -1,6 +1,11 @@
 use super::*;
-use basinsync::object_read::Retrying;
+use crate::server_role::Update;
+use basinsync::{
+    follower::{Lost, author},
+    object_read::Retrying,
+};
 use std::collections::BTreeMap;
+use tokio::sync::broadcast;
 
 /// Test-only progress reports for the pipeline's model-based tests, which
 /// wait until the server can make no progress without them.
@@ -113,7 +118,7 @@ fn submission_outcome<T>(
 pub(super) trait Work: Sized + Send + 'static {
     type Reply: Answer;
     /// What preparation needs besides the Reservoir's own state.
-    type Context: Send + 'static;
+    type Context: Clone + Send + 'static;
     fn kernel(request: basinsync::kernel::Request) -> Self;
     fn barrier(reply: oneshot::Sender<Result<()>>) -> Self;
     /// Its size, if it can share a batch.
@@ -275,8 +280,15 @@ impl<R: Answer> Publication<R> {
 struct Stop {
     signal: watch::Sender<bool>,
     batches: Arc<Semaphore>,
+    lost: watch::Sender<Option<Lost>>,
 }
 impl Stop {
+    /// Say why, before anything is answered `stopped`.
+    fn because(&self, error: &anyhow::Error) {
+        if let Some(lost) = error.downcast_ref::<Lost>() {
+            self.lost.send_replace(Some(lost.clone()));
+        }
+    }
     fn stop(&self) {
         self.signal.send_replace(true);
         self.batches.close();
@@ -288,15 +300,26 @@ impl Drop for Stop {
     }
 }
 
+/// Who hears of each publication.
+struct Outlets {
+    backups: watch::Sender<Option<timeline::Snapshot>>,
+    orders: Option<mpsc::Sender<basinsync::analogue::DurableEvent>>,
+    updates: broadcast::Sender<Update>,
+}
+
 async fn publish<R: Answer>(
     bucket: Site,
     mut queue: mpsc::Receiver<Publication<R>>,
     published: watch::Sender<timeline::Prefix>,
     stop: Stop,
     mut halted: watch::Receiver<bool>,
-    backups: Option<watch::Sender<Option<timeline::Snapshot>>>,
-    orders: Option<mpsc::Sender<basinsync::analogue::DurableEvent>>,
+    outlets: Outlets,
 ) -> Result<()> {
+    let Outlets {
+        backups,
+        orders,
+        updates,
+    } = outlets;
     let mut prefix = published.borrow().clone();
     let result = async {
         loop {
@@ -321,15 +344,20 @@ async fn publish<R: Answer>(
                     async {
                     batch.trace.publishing();
                     let snapshot = batch.prepared.as_ref().and_then(|p| p.snapshot());
+                    let mut update = None;
                     let next = match batch.prepared.take() {
                         Some(prepared) => match obs::measured("publish", bucket.reservoir.operation("timeline", "jet_timeline"), prepared.publish_with_bytes(&bucket, &prefix)).await {
                             Ok((next, bytes)) => {
+                                if bucket.identity.is_some() {
+                                    update = Some(Update { milestone: next.milestone().clone(), event: bytes.as_slice().into() });
+                                }
                                 if let Some(orders) = &orders {
                                     let _ = orders.try_send(basinsync::analogue::DurableEvent { milestone: next.milestone().clone(), bytes });
                                 }
                                 next
                             },
                             Err(error) => {
+                                stop.because(&error);
                                 batch.finish(false, &prefix);
                                 return Err(error);
                             }
@@ -340,7 +368,11 @@ async fn publish<R: Answer>(
                     let advanced = next != prefix;
                     prefix = next;
                     published.send_replace(prefix.clone());
-                    if let (Some(backups), Some(snapshot)) = (&backups, snapshot) {
+                    // Only now, so whoever subscribes and then reads the prefix misses nothing.
+                    if let Some(update) = update {
+                        let _ = updates.send(update);
+                    }
+                    if let Some(snapshot) = snapshot {
                         backups.send_replace(Some(snapshot));
                     }
                     if advanced {
@@ -363,7 +395,7 @@ async fn publish<R: Answer>(
                     anyhow::ensure!(next.milestone() >= prefix.milestone() && (next.milestone() != prefix.milestone() || next == prefix), "refreshed prefix disagrees with publication");
                     prefix = next;
                     published.send_replace(prefix.clone());
-                    if let (Some(backups), Some(snapshot)) = (&backups, snapshot) {
+                    if let Some(snapshot) = snapshot {
                         backups.send_replace(Some(snapshot));
                     }
                     let _ = reply.send(Ok(prefix.clone()));
@@ -396,6 +428,7 @@ pub(super) struct Preparation<W: Work> {
     pub batch_wait: Duration,
     status_probe_max_age: Duration,
     last_probe: Option<tokio::time::Instant>,
+    lost: watch::Sender<Option<Lost>>,
 }
 impl<W: Work> Preparation<W> {
     pub async fn next(&mut self, queue: &mut mpsc::Receiver<W>) -> Result<Option<W>> {
@@ -484,7 +517,24 @@ impl<W: Work> Preparation<W> {
                 .last_probe
                 .is_none_or(|last| started.duration_since(last) >= self.status_probe_max_age)
         {
-            timeline::refresh_if_advanced(&self.bucket, &mut basin).await?;
+            if self.bucket.identity.is_some() {
+                // Another server's event here is a lost race.
+                let next = &basin.milestone + 1u8;
+                let taken = self
+                    .bucket
+                    .persist(|| timeline::exists(&self.bucket, &next))
+                    .await?;
+                if taken {
+                    let key = timeline::key(self.bucket.reservoir, &next)?;
+                    let leader = self.bucket.persist(|| author(&self.bucket, &key)).await?;
+                    let lost = Lost { leader };
+                    // Before returning, which drops the requests at hand.
+                    self.lost.send_replace(Some(lost.clone()));
+                    return Err(lost.into());
+                }
+            } else {
+                timeline::refresh_if_advanced(&self.bucket, &mut basin).await?;
+            }
             self.last_probe = Some(started);
         }
         let (reply, complete) = oneshot::channel();
@@ -740,14 +790,18 @@ impl Preparation<Message> {
                             let location = location.context("missing committed marker location")?;
                             let access = if location.length == 0 {
                                 None
-                            } else if basinsync::epilogue::matches_marker(
-                                &self.bucket,
-                                &flow,
-                                &revision,
-                                &viewpoint,
-                                &location,
-                            )
-                            .await?
+                            } else if self
+                                .bucket
+                                .persist(|| {
+                                    basinsync::epilogue::matches_marker(
+                                        &self.bucket,
+                                        &flow,
+                                        &revision,
+                                        &viewpoint,
+                                        &location,
+                                    )
+                                })
+                                .await?
                             {
                                 Some(
                                     basinsync::range_get::presign(
@@ -1116,7 +1170,6 @@ impl<W: Work> Worker<W> {
             drop(kernel_queue);
             None
         };
-        let backups = Some(targets);
         let (output, receiver) = mpsc::channel(PIPELINE_BATCHES - 1);
         let published_rx = published.subscribe();
         let (signal, halted) = watch::channel(false);
@@ -1132,6 +1185,7 @@ impl<W: Work> Worker<W> {
         let stop = Stop {
             signal,
             batches: batches.clone(),
+            lost: self.lost.clone(),
         };
         // An invalid entry found by any task stops publication as a lost race does.
         let mut invalid = basinsync::sequence::invalid_entries(&self.bucket);
@@ -1149,8 +1203,11 @@ impl<W: Work> Worker<W> {
             published,
             stop.clone(),
             halted.clone(),
-            backups,
-            analogue_enabled.then_some(orders),
+            Outlets {
+                backups: targets,
+                orders: analogue_enabled.then_some(orders),
+                updates: self.updates,
+            },
         ));
         let coordination_queue = self.maintenance.clone();
         let cleanup_job = W::upkeep(
@@ -1198,6 +1255,7 @@ impl<W: Work> Worker<W> {
             batch_wait: self.settings.batch_wait,
             status_probe_max_age: self.settings.status_probe_max_age,
             last_probe: None,
+            lost: self.lost.clone(),
         };
         let result = W::prepare(&mut preparation, &mut queue).await;
         if let Err(error) = &result {
@@ -1234,6 +1292,9 @@ impl<W: Work> Worker<W> {
             .clone()
         {
             anyhow::bail!("stopped at a zero-byte invalid entry: {key}");
+        }
+        if self.lost.borrow().is_some() {
+            return Ok(());
         }
         result.and(publication)
     }

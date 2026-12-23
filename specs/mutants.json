@@ -99,5 +99,19 @@
     ["plans from the last uploaded BulkOrder", "lowest: endOf(plannedBy(timeline, applied.get(s)), f)", "lowest: endOf(uploadedBy(timeline, applied.get(s)), f)"],
     ["plans events that are not published", " and o.highest <= latest.get(o.flow).milestone + 1)", ")"],
     ["records BulkOrders it has not found", "      .filter(o => objects.keys().contains(o))\n", ""]
+  ],
+  "follower": [
+    ["overwrites an event", "    not(batch.get(s).landed),\n    not(isEvent(timeline, applied(s) + 1)),\n", "    not(batch.get(s).landed),\n"],
+    ["answers before the event is written", "    batch.get(s).open,\n      batch.get(s).landed,\n", "    batch.get(s).open,\n"],
+    ["takes another server's event for its own", "    batch.get(s).open,\n      batch.get(s).landed,\n", "    batch.get(s).open,\n      isEvent(timeline, applied(s) + 1),\n"],
+    ["hands back a batch that was written", "      not(b.landed),\n      isEvent(timeline, applied(s) + 1),", "      b.landed or isEvent(timeline, applied(s) + 1),"],
+    ["forwards again after losing contact", "if (unknown.contains(r)) \"stopped\" else replies.get(r)),\n      client' = NAMES.mapBy(r => if (unknown.contains(r)) \"\" else client.get(r)),\n      sent' = NAMES.mapBy(r => if (unknown.contains(r)) \"\" else sent.get(r)),\n      work' = work,", "replies.get(r)),\n      client' = client,\n      sent' = NAMES.mapBy(r => if (unknown.contains(r)) \"\" else sent.get(r)),\n      work' = work,"],
+    ["hands back requests it still holds", "      work' = work.set(s, Set()),\n      sent' = NAMES.mapBy(r => if (back", "      work' = work,\n      sent' = NAMES.mapBy(r => if (back"],
+    ["keeps unpublished state", "state' = state.set(f, prefixOf(timeline, if (follows.get(f) == \"\") newest else base.get(f))),", "state' = state,"],
+    ["leads without rebuilding", "    clean.get(f),\n    applied(f) == newest,\n    role'", "    role'"],
+    ["applies updates across a gap", "    updates.get(f)[0].milestone <= applied(f) + 1,\n", ""],
+    ["applies updates it already has", "if (u.milestone > applied(f)) state.setBy(", "if (true) state.setBy("],
+    ["keeps followers after losing", "follows' = SERVERS.mapBy(f => if (f == s or follows.get(f) == s) \"\" else follows.get(f)),\n      updates' = SERVERS.mapBy(f => if (f == s or follows.get(f) == s) [] else updates.get(f)),\n      base' = base, client' = client,", "follows' = follows,\n      updates' = updates,\n      base' = base, client' = client,"],
+    ["follows a server that only follows", "      role.get(l) == \"leading\",\n      follows' = follows.set(f, l),", "      follows' = follows.set(f, l),"]
   ]
 }

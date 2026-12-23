@@ -592,7 +592,7 @@ pub async fn run(
             .await;
             if let Err(error) = result {
                 tracing::warn!(%error, milestone=%next, "BulkOrder source will retry");
-                if closing || targets.has_changed().is_err() {
+                if closing || events.is_closed() {
                     return;
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -637,7 +637,7 @@ pub async fn run(
                 }
                 Err(error) => {
                     tracing::warn!(%error, "BulkOrder upload will retry");
-                    if closing || targets.has_changed().is_err() {
+                    if closing || events.is_closed() {
                         return;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -651,13 +651,18 @@ pub async fn run(
         if closing {
             return;
         }
-        if builder.is_some() {
-            tokio::select! {
-                changed = targets.changed() => closing = changed.is_err(),
-                _ = tokio::time::sleep_until(started + config.max_age) => {},
-            }
-        } else {
-            closing = targets.changed().await.is_err();
+        // The publisher drops `events` when it ends, though `targets` may outlive it.
+        tokio::select! {
+            changed = targets.changed() => closing = changed.is_err(),
+            event = events.recv() => match event {
+                Some(event) => {
+                    if event.milestone >= next && cached.len() < 2 {
+                        cached.insert(event.milestone, event.bytes);
+                    }
+                }
+                None => closing = true,
+            },
+            _ = tokio::time::sleep_until(started + config.max_age), if builder.is_some() => {},
         }
     }
 }

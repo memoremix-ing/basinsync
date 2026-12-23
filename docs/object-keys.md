@@ -9,6 +9,7 @@
 [derived-subkey]: <glossary/derived-subkey.md>
 [envbuf]: <glossary/envbuf.md>
 [flow]: <glossary/flow.md>
+[follower-protocol]: <follower-protocol.md>
 [heap]: <glossary/heap.md>
 [jet]: <glossary/jet.md>
 [kernelspace]: <glossary/kernelspace.md>
@@ -45,6 +46,7 @@ All S3 key patterns, relative to the configured bucket:
 | *Jet*[~][jet] *PromotionSign*[~][promotion-sign] | `kernelspace/jet/epilogue/${lex(viewpoint)}` |
 | *Jet*[~][jet] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `kernelspace/jet/heap/young/${node_id}/${node_revision}` |
 | *Jet*[~][jet] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `kernelspace/jet/heap/old/${node_id}/${node_revision}` |
+| Server's *endpoint object*[~][follower-protocol] | `kernelspace/endpoints/${endpoint_id}` |
 | *Flow*[~][flow] *CommitMarker*[~][commit-marker] | `userspace/flows/${flow}/${flow_revision}/epilogue/${lex(~viewpoint)}` |
 | *Flow*[~][flow] *PromotionSign*[~][promotion-sign] | `userspace/flows/${flow}/${flow_revision}/epilogue/${lex(viewpoint)}` |
 | *Flow*[~][flow] *Analogue*[~][analogue] *BulkOrder*[~][bulk-order] | `userspace/flows/${flow}/${flow_revision}/analogue/${lex(~lowest)}/${lex(~highest)}/v0/${bulkmanifest_start}/${coordinate}` |
@@ -57,7 +59,7 @@ start at zero; *Milestones*[~][milestone] start at one.
 *Revisions*[~][revision] are lowercase UUIDv4 strings. A *Flow's*[~][flow]
 revision is assigned at its first commit; each *node*[~][node] allocation gets a
 new revision, shared across both generations. Object keys must fit S3's
-1024-byte limit.
+1024-byte limit. `endpoint_id` is 64 lowercase hexadecimal digits.
 
 ## Flow ids
 

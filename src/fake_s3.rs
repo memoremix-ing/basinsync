@@ -183,6 +183,10 @@ impl Store {
                 (StatusCode::OK, [("etag", etag)]).into_response()
             };
         }
+        if method == Method::DELETE {
+            self.objects.remove(key);
+            return StatusCode::NO_CONTENT.into_response();
+        }
         let Some(object) = current else {
             return StatusCode::NOT_FOUND.into_response();
         };

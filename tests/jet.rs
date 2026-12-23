@@ -19,7 +19,10 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{sleep, timeout},
+};
 
 #[path = "../src/fake_s3.rs"]
 mod fake_s3;
@@ -44,7 +47,7 @@ fn free_address() -> Result<String> {
 }
 
 impl Server {
-    async fn start(fake: &Fake, bucket: &str) -> Result<Self> {
+    async fn start(fake: &Fake, bucket: &str, environment: &[(&str, &str)]) -> Result<Self> {
         let (http, jet) = (free_address()?, free_address()?);
         let process = Command::new(env!("CARGO_BIN_EXE_basinsync"))
             .envs([
@@ -56,6 +59,7 @@ impl Server {
                 ("BASINSYNC_JET_LISTEN", &jet),
                 ("BASINSYNC_BACKUP_INTERVAL_MS", "0"),
             ])
+            .envs(environment.iter().copied())
             .stdout(Stdio::null())
             .spawn()?;
         let server = Self { process, http, jet };
@@ -87,6 +91,16 @@ impl Server {
         ensure!(reply.error.is_none(), "{:?}", reply.error);
         Ok((sender, receiver))
     }
+    /// The status and text of a page.
+    async fn get(&self, path: &str) -> Result<(u16, String)> {
+        let mut stream = tokio::net::TcpStream::connect(&self.http).await?;
+        let request = format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        timeout(PATIENCE, stream.read_to_string(&mut response)).await??;
+        let status = response.split(' ').nth(1).context("no status")?.parse()?;
+        Ok((status, response))
+    }
     /// Ask it to stop, as a supervisor would.
     async fn terminate(mut self) -> Result<ExitStatus> {
         let pid = self.process.id().to_string();
@@ -108,6 +122,25 @@ impl Server {
     }
 }
 
+/// Create `flow`, as another server would.
+async fn seed(site: &Site) -> Result<()> {
+    let state = timeline::State::default();
+    let prefix = state.prefix();
+    let marker = event::Marker {
+        context: Default::default(),
+        edges: Default::default(),
+        verified: Default::default(),
+        viewpoint: "0".into(),
+        sha384: event::digest(&[]),
+        blob: vec![],
+    };
+    let prepared = state.into_stager().prepare(vec![event::FlowCommand {
+        markers: BTreeMap::from([("flow".into(), marker)]),
+    }])?;
+    prepared.publish(site, &prefix).await?;
+    Ok(())
+}
+
 /// A connected client neither holds up a graceful stop nor loses what was accepted.
 #[test]
 fn the_binary_serves_a_jet_and_stops_with_clients_connected() -> Result<()> {
@@ -116,27 +149,14 @@ fn the_binary_serves_a_jet_and_stops_with_clients_connected() -> Result<()> {
     let name = &gates["jet"].0;
     runtime.block_on(async {
         let site = Site::basin(&fake.bucket(name));
-        let state = timeline::State::default();
-        let prefix = state.prefix();
-        let marker = event::Marker {
-            context: Default::default(),
-            edges: Default::default(),
-            verified: Default::default(),
-            viewpoint: "0".into(),
-            sha384: event::digest(&[]),
-            blob: vec![],
-        };
-        let prepared = state.into_stager().prepare(vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker)]),
-        }])?;
-        prepared.publish(&site, &prefix).await?;
+        seed(&site).await?;
 
-        let server = Server::start(&fake, name).await?;
+        let server = Server::start(&fake, name, &[]).await?;
         let (_sender, mut receiver) = server.append(Position::default(), "first").await?;
         assert!(server.terminate().await?.success());
         assert!(timeout(PATIENCE, receiver.recv()).await?.is_none());
 
-        let server = Server::start(&fake, name).await?;
+        let server = Server::start(&fake, name, &[]).await?;
         let first = Position {
             milestone: 1u8.into(),
             update: b"first".to_vec(),
@@ -165,6 +185,60 @@ fn the_binary_serves_a_jet_and_stops_with_clients_connected() -> Result<()> {
             let recovered = timeline::recover_with(&jet, config).await?;
             assert_eq!(recovered.prefix(), expected.prefix(), "{mode:?}");
         }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    runtime.shutdown_background();
+    Ok(())
+}
+
+/// Two binaries given endpoints serve both APIs as one, and leave no trace of their
+/// endpoints once they stop.
+#[test]
+fn binaries_follow_and_succeed_each_other() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (fake, gates) = Fake::start(&runtime, &[], &["pair"]);
+    let name = &gates["pair"].0;
+    runtime.block_on(async {
+        seed(&Site::basin(&fake.bucket(name))).await?;
+        let endpoints = || {
+            let store = fake.store();
+            let keys = store.objects.keys();
+            keys.filter(|key| key.starts_with("kernelspace/endpoints/"))
+                .count()
+        };
+        // Succession must not need the timeout.
+        let environment = [
+            ("BASINSYNC_IROH_LISTEN", "127.0.0.1:0"),
+            ("BASINSYNC_LEADER_TIMEOUT_MS", "600000"),
+        ];
+        let one = Server::start(&fake, name, &environment).await?;
+        one.append(Position::default(), "first").await?;
+        let two = Server::start(&fake, name, &environment).await?;
+        let at = |milestone: u8, update: &str| Position {
+            milestone: milestone.into(),
+            update: update.into(),
+        };
+        two.append(at(1, "first"), "second").await?;
+        let leading = |metrics: &str| {
+            let line = "basinsync_leading{reservoir=\"jet\"} ";
+            let value = metrics
+                .split(line)
+                .nth(1)
+                .and_then(|rest| rest.chars().next());
+            value.context("no role")
+        };
+        for (server, leads) in [(&one, '1'), (&two, '0')] {
+            assert_eq!(leading(&server.get("/metrics").await?.1)?, leads);
+            assert_eq!(server.get("/health").await?.0, 200);
+        }
+        assert_eq!(endpoints(), 2);
+        assert!(one.terminate().await?.success());
+        assert_eq!(endpoints(), 1);
+        two.append(at(2, "second"), "third").await?;
+        let status = two.get("/api/v0/epilogue/status?flow=flow").await?;
+        assert_eq!(status.0, 200);
+        assert!(two.terminate().await?.success());
+        assert_eq!(endpoints(), 0);
         Ok::<_, anyhow::Error>(())
     })?;
     runtime.shutdown_background();

@@ -11,6 +11,7 @@
 [epilogue-protocol]: <epilogue-protocol.md>
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
+[follower-protocol]: <follower-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
 [message-schemas]: <message-schemas.md>
@@ -134,4 +135,6 @@ backup's root is left to *repair*[~][recovery-anchor]; restarting recovers it fr
 the *Timeline*[~][timeline]. A publication PUT that fails, or whose outcome is
 unknown, fails the server the same way; its event may have been stored, and
 restarting recovers it if so. A drained server probes first, so it loses only
-races that begin between that probe and its PUT.
+races that begin between that probe and its PUT. A server with an
+*iroh endpoint*[~][follower-protocol] does not stop for any of these: it repeats
+what failed, and follows the winner of a lost race.

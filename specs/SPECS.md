@@ -18,6 +18,9 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   update ids, pipelined and null requests, and the BulkOrders that a backup waits
   for. It leaves what a Jet shares with the Basin to `timeline.qnt`, and has no
   driver or clean room yet;
+- `follower.qnt`: servers that follow whoever beats them, redirect each other to the
+  leader, forward requests, apply broadcast updates, and take over, following
+  `../docs/follower-protocol.md`. It has no driver or clean room yet;
 - `mutants.json`: the safety and trace mutants `check.py` and `compare-specs.py`
   apply.
 
@@ -34,6 +37,7 @@ to 5 steps of `epilogue` and `timeline` and 6 of `heap` (for kit v2, `epilogue`
 takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
 minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes. `jet` has no
 violation in 3 steps, which take half a minute; 5 did not finish in 10 minutes.
+`follower` has none in 3 steps, also in half a minute; more were not tried.
 Deeper behaviour is only simulated.
 
 ## History

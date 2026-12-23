@@ -93,9 +93,7 @@ async fn key_after(
     mut after: Option<String>,
 ) -> Result<Option<(String, Viewpoint)>> {
     loop {
-        let (page, status) = bucket
-            .list_page(prefix.into(), None, None, after.clone(), Some(1))
-            .await?;
+        let (page, status) = crate::object_read::list(bucket, prefix, after.clone(), 1).await?;
         ensure!(status == 200, "Epilogue LIST returned HTTP {status}");
         let Some(object) = page.contents.first() else {
             return Ok(None);

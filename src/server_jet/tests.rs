@@ -14,13 +14,13 @@ use basinsync_rsocket::{Error as RSocketError, socket::NoResponder};
 use std::sync::Mutex;
 use tokio::runtime::Runtime;
 
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 const FLOWS: &str = "userspace/flows/";
 /// The only origin whose pages may connect.
 const LISTED: &str = "https://app.example";
 
 /// What to do with a request that reached S3.
-enum Action {
+pub(crate) enum Action {
     Serve,
     Fail {
         store: bool,
@@ -28,7 +28,7 @@ enum Action {
     /// Leave it with the test, in `Server::held`.
     Hold,
 }
-type Policy = Box<dyn FnMut(&Held) -> Action + Send>;
+pub(crate) type Policy = Box<dyn FnMut(&Held) -> Action + Send>;
 
 struct Server {
     bucket: Bucket,
@@ -41,7 +41,8 @@ struct Server {
 struct Process {
     runtime: Runtime,
     address: SocketAddr,
-    basin: mpsc::Sender<super::super::Message>,
+    basin: Route<super::super::Message>,
+    route: Route<Message>,
     stop: watch::Sender<bool>,
     jet: tokio::task::JoinHandle<()>,
     _basin_stop: watch::Sender<bool>,
@@ -51,7 +52,7 @@ fn is_event(held: &Held) -> bool {
     held.kind == Kind::PutNew && held.key.starts_with(&Reservoir::Jet.timeline())
 }
 
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     Settings {
         cleanup: server_pipeline::CleanupConfig {
             interval: Duration::ZERO,
@@ -123,22 +124,15 @@ impl Server {
         let started = runtime.spawn(async move {
             let site = Site::basin(&bucket);
             let state = timeline::recover(&site).await?;
-            let (published, _) = watch::channel(state.prefix());
-            let (queue, receiver) = mpsc::channel(32);
             let snapshots = watch::Sender::new(None);
+            let recorded = snapshots.subscribe();
+            let station = Station::new(site, settings(), (), snapshots, &state, None);
+            let route = station.route();
             let basin = Basin {
-                queue: queue.clone(),
-                published: snapshots.subscribe(),
+                route: route.clone(),
+                published: recorded,
             };
-            let worker = Worker {
-                maintenance: queue.clone(),
-                context: (),
-                snapshots,
-                bucket: site,
-                state,
-                settings: settings(),
-            };
-            tokio::spawn(worker.run(receiver, published, basin_stop_rx));
+            tokio::spawn(station.run(state, basin_stop_rx));
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let site = Site::new(&bucket, Reservoir::Jet);
@@ -148,16 +142,18 @@ impl Server {
                 site,
                 jet,
                 basin,
+                None,
                 stop_rx,
             )
             .await?;
-            Ok::<_, anyhow::Error>((address, queue, jet))
+            Ok::<_, anyhow::Error>((address, route, jet.endpoint.route, jet.task))
         });
-        let (address, basin, jet) = timeout(PATIENCE, started).await???;
+        let (address, basin, route, jet) = timeout(PATIENCE, started).await???;
         self.process = Some(Process {
             runtime,
             address,
             basin,
+            route,
             stop,
             jet,
             _basin_stop: basin_stop,
@@ -180,13 +176,7 @@ impl Server {
         Ok(())
     }
     async fn client(&mut self) -> Result<Client, RSocketError> {
-        let url = format!("ws://{}", self.process().address);
-        let limits = Limits::default();
-        let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
-        Ok(Client {
-            socket,
-            channel: None,
-        })
+        Client::connect(self.process().address).await
     }
 }
 impl Drop for Server {
@@ -209,14 +199,14 @@ struct Observed {
     milestone: String,
 }
 #[derive(Debug, Deserialize)]
-struct Answer {
+pub(crate) struct Answer {
     error: Option<Problem>,
     latest: Option<BTreeMap<String, Latest>>,
     timelines: BTreeMap<String, Observed>,
 }
 impl Answer {
     /// The error's code, or "ok".
-    fn code(&self) -> &str {
+    pub(crate) fn code(&self) -> &str {
         self.error.as_ref().map_or("ok", |error| &error.code)
     }
     /// Every named Flow's latest position, for a conflict.
@@ -232,7 +222,7 @@ impl Answer {
             })
             .collect()
     }
-    fn milestone(&self) -> BigUint {
+    pub(crate) fn milestone(&self) -> BigUint {
         positive(&self.timelines["jet"].milestone)
     }
 }
@@ -242,12 +232,25 @@ fn positive(lexidecimal: &str) -> BigUint {
     decoded.to_biguint().unwrap()
 }
 
-struct Client {
+pub(crate) struct Client {
     socket: RSocket,
     channel: Option<(Sender, Receiver)>,
 }
 impl Client {
-    async fn send(&mut self, request: Vec<u8>) -> Result<()> {
+    pub(crate) async fn connect(address: SocketAddr) -> Result<Self, RSocketError> {
+        let url = format!("ws://{address}");
+        let limits = Limits::default();
+        let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
+        Ok(Self {
+            socket,
+            channel: None,
+        })
+    }
+    /// Later requests take a channel of their own.
+    pub(crate) fn renew(&mut self) {
+        self.channel = None;
+    }
+    pub(crate) async fn send(&mut self, request: Vec<u8>) -> Result<()> {
         let payload = Payload::new(request);
         match &mut self.channel {
             Some((sender, _)) => timeout(PATIENCE, sender.send(payload)).await??,
@@ -255,26 +258,26 @@ impl Client {
         }
         Ok(())
     }
-    async fn answer(&mut self) -> Result<Option<Answer>> {
+    pub(crate) async fn answer(&mut self) -> Result<Option<Answer>> {
         let (_, receiver) = self.channel.as_mut().context("nothing sent")?;
         let payload = timeout(PATIENCE, receiver.recv()).await?.transpose()?;
         payload
             .map(|payload| Ok(flexbuffers::from_slice(&payload.data)?))
             .transpose()
     }
-    async fn ask(&mut self, request: Vec<u8>) -> Result<Answer> {
+    pub(crate) async fn ask(&mut self, request: Vec<u8>) -> Result<Answer> {
         self.send(request).await?;
         self.answer().await?.context("channel ended")
     }
 }
 
 /// Event `n`, whose update id the next request names.
-fn event(n: u64) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn event(n: u64) -> (Vec<u8>, Vec<u8>) {
     let id = format!("update {n}").into_bytes();
     let bytes = envbuf::nest(&envbuf::wrap(&vec![n as u8; n as usize % 90]).unwrap()).unwrap();
     (id, bytes)
 }
-fn at(milestone: u64, last: u64) -> Position {
+pub(crate) fn at(milestone: u64, last: u64) -> Position {
     Position {
         milestone: milestone.into(),
         update: if milestone == 0 {
@@ -285,7 +288,7 @@ fn at(milestone: u64, last: u64) -> Position {
     }
 }
 /// Per Flow, its Milestone, the number of its last event, and those to append.
-fn request(flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
+pub(crate) fn request(flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
     let appends = flows
         .iter()
         .map(|&(flow, milestone, last, events)| {
@@ -300,9 +303,11 @@ fn request(flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
 }
 
 /// Commit to a Flow as some other server.
-async fn commit(bucket: &Bucket, flow: &str) -> Result<()> {
-    let site = Site::basin(bucket);
-    let state = timeline::recover(&site).await?;
+pub(crate) async fn commit(bucket: &Bucket, flow: &str) -> Result<()> {
+    commit_as(&Site::basin(bucket), flow).await
+}
+pub(crate) async fn commit_as(site: &Site, flow: &str) -> Result<()> {
+    let state = timeline::recover(site).await?;
     let prefix = state.prefix();
     let marker = Marker {
         context: Default::default(),
@@ -316,7 +321,7 @@ async fn commit(bucket: &Bucket, flow: &str) -> Result<()> {
         markers: BTreeMap::from([(flow.into(), marker)]),
     }];
     let prepared = state.into_stager().prepare(commands)?;
-    prepared.publish(&site, &prefix).await?;
+    prepared.publish(site, &prefix).await?;
     Ok(())
 }
 
@@ -555,7 +560,13 @@ fn a_jet_that_loses_a_race_stops_alone() -> Result<()> {
         let (reply, revisions) = oneshot::channel();
         let flows = vec!["a".into()];
         let lookup = super::super::Message::Revisions { flows, reply };
-        assert!(one.process().basin.send(lookup).await.is_ok());
+        assert!(
+            one.process()
+                .basin
+                .current()
+                .queue()
+                .is_ok_and(|q| q.try_send(lookup).is_ok())
+        );
         assert_eq!(timeout(PATIENCE, revisions).await??.len(), 1);
         assert_eq!(
             second.ask(request(&[("a", 1, 3, &[4])])).await?.code(),
@@ -655,12 +666,16 @@ fn a_busy_jet_told_to_stop_ends_every_channel() -> Result<()> {
                 Ok::<_, anyhow::Error>(())
             });
         }
-        let first = one.held().await;
-        // Let channels fill the queue, and wait for room in it.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let route = one.process().route.clone();
+        until(
+            "a full queue",
+            || matches!(&route.current().role, Role::Leading(reign) if reign.queue.capacity() == 0),
+        )
+        .await?;
+        // Let channels reach it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         one.process().stop.send_replace(true);
         one.when(|_| Action::Serve);
-        first.serve();
         loop {
             tokio::select! {
                 Some(held) = one.held.recv() => drop(held.serve()),
@@ -830,7 +845,7 @@ fn covered(fake: &Fake) -> Vec<u64> {
 fn anchors(fake: &Fake) -> usize {
     covered(fake).len()
 }
-async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
+pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
     let waited = timeout(PATIENCE, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -838,7 +853,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
     });
     waited.await.with_context(|| format!("no {what}"))
 }
-fn backing_up() -> Settings {
+pub(crate) fn backing_up() -> Settings {
     Settings {
         backup_interval: Duration::from_millis(10),
         ..settings()

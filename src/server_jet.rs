@@ -1,11 +1,13 @@
 //! The Jet: its deltaflow pipeline, and the RSocket endpoint that feeds it.
 use super::{
     server_pipeline::{Answer, Batch, Preparation, Publication, Work, answer_kernel},
+    server_role::{Desk, Lookup, Peers, Post, Report, Role, Route, Station, Term},
     *,
 };
 use basinsync::{
-    deltaflow::{Code, Draft, Outcome, Request, Row, Verdict},
+    deltaflow::{Code, Draft, Outcome, Request, Row, Verdict, is_stopped},
     flow_orders,
+    follower::Message as Tuple,
 };
 use basinsync_rsocket::{
     Error as SocketError, Failure as Refusal, Payload, Setup,
@@ -14,6 +16,7 @@ use basinsync_rsocket::{
     socket::{RSocket, Receiver, Responder, Sender},
     websocket::{self, Policy},
 };
+use iroh::endpoint::{RecvStream, SendStream};
 use num_bigint::BigUint;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -41,9 +44,11 @@ const CHANNEL_BYTES: usize = 8 * MAX_BODY;
 /// How long a client may take to open its connection, and to leave a closing one.
 const OPENING: Duration = Duration::from_secs(10);
 const CLOSING: Duration = Duration::from_secs(10);
+/// How long requests wait for a leader once their Jet is told to stop.
+const SEEKING: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 type Answered = (Outcome, BigUint);
 
@@ -59,8 +64,9 @@ pub enum Message {
 }
 
 /// Where the Jet finds Flows it has not recorded.
+#[derive(Clone)]
 pub struct Basin {
-    pub queue: mpsc::Sender<super::Message>,
+    pub route: Route<super::Message>,
     pub published: watch::Receiver<Option<timeline::Snapshot>>,
 }
 impl Basin {
@@ -88,25 +94,43 @@ impl Basin {
             .map(|(flow, _)| flow.clone())
             .collect();
         if !missing.is_empty() {
-            let (reply, revisions) = oneshot::channel();
-            self.queue
-                .send(super::Message::Revisions {
-                    flows: missing,
-                    reply,
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("the Basin stopped"))?;
-            let revisions = revisions.await.context("the Basin stopped")?;
+            let revisions = self.look_up(missing).await?;
             found.extend(revisions.into_iter().map(|(flow, id)| (flow, Some(id))));
         }
         Ok(found)
+    }
+
+    /// Ask whoever has the Basin's state, until one term lasts long enough to say.
+    async fn look_up(&self, flows: Vec<String>) -> Result<BTreeMap<String, Uuid>> {
+        loop {
+            let term = self.route.current();
+            let (reply, revisions) = oneshot::channel();
+            let flows = flows.clone();
+            // A request that is not taken drops its reply, as one left unanswered does.
+            match &term.role {
+                Role::Leading(reign) => {
+                    let lookup = super::Message::Revisions { flows, reply };
+                    drop(reign.queue.send(lookup).await);
+                }
+                Role::Following(_, lookups) | Role::Seeking(lookups) => {
+                    drop(lookups.send(Lookup { flows, reply }).await);
+                }
+                Role::Stopped => bail!("the Basin stopped"),
+            }
+            if let Ok(revisions) = revisions.await {
+                return Ok(revisions);
+            }
+            let number = term.number;
+            drop(term);
+            self.route.after(number).await;
+        }
     }
 }
 
 fn unknown_outcome() -> Outcome {
     Outcome::Failure(
         Code::Stopped,
-        "the Jet is stopping; the outcome may be unknown".into(),
+        "publication stopped; the outcome may be unknown".into(),
     )
 }
 
@@ -356,65 +380,255 @@ async fn deltaflow(
 
 /// Answers deltaflow channels, on any number of connections.
 #[derive(Clone)]
-struct Endpoint {
-    queue: mpsc::Sender<Message>,
+pub struct Endpoint {
+    route: Route<Message>,
     published: watch::Receiver<timeline::Prefix>,
     stop: watch::Receiver<bool>,
     channels: Arc<Semaphore>,
     credit: Arc<Semaphore>,
+    /// Shared by clients and followers.
+    pub memory: Memory,
     /// The most requests one channel may have unanswered.
     window: usize,
 }
 
-enum Pending {
-    Answered(Outcome),
-    Queued(oneshot::Receiver<Answered>),
-    /// Its reply waits for the client to take it.
-    Settled(Payload, Option<Code>),
+/// A request handed on, and how its answer comes back.
+enum Waiting {
+    /// No term need see it.
+    Refused(Outcome),
+    /// No one took it.
+    Unapplied,
+    Unknown,
+    Worker(Arc<Term<Message>>, oneshot::Receiver<Answered>),
+    Leader(oneshot::Receiver<Option<Vec<u8>>>),
+}
+enum Settled {
+    Answered(Outcome, BigUint),
+    /// The leader's own reply.
+    Relayed(Vec<u8>),
+    /// It was not and will not be applied by the term that had it.
+    Unapplied,
 }
 
 impl Endpoint {
-    async fn submit(&self, payload: Payload) -> Pending {
-        let trace = obs::Submission::new("deltaflow");
-        let request = Request::decode(payload.data).and_then(|request| {
-            flow_orders::check_keys(&request)?;
-            Ok(request)
-        });
-        let request = match request {
-            Ok(request) => request,
-            Err(error) => {
-                trace.finish("rejected", self.published.borrow().milestone(), true);
-                return Pending::Answered(Outcome::Failure(Code::Malformed, format!("{error:#}")));
-            }
-        };
-        let (reply, answer) = oneshot::channel();
-        let queued = Message::Deltaflow(Queued {
-            request,
-            reply,
-            trace,
-        });
-        if let Err(error) = self.queue.send(queued).await {
-            error.0.reject(&self.published.borrow());
-        }
-        Pending::Queued(answer)
+    fn checked(&self, payload: Payload) -> Result<Request, Outcome> {
+        Request::decode(payload.data)
+            .and_then(|request| {
+                flow_orders::check_keys(&request)?;
+                Ok(request)
+            })
+            .map_err(|error| {
+                obs::Submission::new("deltaflow").finish(
+                    "rejected",
+                    self.published.borrow().milestone(),
+                    true,
+                );
+                Outcome::Failure(Code::Malformed, format!("{error:#}"))
+            })
     }
 
-    /// The reply, and its error if any. It keeps its progress when dropped.
-    async fn answer(&self, pending: &mut Pending) -> Result<(Payload, Option<Code>), Refusal> {
-        let published = || self.published.borrow().milestone().clone();
-        let (outcome, milestone) = match pending {
-            Pending::Settled(reply, code) => return Ok((reply.clone(), *code)),
-            Pending::Answered(outcome) => (outcome.clone(), published()),
-            // A worker that fails drops what it had not answered.
-            Pending::Queued(answer) => {
-                (answer.await).unwrap_or_else(|_| (unknown_outcome(), published()))
-            }
+    /// Queue `request` in a term of this server's own.
+    async fn submit(&self, term: &Arc<Term<Message>>, request: Request) -> Waiting {
+        let Role::Leading(reign) = &term.role else {
+            return Waiting::Unapplied;
         };
-        let reply = outcome.encode(&milestone);
-        let reply = Payload::new(reply.map_err(|error| Refusal::application(error.to_string()))?);
-        *pending = Pending::Settled(reply.clone(), outcome.code());
-        Ok((reply, outcome.code()))
+        let Ok(slot) = reign.queue.reserve().await else {
+            return Waiting::Unapplied;
+        };
+        let (reply, answer) = oneshot::channel();
+        slot.send(Message::Deltaflow(Queued {
+            request,
+            reply,
+            trace: obs::Submission::new("deltaflow"),
+        }));
+        Waiting::Worker(term.clone(), answer)
     }
+
+    /// Cancellation loses nothing.
+    async fn settled(&self, waiting: &mut Waiting) -> Settled {
+        let published = || self.published.borrow().milestone().clone();
+        let unknown = || Settled::Answered(unknown_outcome(), published());
+        match waiting {
+            Waiting::Refused(outcome) => Settled::Answered(outcome.clone(), published()),
+            Waiting::Unapplied => Settled::Unapplied,
+            Waiting::Unknown => unknown(),
+            // A worker that fails drops what it had not answered.
+            Waiting::Worker(term, answer) => {
+                let answer = answer.await.ok();
+                let stopped = (answer.as_ref())
+                    .is_none_or(|(outcome, _)| outcome.code() == Some(Code::Stopped));
+                match answer {
+                    _ if stopped && matches!(&term.role, Role::Leading(r) if r.lost()) => {
+                        Settled::Unapplied
+                    }
+                    Some((outcome, milestone)) => Settled::Answered(outcome, milestone),
+                    None => unknown(),
+                }
+            }
+            Waiting::Leader(answer) => match answer.await {
+                Ok(Some(reply)) => Settled::Relayed(reply),
+                Ok(None) => Settled::Unapplied,
+                Err(_) => unknown(),
+            },
+        }
+    }
+}
+
+type Forward = (Request, oneshot::Sender<Option<Vec<u8>>>);
+
+/// Carry one client channel's requests to the leader, and its replies back. A
+/// dropped reply is one whose outcome is unknown.
+async fn upstream(term: Arc<Term<Message>>, mut requests: mpsc::UnboundedReceiver<Forward>) {
+    let Role::Following(link, _) = &term.role else {
+        return;
+    };
+    let opened = async {
+        let (mut send, recv) = link.open().await?;
+        send.write_all(&Tuple::Channel.encode()?).await?;
+        Ok::<_, anyhow::Error>((send, recv))
+    };
+    let Ok((mut send, mut recv)) = opened.await else {
+        while let Some((_, reply)) = requests.recv().await {
+            if link.over() {
+                let _ = reply.send(None);
+            }
+        }
+        return;
+    };
+    let (sent, mut unanswered) = mpsc::unbounded_channel::<oneshot::Sender<_>>();
+    let write = async move {
+        while let Some((request, reply)) = requests.recv().await {
+            let written = match Tuple::Deltaflow(request).encode() {
+                Ok(message) => send.write_all(&message).await.is_ok(),
+                Err(_) => false,
+            };
+            if written {
+                let _ = sent.send(reply);
+            } else if link.over() {
+                // A leader cannot act on part of a message.
+                let _ = reply.send(None);
+            }
+        }
+        let _ = send.finish();
+    };
+    let read = async {
+        while let Some(reply) = unanswered.recv().await {
+            let Ok(Some(Tuple::Replied(replied))) = Tuple::read(&mut recv).await else {
+                return;
+            };
+            let _ = reply.send(replied);
+        }
+    };
+    tokio::pin!(read);
+    tokio::select! {
+        () = &mut read => {}
+        () = write => read.await,
+    }
+}
+
+enum Entry {
+    /// Kept until it is settled, in case a term hands it back. A malformed one is
+    /// already `Refused`, and settled in its turn: replies never go back in time.
+    Open(Option<Request>, Waiting),
+    /// Its reply waits for the client to take it. `true` for `stopped`.
+    Settled(Bytes, bool),
+}
+
+/// One client channel's unanswered requests, in order. Those a term hands back go
+/// to the next, still in order.
+#[derive(Default)]
+struct Lane {
+    entries: VecDeque<Entry>,
+    /// How many entries, from the front, are settled.
+    settled: usize,
+    /// How many are settled or with `term`.
+    sent: usize,
+    term: Option<Arc<Term<Message>>>,
+    /// The leader's end, if `term` follows one.
+    leader: Option<mpsc::UnboundedSender<Forward>>,
+    /// The last term that handed requests back.
+    after: Option<u64>,
+}
+impl Lane {
+    fn push(&mut self, entry: Entry) {
+        self.entries.push_back(entry);
+    }
+    /// The first reply that the client may take.
+    fn first(&self) -> Option<(Payload, bool)> {
+        match self.entries.front() {
+            Some(Entry::Settled(reply, stopped)) => Some((Payload::new(reply.clone()), *stopped)),
+            _ => None,
+        }
+    }
+    /// The client took that.
+    fn pop(&mut self) {
+        self.entries.pop_front();
+        self.settled -= 1;
+        self.sent -= 1;
+    }
+    /// The first request not settled, unless it has yet to be sent.
+    fn unsettled(&mut self) -> Option<&mut Waiting> {
+        match self.entries.get_mut(self.settled) {
+            Some(Entry::Open(request, waiting))
+                if request.is_none() || self.settled < self.sent =>
+            {
+                Some(waiting)
+            }
+            _ => None,
+        }
+    }
+    fn settle(&mut self, reply: Vec<u8>, stopped: bool) {
+        self.entries[self.settled] = Entry::Settled(reply.into(), stopped);
+        self.settled += 1;
+        self.sent = self.sent.max(self.settled);
+    }
+    /// Whether to send more. Another term's requests must be settled first.
+    fn ready(&self, endpoint: &Endpoint) -> bool {
+        self.sent < self.entries.len()
+            && (self.sent == self.settled
+                || (self.term.as_ref())
+                    .is_some_and(|term| term.number == endpoint.route.current().number))
+    }
+    async fn send(&mut self, endpoint: &Endpoint, term: Arc<Term<Message>>) {
+        if (self.term.as_ref()).is_none_or(|current| current.number != term.number) {
+            self.leader = None;
+            if let Role::Following(..) = &term.role {
+                let (leader, requests) = mpsc::unbounded_channel();
+                tokio::spawn(upstream(term.clone(), requests));
+                self.leader = Some(leader);
+            }
+            self.term = Some(term.clone());
+        }
+        for entry in self.entries.iter_mut().skip(self.sent) {
+            self.sent += 1;
+            let Entry::Open(Some(request), waiting) = entry else {
+                continue;
+            };
+            *waiting = match &term.role {
+                Role::Stopped => Waiting::Unknown,
+                Role::Following(link, _) => {
+                    let (reply, answer) = oneshot::channel();
+                    let forward = (request.clone(), reply);
+                    match self.leader.as_ref().map(|leader| leader.send(forward)) {
+                        Some(Ok(())) => Waiting::Leader(answer),
+                        _ if link.over() => Waiting::Unapplied,
+                        _ => Waiting::Unknown,
+                    }
+                }
+                _ => endpoint.submit(&term, request.clone()).await,
+            };
+        }
+    }
+    /// Take back everything `term` had.
+    fn retract(&mut self) {
+        self.sent = self.settled;
+        self.leader = None;
+        self.after = self.term.take().map(|term| term.number);
+    }
+}
+
+fn refusable<T>(result: Result<T>) -> Result<T, Refusal> {
+    result.map_err(|error| Refusal::application(error.to_string()))
 }
 
 async fn stopped_by(stop: &mut watch::Receiver<bool>) {
@@ -435,8 +649,9 @@ impl Responder for Endpoint {
         let mut input = Some(input);
         let mut borrowed: Option<SemaphorePermit> = None;
         let mut window = self.window;
-        let mut unanswered = VecDeque::new();
-        while input.is_some() || !unanswered.is_empty() {
+        let mut lane = Lane::default();
+        let mut stopping = self.stop.clone();
+        while input.is_some() || !lane.entries.is_empty() {
             let open = input.is_some();
             let receive = async {
                 match &mut input {
@@ -444,14 +659,29 @@ impl Responder for Endpoint {
                     None => pending().await,
                 }
             };
-            // While the client leaves a reply untaken, go on taking its requests, so
-            // that they do not keep the memory all clients share.
-            let answer = async {
-                match unanswered.front_mut() {
-                    Some(first) => {
-                        let (reply, code) = self.answer(first).await?;
-                        Ok::<_, Refusal>((output.send(reply).await, code))
-                    }
+            let (ready, after) = (lane.ready(self), lane.after);
+            let next = async {
+                tokio::select! {
+                    term = self.route.next(after) => term,
+                    // Clients of a Jet that stops need not wait for a leader.
+                    () = async {
+                        stopped_by(&mut stopping).await;
+                        tokio::time::sleep(SEEKING).await;
+                    } => Term::stopped(),
+                }
+            };
+            // While the client leaves a reply untaken, go on settling and taking its
+            // requests, so that they do not keep the memory all clients share.
+            let first = lane.first();
+            let send = async {
+                match first {
+                    Some((reply, stopped)) => (output.send(reply).await, stopped),
+                    None => pending().await,
+                }
+            };
+            let settle = async {
+                match lane.unsettled() {
+                    Some(waiting) => self.settled(waiting).await,
                     None => pending().await,
                 }
             };
@@ -460,10 +690,9 @@ impl Responder for Endpoint {
             tokio::select! {
                 biased;
                 () = stopped_by(&mut stop), if open => input = None,
-                answered = answer => {
-                    let (sent, code) = answered?;
-                    unanswered.pop_front();
-                    if sent.is_err() || code == Some(Code::Stopped) {
+                (sent, stopped) = send => {
+                    lane.pop();
+                    if sent.is_err() || stopped {
                         return Ok(());
                     }
                     // Give back borrowed credit that is too much or that others need.
@@ -473,10 +702,25 @@ impl Responder for Endpoint {
                         None => grant += 1,
                     }
                 }
+                settled = settle => match settled {
+                    Settled::Unapplied => lane.retract(),
+                    Settled::Relayed(reply) => {
+                        let stopped = is_stopped(&reply);
+                        lane.settle(reply, stopped);
+                    }
+                    Settled::Answered(outcome, milestone) => {
+                        let stopped = outcome.code() == Some(Code::Stopped);
+                        lane.settle(refusable(outcome.encode(&milestone))?, stopped);
+                    }
+                },
+                term = next, if ready => lane.send(self, term).await,
                 payload = receive => match payload {
                     Some(Ok(payload)) => {
                         window = window.min((CHANNEL_BYTES / payload.data.len().max(1)).max(1));
-                        unanswered.push_back(self.submit(payload).await);
+                        lane.push(match self.checked(payload) {
+                            Ok(request) => Entry::Open(Some(request), Waiting::Unapplied),
+                            Err(outcome) => Entry::Open(None, Waiting::Refused(outcome)),
+                        });
                         // A busy channel doubles its credit until it has a window.
                         for _ in held..window.min(held + 2) {
                             if let Ok(more) = self.credit.try_acquire() {
@@ -503,8 +747,74 @@ impl Responder for Endpoint {
     }
 }
 
+impl Desk for Endpoint {
+    type Work = Message;
+    /// Serve a follower's client's channel, with one term's worth of answers.
+    async fn serve(
+        &self,
+        term: Arc<Term<Message>>,
+        first: Tuple,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        anyhow::ensure!(first == Tuple::Channel, "not a Jet channel");
+        let _channel = self
+            .channels
+            .try_acquire()
+            .context("too many open channels")?;
+        let held = Arc::new(Semaphore::new(CHANNEL_BYTES));
+        let (submitted, mut unanswered) = mpsc::channel(self.window);
+        let submit = async {
+            // Dropped where this ends, so that the replies end too.
+            let submitted = submitted;
+            loop {
+                self.memory.room().await;
+                let Some(message) = Tuple::read(&mut recv).await? else {
+                    break;
+                };
+                let Tuple::Deltaflow(request) = message else {
+                    bail!("not a deltaflow request");
+                };
+                let request = request.held_by(|bytes| self.memory.hold(bytes));
+                let size = request.bytes().len().min(CHANNEL_BYTES) as u32;
+                let room = held.clone().acquire_many_owned(size).await?;
+                let waiting = self.submit(&term, request).await;
+                if submitted.send((waiting, room)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        let reply = async {
+            while let Some((mut waiting, _room)) = unanswered.recv().await {
+                let (reply, stopped) = match self.settled(&mut waiting).await {
+                    Settled::Answered(outcome, milestone) => (
+                        Some(outcome.encode(&milestone)?),
+                        outcome.code() == Some(Code::Stopped),
+                    ),
+                    _ => (None, false),
+                };
+                send.write_all(&Tuple::Replied(reply).encode()?).await?;
+                if stopped {
+                    break;
+                }
+            }
+            send.finish()?;
+            Ok(())
+        };
+        tokio::pin!(reply);
+        tokio::select! {
+            replied = &mut reply => replied,
+            submitted = submit => {
+                submitted?;
+                reply.await
+            }
+        }
+    }
+}
+
 /// What the Jet allows a client, and what all of them share.
-fn policy(origins: Arc<[String]>) -> Policy {
+fn policy(origins: Arc<[String]>, memory: Memory) -> Policy {
     let limits = Limits {
         max_payload: MAX_BODY,
         max_streams: 64,
@@ -513,7 +823,7 @@ fn policy(origins: Arc<[String]>) -> Policy {
     };
     Policy {
         limits,
-        memory: Memory::new(HELD_BYTES, LONG_MESSAGES),
+        memory,
         origins,
     }
 }
@@ -579,16 +889,26 @@ async fn listen(listener: TcpListener, policy: Policy, endpoint: Endpoint) {
     }
 }
 
+/// A running Jet.
+pub struct Jet {
+    /// Ends once its connections and pipeline have.
+    pub task: tokio::task::JoinHandle<()>,
+    pub report: Report,
+    pub post: Post<Message>,
+    pub endpoint: Endpoint,
+}
+
 /// Recover the Jet and serve it until `stop`, or until it fails: that ends the Jet
-/// alone. The returned task ends once its connections and pipeline have.
+/// alone.
 pub async fn start(
     listener: TcpListener,
     origins: Arc<[String]>,
     site: Site,
     settings: Settings,
     basin: Basin,
+    peers: Option<Peers>,
     mut stop: watch::Receiver<bool>,
-) -> Result<tokio::task::JoinHandle<()>> {
+) -> Result<Jet> {
     let state = obs::measured(
         "recovery",
         "jet",
@@ -599,30 +919,25 @@ pub async fn start(
     let next = &state.milestone + 1u8;
     timeline::key(site.reservoir, &next)?;
     let window = (settings.batch_max * PIPELINE_BATCHES).max(32);
-    let (queue, receiver) = mpsc::channel(window);
-    let (published, published_rx) = watch::channel(state.prefix());
     let (closing, closed) = watch::channel(false);
     let (shutdown, shutdown_rx) = watch::channel(false);
+    let snapshots = watch::Sender::new(None);
+    let station = Station::new(site, settings, basin, snapshots, &state, peers);
     let endpoint = Endpoint {
-        queue: queue.clone(),
-        published: published_rx,
+        route: station.route(),
+        published: station.published(),
         stop: closed,
         channels: Arc::new(Semaphore::new(CHANNELS)),
         credit: Arc::new(Semaphore::new(SHARED_CREDIT)),
+        memory: Memory::new(HELD_BYTES, LONG_MESSAGES),
         window,
     };
-    let worker = Worker {
-        maintenance: queue,
-        context: basin,
-        snapshots: watch::Sender::new(None),
-        bucket: site,
-        state,
-        settings,
-    };
+    let (report, post) = (station.report(), station.post());
     tracing::info!(address = %listener.local_addr()?, next_milestone = %next, "Jet ready");
-    let mut worker = tokio::spawn(worker.run(receiver, published, shutdown_rx));
-    let listening = tokio::spawn(listen(listener, policy(origins), endpoint));
-    Ok(tokio::spawn(async move {
+    let mut worker = tokio::spawn(station.run(state, shutdown_rx));
+    let policy = policy(origins, endpoint.memory.clone());
+    let listening = tokio::spawn(listen(listener, policy, endpoint.clone()));
+    let task = tokio::spawn(async move {
         let ended = tokio::select! {
             ended = &mut worker => Some(ended),
             () = stopped_by(&mut stop) => None,
@@ -639,5 +954,11 @@ pub async fn start(
         if let Err(error) = ended.context("Jet worker panicked").and_then(|r| r) {
             tracing::error!(%error, "Jet stopped");
         }
-    }))
+    });
+    Ok(Jet {
+        task,
+        report,
+        post,
+        endpoint,
+    })
 }

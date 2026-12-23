@@ -483,6 +483,8 @@ impl PipelineDriver {
             maintenance: queue.clone(),
             context: (),
             snapshots: watch::Sender::new(None),
+            lost: watch::Sender::new(None),
+            updates: broadcast::Sender::new(1),
             bucket: Site::basin(&server.bucket),
             state,
             settings: Settings {

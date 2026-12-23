@@ -10,6 +10,16 @@ pub fn set_read_retry_limit(limit: u32) {
     READ_RETRY_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A read failed on its last attempt, though a later one may succeed.
+#[derive(Debug)]
+pub struct Unreachable(String);
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the bucket cannot be read: {}", self.0)
+    }
+}
+impl std::error::Error for Unreachable {}
+
 fn transient(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
 }
@@ -24,12 +34,13 @@ where
     let mut delay = std::time::Duration::from_millis(100);
     for attempt in 0.. {
         let result = read().await;
-        let failed = match &result {
-            Ok(answer) => transient(status(answer)),
-            Err(_) => true,
+        let failure = match result {
+            Ok(answer) if !transient(status(&answer)) => return Ok(answer),
+            Ok(answer) => format!("HTTP {}", status(&answer)),
+            Err(error) => error.to_string(),
         };
-        if !failed || attempt >= limit {
-            return Ok(result?);
+        if attempt >= limit {
+            return Err(Unreachable(failure).into());
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(std::time::Duration::from_secs(5));
@@ -63,6 +74,20 @@ impl Retrying for Bucket {
         let key = key.as_ref();
         retrying(|| self.head_object(key), |(_, status)| *status).await
     }
+}
+
+/// One page of a LIST, retried as reads are.
+pub async fn list(
+    bucket: &Bucket,
+    prefix: &str,
+    after: Option<String>,
+    max: usize,
+) -> Result<(s3::serde_types::ListBucketResult, u16)> {
+    retrying(
+        || bucket.list_page(prefix.to_owned(), None, None, after.clone(), Some(max)),
+        |(_, status)| *status,
+    )
+    .await
 }
 
 pub fn if_present(bucket: &Bucket) -> Result<Bucket> {

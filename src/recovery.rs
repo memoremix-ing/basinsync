@@ -203,9 +203,8 @@ async fn discover(
             let mut after = Some(boundary.clone());
             let mut coverage = Coverage::default();
             'pages: loop {
-                let (page, status) = bucket
-                    .list_page(prefix.clone(), None, None, after.clone(), Some(128))
-                    .await?;
+                let (page, status) =
+                    crate::object_read::list(&bucket, &prefix, after.clone(), 128).await?;
                 ensure!(status == 200, "Analogue LIST returned HTTP {status}");
                 for object in &page.contents {
                     ensure!(

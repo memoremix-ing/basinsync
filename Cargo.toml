@@ -34,6 +34,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 
 [dev-dependencies]
 proptest = "1"

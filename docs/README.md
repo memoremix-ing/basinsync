@@ -11,7 +11,9 @@
 [diy/0zg7/261118-shallow-basin-backup-nodes]: <diy/0zg7/261118-shallow-basin-backup-nodes/README.md>
 [diy/0zg8/261119-observability]: <diy/0zg8/261119-observability/README.md>
 [diy/0zg8/261223-jet-deltaflow]: <diy/0zg8/261223-jet-deltaflow/README.md>
+[diy/0zg9/261223-iroh-followers]: <diy/0zg9/261223-iroh-followers/README.md>
 [flow]: <glossary/flow.md>
+[follower]: <glossary/follower.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [message-schemas]: <message-schemas.md>
 [object-keys]: <object-keys.md>
@@ -58,6 +60,9 @@ Independently of the storage protocols, connect clients with
 
 Append events to *Flows*[~][flow] over those connections with
 *Jet deltaflow*[~][diy/0zg8/261223-jet-deltaflow].
+
+Keep servers that lose a race serving as *followers*[~][follower] with
+*iroh followers*[~][diy/0zg9/261223-iroh-followers].
 
 Audit storage layouts in the *object-key reference*[~][object-keys], and stored
 messages against the *message schemas*[~][message-schemas].

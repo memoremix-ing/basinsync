@@ -53,6 +53,8 @@ impl Reservoir {
 pub struct Site {
     bucket: Box<Bucket>,
     pub reservoir: Reservoir,
+    /// Without one, a server that loses a race stops.
+    pub identity: Option<crate::follower::Identity>,
 }
 
 impl Site {
@@ -60,6 +62,7 @@ impl Site {
         Self {
             bucket: Box::new(bucket.clone()),
             reservoir,
+            identity: None,
         }
     }
     pub fn basin(bucket: &Bucket) -> Self {

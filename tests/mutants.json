@@ -270,13 +270,141 @@
   },
   {
     "name": "jet: a server told to stop leaves its Jet running",
-    "edits": [["src/main.rs", "        jet_stop.send_replace(true);\n", ""]],
+    "edits": [["src/main.rs", "        self.jet_stop.send_replace(true);\n", ""]],
     "cargo": ["test", "--locked", "--test", "jet", "the_binary_serves_a_jet_and_stops_with_clients_connected"]
   },
   {
     "name": "jet: a channel busy when told to stop never hears of it",
     "edits": [["src/server_jet.rs", "let open = input.is_some();", "let open = !*stop.borrow();"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::a_busy_jet_told_to_stop_ends_every_channel"]
+  },
+  {
+    "name": "follower: requests of a lost term are answered stopped",
+    "edits": [["src/server_relay.rs", "if !unapplied(&term, &response) {\n                return response;", "if true {\n                return response;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_lost_race_only_changes_who_answers"]
+  },
+  {
+    "name": "follower: a probe that finds the lead lost drops requests before saying so",
+    "edits": [
+      ["src/server_pipeline.rs", "                    self.lost.send_replace(Some(lost.clone()));\n", ""],
+      ["src/server_pipeline.rs", "            tracing::error!(%error, \"preparation stopped\");", "            stop.because(error);\n            tracing::error!(%error, \"preparation stopped\");"]
+    ],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::servers_that_cannot_meet_still_take_turns"]
+  },
+  {
+    "name": "follower: channels end with a lost term",
+    "edits": [["src/server_jet.rs", "_ if stopped && matches!", "_ if false && stopped && matches!"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_lost_race_only_changes_who_answers"]
+  },
+  {
+    "name": "follower: a server mistakes its own event for a winner's",
+    "edits": [["src/timeline.rs", "Ok(author) if author.as_ref() == Some(&identity.endpoint) => return Ok(()),", "Ok(author) if author.is_none() => return Ok(()),"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::an_uncertain_write_is_repeated_until_it_is_known"]
+  },
+  {
+    "name": "follower: trouble goes unreported",
+    "edits": [["src/server_role.rs", "!troubled && matches!", "(!troubled || true) && matches!"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::an_uncertain_write_is_repeated_until_it_is_known"]
+  },
+  {
+    "name": "follower: updates are dropped",
+    "edits": [["src/server_role.rs", "let _ = collected.try_send(Update { milestone, event });", "drop(Update { milestone, event });"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::followers_keep_up_from_updates_alone"]
+  },
+  {
+    "name": "follower: a starting server looks for no leader",
+    "edits": [["src/server_role.rs", "Some(peers) => self.ping(peers, &state).await,", "Some(peers) if false => self.ping(peers, &state).await,\n            Some(_) => None,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::followers_keep_up_from_updates_alone"]
+  },
+  {
+    "name": "follower: lookups find nothing",
+    "edits": [["src/server_role.rs", "                        found.insert(flow, revision);", "                        drop((&mut found, flow, revision));"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::followers_keep_up_from_updates_alone"]
+  },
+  {
+    "name": "follower: a follower waits for updates it was never sent",
+    "edits": [["src/server_role.rs", "*reached > current", "*reached > current && false"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_follower_never_trusts_a_broken_update"]
+  },
+  {
+    "name": "follower: a commit with an unknown outcome is sent again",
+    "edits": [["src/server_relay.rs", "Forwarded::Unknown { over: true } if read => {}", "Forwarded::Unknown { over: true } => {}"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_follower_takes_over_from_a_dead_leader"]
+  },
+  {
+    "name": "follower: status is not asked again",
+    "edits": [["src/server_relay.rs", "Forwarded::Unknown { over: true } if read => {}", "Forwarded::Unknown { over: true } if read && false => {}"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_follower_takes_over_from_a_dead_leader"]
+  },
+  {
+    "name": "follower: a channel hides unknown outcomes",
+    "edits": [["src/server_jet.rs", "                Ok(None) => Settled::Unapplied,\n                Err(_) => unknown(),", "                Ok(None) | Err(_) => Settled::Unapplied,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_follower_takes_over_from_a_dead_leader"]
+  },
+  {
+    "name": "follower: a clean stop is treated as a crash",
+    "edits": [["src/server_role.rs", "Dialled::Gone => patience.min(succession),", "Dialled::Gone => patience,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_leader_that_stops_cleanly_is_succeeded_at_once"]
+  },
+  {
+    "name": "follower: a stopping leader refuses what the next could take",
+    "edits": [["src/server_relay.rs", "let open = !self.admission.is_closed();", "let open = true;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_leader_that_stops_cleanly_is_succeeded_at_once"]
+  },
+  {
+    "name": "follower: a leader without its bucket keeps its followers",
+    "edits": [["src/server_role.rs", "troubled >= self.timeout", "troubled >= self.timeout && false"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_leader_without_its_bucket_is_replaced"]
+  },
+  {
+    "name": "follower: strangers are served",
+    "edits": [["src/server_role.rs", "            EndpointRecord::exists(&self.bucket, &follower).await?,", "            true || EndpointRecord::exists(&self.bucket, &follower).await?,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::strangers_are_refused"]
+  },
+  {
+    "name": "follower: followers may ask for more than the API",
+    "edits": [["src/server_relay.rs", "target.path().starts_with(\"/api/\")", "target.path().starts_with(\"/\")"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::strangers_are_refused"]
+  },
+  {
+    "name": "follower: a slow follower loses its updates for good",
+    "edits": [["src/server_role.rs", "Err(broadcast::error::RecvError::Lagged(_)) => continue,", "Err(broadcast::error::RecvError::Lagged(_)) => break,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_leader_waits_for_no_follower"]
+  },
+  {
+    "name": "follower: a channel sends what is already sent",
+    "edits": [["src/server_jet.rs", "self.entries.iter_mut().skip(self.sent)", "self.entries.iter_mut().skip(self.sent * 0)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::long_pipelines_pass_through_followers"]
+  },
+  {
+    "name": "follower: a new leader starts no backups",
+    "edits": [["src/server_pipeline.rs", "        targets.send_replace(self.state.snapshot()?);", "        if self.bucket.identity.is_none() || targets.borrow().is_some() {\n            targets.send_replace(self.state.snapshot()?);\n        }"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::backups_go_on_under_the_next_leader"]
+  },
+  {
+    "name": "follower: metrics call every server a leader",
+    "edits": [["src/server_role.rs", ".set(f64::from(leading))", ".set(f64::from(leading || true))"]],
+    "cargo": ["test", "--locked", "--test", "jet", "binaries_follow_and_succeed_each_other"]
+  },
+  {
+    "name": "follower: a stopped server leaves its endpoint",
+    "edits": [["src/main.rs", "presence.stop()", "async { drop(presence) }"]],
+    "cargo": ["test", "--locked", "--test", "jet", "binaries_follow_and_succeed_each_other"]
+  },
+  {
+    "name": "follower: a loser names no successor",
+    "edits": [["src/server_role.rs", "Tuple::Redirect(term.leader())", "Tuple::Redirect(None)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::losers_name_their_successor"]
+  },
+  {
+    "name": "follower: a follower that is dialled names no leader",
+    "edits": [["src/server_role.rs", "redirect(&connection, term.leader())", "redirect(&connection, None)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::losers_name_their_successor"]
+  },
+  {
+    "name": "follower: forwarded requests have no common limit",
+    "edits": [["src/server_jet.rs", "request.held_by(|bytes| self.memory.hold(bytes))", "request.held_by(|bytes| bytes)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::forwarded_requests_count_as_the_leaders_own"]
   },
   {
     "name": "rsocket: whole requests may exceed the payload limit",
@@ -320,7 +448,25 @@
   },
   {
     "name": "jet: requests wait for the client to take replies",
-    "edits": [["src/server_jet.rs", "let open = input.is_some();", "let open = input.is_some();\n            let untaken = matches!(unanswered.front(), Some(Pending::Settled(..)));"], ["src/server_jet.rs", "payload = receive => match payload {", "payload = receive, if !untaken => match payload {"]],
+    "edits": [
+      ["src/server_jet.rs", "payload = receive => match payload {", "payload = receive, if !untaken => match payload {"],
+      ["src/server_jet.rs", "let open = input.is_some();", "let open = input.is_some();\n            let untaken = lane.first().is_some();"]
+    ],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::untaken_replies_do_not_hold_requests"]
+  },
+  {
+    "name": "follower: a channel outlives its failed leader",
+    "edits": [["src/server_jet.rs", "lane.settle(reply, stopped);\n                    }\n                    Settled::Answered", "lane.settle(reply, stopped && false);\n                    }\n                    Settled::Answered"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_channel_ends_with_its_failed_leader"]
+  },
+  {
+    "name": "follower: a feed cut inside a header passes for a whole one",
+    "edits": [["src/follower.rs", "0 if filled == 0 => return Ok(None),", "0 => return Ok(None),"]],
+    "cargo": ["test", "--locked", "--lib", "follower::tests::feeds_round_trip_and_reject_cuts"]
+  },
+  {
+    "name": "follower: health returns while something still fails",
+    "edits": [["src/follower.rs", "if state.0 == 0 {", "if state.0 <= 1 {"]],
+    "cargo": ["test", "--locked", "--lib", "follower::tests::health_returns_only_when_nothing_is_failing"]
   }
 ]

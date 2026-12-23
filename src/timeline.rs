@@ -574,6 +574,40 @@ pub fn entry_headers(bytes: &[u8], crc32c_base: u32) -> Result<axum::http::Heade
 }
 
 impl Prepared {
+    /// Conditionally create the event. A server with an identity repeats the PUT
+    /// until it knows the outcome, which is `Lost` if the event there is another's.
+    async fn create(&self, bucket: &Site) -> Result<()> {
+        let key = key(bucket.reservoir, &self.milestone)?;
+        let mut headers = entry_headers(&self.bytes, self.crc32c_base)?;
+        if let Some(identity) = &bucket.identity {
+            headers.insert("x-amz-meta-iroh-endpoint", identity.endpoint.parse()?);
+        }
+        let mut persistence = crate::follower::Persistence::default();
+        loop {
+            let response =
+                crate::sequence::put_feed(bucket, &key, &self.bytes, headers.clone()).await;
+            let status = response.as_ref().map_or(0, |r| r.status_code());
+            if (200..300).contains(&status) {
+                return Ok(());
+            }
+            let mut error = match response {
+                Ok(_) => anyhow::anyhow!("conditional PUT returned HTTP {status}"),
+                Err(error) => error,
+            };
+            let Some(identity) = &bucket.identity else {
+                return Err(error);
+            };
+            if status == 412 {
+                match crate::follower::author(bucket, &key).await {
+                    // An earlier attempt wrote it.
+                    Ok(author) if author.as_ref() == Some(&identity.endpoint) => return Ok(()),
+                    Ok(leader) => return Err(crate::follower::Lost { leader }.into()),
+                    Err(unread) => error = unread,
+                }
+            }
+            persistence.wait(&identity.health, &error).await;
+        }
+    }
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.view.as_ref().map(|view| Snapshot {
             prefix: Prefix {
@@ -613,18 +647,7 @@ impl Prepared {
                 && event::coordinate(&self.bytes)? == Some(prefix.coordinate.clone()),
             "publication prefix mismatch"
         );
-        let response = crate::sequence::put_feed(
-            bucket,
-            &key(bucket.reservoir, &self.milestone)?,
-            &self.bytes,
-            entry_headers(&self.bytes, self.crc32c_base)?,
-        )
-        .await?;
-        ensure!(
-            (200..300).contains(&response.status_code()),
-            "conditional PUT returned HTTP {}",
-            response.status_code()
-        );
+        self.create(bucket).await?;
         let bytes = self.bytes;
         Ok((
             Prefix {
@@ -1057,9 +1080,8 @@ async fn advance(bucket: &Site, state: &mut State) -> Result<()> {
 
     let tail = if state.milestone == 0u8.into() {
         // Descending keys list the newest Milestone first.
-        let (page, status) = bucket
-            .list_page(bucket.reservoir.timeline(), None, None, None, Some(1))
-            .await?;
+        let (page, status) =
+            crate::object_read::list(bucket, &bucket.reservoir.timeline(), None, 1).await?;
         ensure!(status == 200, "Timeline LIST returned HTTP {status}");
         let Some(object) = page.contents.first() else {
             return Ok(());

@@ -30,7 +30,7 @@ pub struct Position {
     pub update: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Delta {
     at: Position,
     /// Each event's update id, and where the request holds the event.
@@ -38,7 +38,7 @@ struct Delta {
 }
 
 /// A valid request, whose exact bytes its Jet journals. Clones share them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     bytes: Bytes,
     deltas: Arc<BTreeMap<String, Delta>>,
@@ -171,6 +171,11 @@ impl Request {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+    /// The same request, with its bytes counted by `hold`.
+    pub fn held_by(mut self, hold: impl FnOnce(Bytes) -> Bytes) -> Self {
+        self.bytes = hold(self.bytes);
+        self
     }
     pub fn flows(&self) -> impl Iterator<Item = &String> {
         self.deltas.keys()
@@ -476,6 +481,14 @@ impl Outcome {
             timelines: BTreeMap::from([("jet", Observed { milestone })]),
         })?)
     }
+}
+
+/// Whether an encoded reply is `stopped`.
+pub fn is_stopped(reply: &[u8]) -> bool {
+    flexbuffer::root(reply).is_ok_and(|reply| {
+        let error = reply.as_map().idx("error").as_map();
+        error.idx("code").as_str() == Code::Stopped.name()
+    })
 }
 
 /// What a client asks of one Flow.

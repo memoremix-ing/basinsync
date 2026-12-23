@@ -10,6 +10,7 @@ pub mod event;
 mod fake_s3;
 pub mod flexbuffer;
 pub mod flow_orders;
+pub mod follower;
 pub mod heap;
 pub mod json0;
 pub mod lexidecimal;

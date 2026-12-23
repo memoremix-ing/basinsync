@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, FromRequest, Multipart, Query, State, multipart::MultipartRejection,
@@ -24,7 +24,7 @@ use s3::{Bucket, Region, creds::Credentials};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::{env, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tracing::Instrument;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -34,9 +34,14 @@ const PIPELINE_BATCHES: usize = 2;
 mod fake_s3;
 mod server_jet;
 mod server_pipeline;
+mod server_relay;
+mod server_role;
 
 struct App {
-    queue: mpsc::Sender<Message>,
+    route: server_role::Route<Message>,
+    /// Bounds the writes a server that may follow holds, if it is one.
+    held: Option<Arc<Semaphore>>,
+    reports: Vec<server_role::Report>,
     admission: Arc<Semaphore>,
     published: watch::Receiver<timeline::Prefix>,
     bucket: Box<Bucket>,
@@ -46,6 +51,9 @@ struct App {
 }
 
 type Shared = Arc<App>;
+
+/// The term that decides a request.
+type Current = Extension<Arc<server_role::Term<Message>>>;
 
 #[derive(Clone, Serialize)]
 struct ApiError {
@@ -121,7 +129,12 @@ impl IntoResponse for ApiFailure {
         let Self { failure, timelines } = self;
         match failure {
             Failure::Error(status, body) => {
-                (status, Json(ApiResponse { body, timelines })).into_response()
+                let stopped = body.error == STOPPED;
+                let mut response = (status, Json(ApiResponse { body, timelines })).into_response();
+                if stopped {
+                    response.extensions_mut().insert(server_relay::Stopped);
+                }
+                response
             }
             Failure::Mismatch(body) => {
                 (StatusCode::CONFLICT, Json(ApiResponse { body, timelines })).into_response()
@@ -244,6 +257,7 @@ struct LatestMarker {
 
 async fn commit(
     State(app): State<Shared>,
+    Extension(term): Current,
     form: Result<Multipart, MultipartRejection>,
 ) -> Response {
     let result = async {
@@ -255,7 +269,7 @@ async fn commit(
         let mut request = Commit::read(form, &app.heap_limits).await?;
         if !request.marker.edges.is_empty() {
             let (reply, received) = oneshot::channel();
-            app.queue
+            term.queue()?
                 .send(Message::InspectCommit { request, reply })
                 .await
                 .map_err(|_| stopped())?;
@@ -271,7 +285,7 @@ async fn commit(
         let (reply, result) = oneshot::channel();
         let queued = tracing::enabled!(tracing::Level::DEBUG)
             .then(|| (request.flow.clone(), request.viewpoint.decimal()));
-        app.queue
+        term.queue()?
             .send(Message::Commit(QueuedCommit {
                 request,
                 reply,
@@ -289,11 +303,12 @@ async fn commit(
     app.respond(StatusCode::CREATED, result)
 }
 
+const STOPPED: &str = "stopped";
 fn stopped() -> Failure {
     Failure::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        "stopped",
-        "commit worker is stopping; outcome may be unknown",
+        STOPPED,
+        "publication stopped; the outcome may be unknown",
     )
 }
 struct QueuedCommit {
@@ -391,6 +406,10 @@ impl Message {
 }
 /// One Reservoir's pipeline, backups, and archive.
 struct Worker<W: server_pipeline::Work> {
+    /// Set once another server is known to lead, before anything is answered so.
+    lost: watch::Sender<Option<basinsync::follower::Lost>>,
+    /// Gets each published event, if the server may have followers.
+    updates: broadcast::Sender<server_role::Update>,
     maintenance: mpsc::Sender<W>,
     context: W::Context,
     /// Gets each published state.
@@ -421,6 +440,7 @@ struct FlowQuery {
 
 async fn epilogue_status(
     State(app): State<Shared>,
+    Extension(term): Current,
     query: Result<Query<FlowQuery>, QueryRejection>,
 ) -> Response {
     let result = async {
@@ -430,7 +450,7 @@ async fn epilogue_status(
         basinsync::epilogue::check_flow_key(&flow, &Viewpoint::zero()).map_err(Failure::bad)?;
         tracing::Span::current().record("flow", &flow);
         let (reply, result) = oneshot::channel();
-        app.queue
+        term.queue()?
             .send(Message::Status {
                 flow,
                 reply,
@@ -444,7 +464,11 @@ async fn epilogue_status(
     app.respond(StatusCode::OK, result)
 }
 
-async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -> Response {
+async fn heap_reserve(
+    State(app): State<Shared>,
+    Extension(term): Current,
+    body: axum::extract::Request,
+) -> Response {
     let result = async {
         let admission = obs::measured(
             "admission",
@@ -465,7 +489,7 @@ async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -
             .any(|n| !n.edges.is_empty())
         {
             let (reply, inspected) = oneshot::channel();
-            app.queue
+            term.queue()?
                 .send(Message::InspectHeap { request, reply })
                 .await
                 .map_err(|_| stopped())?;
@@ -481,7 +505,7 @@ async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -
             .record("flow", &request.flow)
             .record("viewpoint", request.viewpoint.decimal());
         let (reply, result) = oneshot::channel();
-        app.queue
+        term.queue()?
             .send(Message::Reserve(QueuedReservation {
                 request,
                 admission,
@@ -545,6 +569,196 @@ fn batching(max: &str, default: usize, wait: &str) -> Result<(usize, Duration)> 
     Ok((batch_max, Duration::from_millis(batch_wait)))
 }
 
+/// The HTTP API, and what the server says of itself.
+fn router(app: Shared) -> Router {
+    let api = Router::new()
+        .route("/epilogue", put(commit))
+        .route("/epilogue/status", get(epilogue_status))
+        .route("/userspace/heap/reserve", post(heap_reserve))
+        .fallback(|State(app): State<Shared>| async move {
+            app.failure(Failure::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "route not found",
+            ))
+        })
+        .method_not_allowed_fallback(|State(app): State<Shared>| async move {
+            app.failure(Failure::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "method not allowed",
+            ))
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            server_relay::relay,
+        ));
+    Router::new()
+        .nest("/api/v0", api)
+        .route(
+            "/metrics",
+            get(|State(app): State<Shared>| async move {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )],
+                    app.metrics.render(),
+                )
+            }),
+        )
+        .route("/health", get(server_relay::health))
+        .layer(axum::middleware::from_fn(obs::http))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(app)
+}
+
+/// What a server runs, once its environment is read.
+struct Plan {
+    recovery: basinsync::recovery::Config,
+    heap_limits: heap::Limits,
+    basin: Settings,
+    /// Where clients connect, and the origins whose pages may.
+    jet: Option<(tokio::net::TcpListener, Arc<[String]>, Settings)>,
+    metrics: metrics_exporter_prometheus::PrometheusHandle,
+}
+
+struct Running {
+    app: Shared,
+    router: Router,
+    basin: tokio::task::JoinHandle<Result<()>>,
+    basin_stop: watch::Sender<bool>,
+    jet: Option<tokio::task::JoinHandle<()>>,
+    jet_stop: watch::Sender<bool>,
+    /// Says that the Basin failed.
+    failure: watch::Receiver<bool>,
+    followers: Option<tokio::task::JoinHandle<()>>,
+    followers_stop: watch::Sender<bool>,
+    #[cfg(test)]
+    jet_memory: Option<basinsync_rsocket::memory::Memory>,
+}
+
+impl Running {
+    async fn failed(&self) {
+        let _ = self.failure.clone().wait_for(|failed| *failed).await;
+    }
+    /// Take no more requests, and finish those taken.
+    async fn drain(self) -> Result<()> {
+        self.app.admission.close();
+        if let Some(held) = &self.app.held {
+            held.close();
+        }
+        // The Jet looks up Flows in the Basin until it has drained.
+        self.jet_stop.send_replace(true);
+        if let Some(jet) = self.jet {
+            jet.await.context("Jet supervisor panicked")?;
+        }
+        self.basin_stop.send_replace(true);
+        let basin = self.basin.await.context("Basin supervisor panicked")?;
+        self.followers_stop.send_replace(true);
+        if let Some(followers) = self.followers {
+            followers.await.context("follower listener panicked")?;
+        }
+        basin
+    }
+}
+
+/// Recover both Reservoirs, and let each lead, or follow whoever does.
+async fn start(
+    bucket: Box<Bucket>,
+    peers: Option<(&server_role::Presence, server_role::Peers)>,
+    plan: Plan,
+) -> Result<Running> {
+    let (presence, peers) = peers.unzip();
+    let identity = || presence.map(server_role::Presence::identity);
+    let mut site = Site::basin(&bucket);
+    site.identity = identity();
+    let state = obs::measured(
+        "recovery",
+        "basin",
+        timeline::recover_with(&site, plan.recovery),
+    )
+    .await
+    .context("recover Basin Timeline")?;
+    let next = &state.milestone + 1u8;
+    timeline::key(site.reservoir, &next)?;
+    tracing::info!(next_milestone = %next, "Basin recovered");
+    let capacity = (plan.basin.batch_max * PIPELINE_BATCHES).max(32);
+    let snapshots = watch::Sender::new(None);
+    let recorded = snapshots.subscribe();
+    let station = server_role::Station::new(site, plan.basin, (), snapshots, &state, peers.clone());
+    let route = station.route();
+    let published = station.published();
+    let post = station.post();
+    let mut reports = vec![station.report()];
+    let (basin_stop, basin_stopped) = watch::channel(false);
+    let (failing, failure) = watch::channel(false);
+    let basin = tokio::spawn(async move {
+        let job = tokio::spawn(station.run(state, basin_stopped));
+        let result = job.await.context("Basin panicked").and_then(|r| r);
+        if let Err(error) = &result {
+            tracing::error!(error = format!("{error:#}"), "Basin stopped");
+            failing.send_replace(true);
+        }
+        result
+    });
+    let (jet_stop, jet_stopped) = watch::channel(false);
+    let jet = match plan.jet {
+        Some((listener, origins, settings)) => {
+            let mut site = Site::new(&bucket, Reservoir::Jet);
+            site.identity = identity();
+            let basin = server_jet::Basin {
+                route: route.clone(),
+                published: recorded,
+            };
+            let jet =
+                server_jet::start(listener, origins, site, settings, basin, peers, jet_stopped)
+                    .await?;
+            reports.push(jet.report);
+            Some((jet.task, (jet.post, jet.endpoint)))
+        }
+        None => None,
+    };
+    let (jet, jet_desk) = jet.unzip();
+    #[cfg(test)]
+    let jet_memory = jet_desk.as_ref().map(|(_, desk)| desk.memory.clone());
+    let app = Arc::new(App {
+        route,
+        held: presence.map(|_| Arc::new(Semaphore::new(capacity))),
+        reports,
+        admission: Arc::new(Semaphore::new(capacity)),
+        published,
+        bucket,
+        heap_limits: plan.heap_limits,
+        heap_heads: Arc::new(Semaphore::new(8)),
+        metrics: plan.metrics,
+    });
+    let router = router(app.clone());
+    let (followers_stop, leaving) = watch::channel(false);
+    let followers = presence.map(|presence| {
+        let clerk = server_relay::Clerk {
+            router: router.clone(),
+            admission: app.admission.clone(),
+        };
+        let basin = (post, clerk);
+        let endpoint = presence.endpoint.clone();
+        tokio::spawn(server_role::receive(endpoint, basin, jet_desk, leaving))
+    });
+    Ok(Running {
+        app,
+        router,
+        basin,
+        basin_stop,
+        jet,
+        jet_stop,
+        failure,
+        followers,
+        followers_stop,
+        #[cfg(test)]
+        jet_memory,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let metrics = obs::init()?;
@@ -572,18 +786,10 @@ async fn main() -> Result<()> {
     let bucket = Bucket::new(&required("S3_BUCKET")?, region, credentials)?
         .with_path_style()
         .with_request_timeout(Duration::from_secs(10))?;
-    let site = Site::basin(&bucket);
-    let state = obs::measured(
-        "recovery",
-        "basin",
-        timeline::recover_with(&site, basinsync::recovery::Config::from_env()?),
-    )
-    .await
-    .context("recover Basin Timeline")?;
-    let (published, published_rx) = watch::channel(state.prefix());
-    let next = &state.milestone + 1u8;
-    timeline::key(site.reservoir, &next)?;
-    let (fatal_tx, mut fatal_rx) = watch::channel(false);
+    let presence = match server_role::Listen::from_env()? {
+        Some(listen) => Some(server_role::Presence::start(listen, &bucket).await?),
+        None => None,
+    };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_timeout = Duration::from_millis(
         env::var("BASINSYNC_SHUTDOWN_TIMEOUT_MS")
@@ -595,8 +801,6 @@ async fn main() -> Result<()> {
         "shutdown timeout must be positive"
     );
     let (batch_max, batch_wait) = batching("BASINSYNC_BATCH_MAX", 32, "BASINSYNC_BATCH_WAIT_MS")?;
-    let capacity = (batch_max * PIPELINE_BATCHES).max(32);
-    let (queue, receiver) = mpsc::channel(capacity);
     let heap_limits = heap::Limits {
         max_degree: env::var("BASINSYNC_NODE_MAX_DEGREE")
             .unwrap_or_else(|_| "128".into())
@@ -679,30 +883,6 @@ async fn main() -> Result<()> {
         settings.analogue.target_bytes > 0,
         "BulkOrder byte target must be positive"
     );
-    let snapshots = watch::Sender::new(None);
-    let basin = server_jet::Basin {
-        queue: queue.clone(),
-        published: snapshots.subscribe(),
-    };
-    let worker = Worker {
-        maintenance: queue.clone(),
-        context: (),
-        snapshots,
-        bucket: site,
-        state,
-        settings: settings.clone(),
-    };
-    let (basin_shutdown, basin_shutdown_rx) = watch::channel(false);
-    let job = tokio::spawn(worker.run(receiver, published, basin_shutdown_rx));
-    let supervisor = tokio::spawn(async move {
-        let result = job.await.context("commit worker panicked").and_then(|r| r);
-        if let Err(error) = &result {
-            tracing::error!(%error, "commit worker stopped");
-            fatal_tx.send_replace(true);
-        }
-        result
-    });
-    let (jet_stop, jet_stop_rx) = watch::channel(false);
     let jet = match env::var("BASINSYNC_JET_LISTEN") {
         Ok(address) => {
             let (batch_max, batch_wait) = batching(
@@ -713,72 +893,38 @@ async fn main() -> Result<()> {
             let settings = Settings {
                 batch_max,
                 batch_wait,
-                ..settings
+                ..settings.clone()
             };
             let listener = tokio::net::TcpListener::bind(address.parse::<SocketAddr>()?).await?;
             let origins = env::var("BASINSYNC_JET_ORIGINS").unwrap_or_default();
             let origins = origins.split(',').map(|origin| origin.trim().to_owned());
             let origins = origins.filter(|origin| !origin.is_empty()).collect();
-            let site = Site::new(&bucket, Reservoir::Jet);
-            Some(server_jet::start(listener, origins, site, settings, basin, jet_stop_rx).await?)
+            Some((listener, origins, settings))
         }
-        Err(_) => {
-            drop(basin);
-            None
-        }
+        Err(_) => None,
     };
-    let app = Arc::new(App {
-        queue,
-        admission: Arc::new(Semaphore::new(capacity)),
-        published: published_rx,
-        bucket,
+    let peers = match &presence {
+        Some(presence) => Some(server_role::Peers::from_env(presence)?),
+        None => None,
+    };
+    let plan = Plan {
+        recovery: basinsync::recovery::Config::from_env()?,
         heap_limits,
-        heap_heads: Arc::new(Semaphore::new(8)),
+        basin: settings,
+        jet,
         metrics,
-    });
-    let api = Router::new()
-        .route("/epilogue", put(commit))
-        .route("/epilogue/status", get(epilogue_status))
-        .route("/userspace/heap/reserve", post(heap_reserve))
-        .fallback(|State(app): State<Shared>| async move {
-            app.failure(Failure::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "route not found",
-            ))
-        })
-        .method_not_allowed_fallback(|State(app): State<Shared>| async move {
-            app.failure(Failure::new(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "method not allowed",
-            ))
-        });
-    let telemetry_upkeep = tokio::spawn(obs::upkeep(app.metrics.clone(), shutdown_rx.clone()));
-    let admission = app.admission.clone();
-    let router = Router::new()
-        .nest("/api/v0", api)
-        .route(
-            "/metrics",
-            get(|State(app): State<Shared>| async move {
-                (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "text/plain; version=0.0.4; charset=utf-8",
-                    )],
-                    app.metrics.render(),
-                )
-            }),
-        )
-        .layer(axum::middleware::from_fn(obs::http))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(app);
+    };
+    let running = start(bucket, presence.as_ref().zip(peers), plan).await?;
+    let telemetry_upkeep = tokio::spawn(obs::upkeep(
+        running.app.metrics.clone(),
+        shutdown_rx.clone(),
+    ));
     let address: SocketAddr = env::var("BASINSYNC_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:3000".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
-    tracing::info!(address = %listener.local_addr()?, next_milestone = %next, "ready");
-    let server = axum::serve(listener, router)
+    tracing::info!(address = %listener.local_addr()?, "ready");
+    let server = axum::serve(listener, running.router.clone())
         .with_graceful_shutdown(async move {
             let mut shutdown_rx = shutdown_rx;
             let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
@@ -787,29 +933,21 @@ async fn main() -> Result<()> {
     tokio::pin!(server);
     let served = tokio::select! {
         result = &mut server => Some(result),
-        _ = fatal_rx.changed() => None,
+        () = running.failed() => None,
         signal = shutdown_signal() => { signal.context("listen for shutdown signal")?; None },
     };
-    admission.close();
-    shutdown_tx.send_replace(true);
-    // Bound failure shutdown even if a client holds an unfinished request open.
-    let timeout = if *fatal_rx.borrow() {
-        Duration::from_secs(5)
-    } else {
-        shutdown_timeout
+    let timeout = match *running.failure.borrow() {
+        // Bound failure shutdown even if a client holds an unfinished request open.
+        true => Duration::from_secs(5),
+        false => shutdown_timeout,
     };
-    tokio::time::timeout(timeout, async {
-        // The Jet looks up Flows in the Basin until it has drained.
-        jet_stop.send_replace(true);
-        if let Some(jet) = jet {
-            jet.await.context("Jet supervisor panicked")?;
-        }
-        basin_shutdown.send_replace(true);
+    shutdown_tx.send_replace(true);
+    let drained = tokio::time::timeout(timeout, async {
+        let worker = running.drain().await;
         let served = match served {
             Some(result) => result,
             None => server.await,
         };
-        let worker = supervisor.await.context("worker supervisor panicked")?;
         telemetry_upkeep
             .await
             .context("telemetry upkeep panicked")?;
@@ -817,8 +955,12 @@ async fn main() -> Result<()> {
         worker
     })
     .await
-    .context("shutdown drain timed out; in-flight outcomes require recovery")??;
-    Ok(())
+    .context("shutdown drain timed out; in-flight outcomes require recovery")
+    .and_then(|drained| drained);
+    if let Some(presence) = presence {
+        let _ = tokio::time::timeout(Duration::from_secs(5), presence.stop()).await;
+    }
+    drained
 }
 
 #[cfg(test)]

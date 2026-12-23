@@ -1,5 +1,7 @@
 [basin]: <glossary/basin.md>
+[follower]: <glossary/follower.md>
 [jet]: <glossary/jet.md>
+[leader]: <glossary/leader.md>
 [metric]: <glossary/metric.md>
 [milestone]: <glossary/milestone.md>
 [tracing]: <glossary/tracing.md>
@@ -32,6 +34,9 @@ resampled from recovered state, approximately once per second.
 | `basinsync_background_sample_timestamp_seconds` | none | Freshness of the last successful queue sample |
 | `basinsync_s3_copy_total` | `status` | COPY attempts; destination verification determines promotion success |
 | `basinsync_analogue_buffer_bytes` | `reservoir` | Archive buffering |
+| `basinsync_leading` | `reservoir` | 1 while this server leads, else 0 |
+| `basinsync_followers` | `reservoir` | Connected *followers*[~][follower] |
+| `basinsync_behind_milestones` | `reservoir` | Events a *follower*[~][follower] has yet to apply of those its *leader*[~][leader] is known to have published |
 | `basinsync_last_success_timestamp_seconds` | `operation` | Last local Timeline, backup, or archive publication |
 
 Stages include `admission`, `prepare`, `publish` (operation `timeline`, once per
