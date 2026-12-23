@@ -29,6 +29,11 @@ which nothing announces. A server refuses a connection with an ERROR on stream
 | RESUME | `REJECTED_RESUME` |
 | Anything else | `INVALID_SETUP` |
 
+A browser lets any page open a *WebSocket*[~][websocket] to any server, and names
+the page's origin in the handshake's `Origin` header. Answer an origin that the
+application does not list with HTTP 403. Other clients normally send none; accept
+that.
+
 Ignore a later SETUP; answer a later RESUME with `CONNECTION_ERROR`.
 
 ## Credit
@@ -40,12 +45,14 @@ Ignore a later SETUP; answer a later RESUME with `CONNECTION_ERROR`.
   nothing when `n` is 1.
 - An `n` of 2^31 - 1 grants without limit; send no REQUEST_N after it.
 - A request with an `n` of zero fails with `INVALID`. Ignore a REQUEST_N of zero.
-- A peer that exceeds its credit, or the receiver's limit on a reassembled
-  payload, loses the stream: a requester sends CANCEL, a responder ERROR with
+- A peer that exceeds its credit, or the receiver's limit on a payload, whole or
+  in fragments, loses the stream: a requester sends CANCEL, a responder ERROR with
   `CANCELED`.
-- Requests need no credit, so limit how many streams a peer has open and how many
-  bytes of its fragmented requests are unfinished. Answer requests past either
-  limit with `REJECTED`.
+- Requests need no credit, so limit how many streams a peer has open, and how many
+  bytes of its fragmented payloads are unfinished. Answer requests past either
+  limit with `REJECTED`; a later payload past the second loses its stream.
+- Credit counts payloads, not bytes. A server that its clients could fill stops
+  reading from them instead, and takes no silence of theirs as an end meanwhile.
 
 ## Ending streams
 

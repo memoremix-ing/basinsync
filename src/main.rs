@@ -16,7 +16,9 @@ use basinsync::{
     event::{self, Marker},
     heap,
     lexidecimal::Viewpoint,
-    observability as obs, timeline,
+    observability as obs,
+    reservoir::{Reservoir, Site},
+    timeline,
 };
 use s3::{Bucket, Region, creds::Credentials};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,9 @@ use tracing::Instrument;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const PIPELINE_BATCHES: usize = 2;
 
+#[cfg(test)]
+mod fake_s3;
+mod server_jet;
 mod server_pipeline;
 
 struct App {
@@ -332,6 +337,11 @@ enum Message {
         command: cleanup::Command,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// The revisions of those Flows that exist, after catching up.
+    Revisions {
+        flows: Vec<String>,
+        reply: oneshot::Sender<std::collections::BTreeMap<String, uuid::Uuid>>,
+    },
     Status {
         span: tracing::Span,
         flow: String,
@@ -371,17 +381,29 @@ impl Message {
             Self::Cleanup { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("publication stopped")));
             }
+            // Dropping the reply says that publication stopped.
+            Self::Revisions { .. } => {}
             Self::Status { reply, .. } => {
                 let _ = reply.send(observed(Err(stopped()), prefix));
             }
         }
     }
 }
-struct Worker {
-    maintenance: mpsc::Sender<Message>,
+/// One Reservoir's pipeline, backups, and archive.
+struct Worker<W: server_pipeline::Work> {
+    maintenance: mpsc::Sender<W>,
+    context: W::Context,
+    /// Gets each published state.
+    snapshots: watch::Sender<Option<timeline::Snapshot>>,
+    bucket: Site,
+    state: timeline::State,
+    settings: Settings,
+}
+
+/// What both Reservoirs' workers are configured with.
+#[derive(Clone)]
+struct Settings {
     cleanup: server_pipeline::CleanupConfig,
-    bucket: Box<Bucket>,
-    state: timeline::Basin,
     batch_max: usize,
     batch_wait: Duration,
     backup_interval: Duration,
@@ -509,6 +531,20 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+/// The most requests to publish at once, and how long to wait for them.
+fn batching(max: &str, default: usize, wait: &str) -> Result<(usize, Duration)> {
+    let batch_max = match env::var(max) {
+        Ok(max) => max.parse()?,
+        Err(_) => default,
+    };
+    let batch_wait: u64 = env::var(wait).unwrap_or_else(|_| "2".into()).parse()?;
+    anyhow::ensure!(
+        (1..=256).contains(&batch_max) && batch_wait <= 1000,
+        "invalid batch limits"
+    );
+    Ok((batch_max, Duration::from_millis(batch_wait)))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let metrics = obs::init()?;
@@ -536,16 +572,17 @@ async fn main() -> Result<()> {
     let bucket = Bucket::new(&required("S3_BUCKET")?, region, credentials)?
         .with_path_style()
         .with_request_timeout(Duration::from_secs(10))?;
+    let site = Site::basin(&bucket);
     let state = obs::measured(
         "recovery",
         "basin",
-        timeline::recover_with(&bucket, basinsync::recovery::Config::from_env()?),
+        timeline::recover_with(&site, basinsync::recovery::Config::from_env()?),
     )
     .await
     .context("recover Basin Timeline")?;
     let (published, published_rx) = watch::channel(state.prefix());
     let next = &state.milestone + 1u8;
-    timeline::key(&next)?;
+    timeline::key(site.reservoir, &next)?;
     let (fatal_tx, mut fatal_rx) = watch::channel(false);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_timeout = Duration::from_millis(
@@ -557,16 +594,7 @@ async fn main() -> Result<()> {
         !shutdown_timeout.is_zero(),
         "shutdown timeout must be positive"
     );
-    let batch_max: usize = env::var("BASINSYNC_BATCH_MAX")
-        .unwrap_or_else(|_| "32".into())
-        .parse()?;
-    let batch_wait: u64 = env::var("BASINSYNC_BATCH_WAIT_MS")
-        .unwrap_or_else(|_| "2".into())
-        .parse()?;
-    anyhow::ensure!(
-        (1..=256).contains(&batch_max) && batch_wait <= 1000,
-        "invalid batch limits"
-    );
+    let (batch_max, batch_wait) = batching("BASINSYNC_BATCH_MAX", 32, "BASINSYNC_BATCH_WAIT_MS")?;
     let capacity = (batch_max * PIPELINE_BATCHES).max(32);
     let (queue, receiver) = mpsc::channel(capacity);
     let heap_limits = heap::Limits {
@@ -580,7 +608,6 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "64".into())
             .parse()?,
     };
-    let signing_bucket = bucket.clone();
     let cleanup = server_pipeline::CleanupConfig {
         marking: env::var("BASINSYNC_MARK_BATCH_SIZE")
             .unwrap_or_else(|_| "256".into())
@@ -611,7 +638,7 @@ async fn main() -> Result<()> {
             && (1..=32).contains(&cleanup.concurrency),
         "invalid cleanup limits"
     );
-    let worker = Worker {
+    let settings = Settings {
         analogue: basinsync::analogue::Config {
             target_bytes: env::var("BASINSYNC_BULK_TARGET_BYTES")
                 .unwrap_or_else(|_| (5 * 1024 * 1024).to_string())
@@ -622,12 +649,9 @@ async fn main() -> Result<()> {
                     .parse()?,
             ),
         },
-        maintenance: queue.clone(),
         cleanup,
-        bucket,
-        state,
         batch_max,
-        batch_wait: Duration::from_millis(batch_wait),
+        batch_wait,
         backup_on_shutdown: env::var("BASINSYNC_BACKUP_ON_SHUTDOWN")
             .unwrap_or_else(|_| "false".into())
             .parse()
@@ -652,10 +676,24 @@ async fn main() -> Result<()> {
         ),
     };
     anyhow::ensure!(
-        worker.analogue.target_bytes > 0,
+        settings.analogue.target_bytes > 0,
         "BulkOrder byte target must be positive"
     );
-    let job = tokio::spawn(worker.run(receiver, published, shutdown_rx.clone()));
+    let snapshots = watch::Sender::new(None);
+    let basin = server_jet::Basin {
+        queue: queue.clone(),
+        published: snapshots.subscribe(),
+    };
+    let worker = Worker {
+        maintenance: queue.clone(),
+        context: (),
+        snapshots,
+        bucket: site,
+        state,
+        settings: settings.clone(),
+    };
+    let (basin_shutdown, basin_shutdown_rx) = watch::channel(false);
+    let job = tokio::spawn(worker.run(receiver, published, basin_shutdown_rx));
     let supervisor = tokio::spawn(async move {
         let result = job.await.context("commit worker panicked").and_then(|r| r);
         if let Err(error) = &result {
@@ -664,11 +702,36 @@ async fn main() -> Result<()> {
         }
         result
     });
+    let (jet_stop, jet_stop_rx) = watch::channel(false);
+    let jet = match env::var("BASINSYNC_JET_LISTEN") {
+        Ok(address) => {
+            let (batch_max, batch_wait) = batching(
+                "BASINSYNC_JET_BATCH_MAX",
+                256,
+                "BASINSYNC_JET_BATCH_WAIT_MS",
+            )?;
+            let settings = Settings {
+                batch_max,
+                batch_wait,
+                ..settings
+            };
+            let listener = tokio::net::TcpListener::bind(address.parse::<SocketAddr>()?).await?;
+            let origins = env::var("BASINSYNC_JET_ORIGINS").unwrap_or_default();
+            let origins = origins.split(',').map(|origin| origin.trim().to_owned());
+            let origins = origins.filter(|origin| !origin.is_empty()).collect();
+            let site = Site::new(&bucket, Reservoir::Jet);
+            Some(server_jet::start(listener, origins, site, settings, basin, jet_stop_rx).await?)
+        }
+        Err(_) => {
+            drop(basin);
+            None
+        }
+    };
     let app = Arc::new(App {
         queue,
         admission: Arc::new(Semaphore::new(capacity)),
         published: published_rx,
-        bucket: signing_bucket,
+        bucket,
         heap_limits,
         heap_heads: Arc::new(Semaphore::new(8)),
         metrics,
@@ -736,6 +799,12 @@ async fn main() -> Result<()> {
         shutdown_timeout
     };
     tokio::time::timeout(timeout, async {
+        // The Jet looks up Flows in the Basin until it has drained.
+        jet_stop.send_replace(true);
+        if let Some(jet) = jet {
+            jet.await.context("Jet supervisor panicked")?;
+        }
+        basin_shutdown.send_replace(true);
         let served = match served {
             Some(result) => result,
             None => server.await,
@@ -759,7 +828,7 @@ mod tests {
     #[test]
     fn responses_use_json0_bigints_and_escape_literal_strings() {
         let viewpoint = Viewpoint::parse("340282366920938463463374607431768211456").unwrap();
-        let prefix = timeline::Basin {
+        let prefix = timeline::State {
             milestone: "340282366920938463463374607431768211457".parse().unwrap(),
             ..Default::default()
         }

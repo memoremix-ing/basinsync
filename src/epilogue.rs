@@ -1,29 +1,18 @@
 //! Reservoir object namespaces and durable Basin recovery anchors.
 use crate::object_read::Retrying;
-use crate::{event, lexidecimal::Viewpoint, turso};
+use crate::{event, lexidecimal::Viewpoint, reservoir::Site, turso};
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderValue};
 use num_bigint::BigUint;
 use s3::Bucket;
 use std::collections::HashMap;
 
-pub const BASIN_PREFIX: &str = "kernelspace/basin/epilogue/";
-
 pub fn flow_prefix(flow: &str, revision: &uuid::Uuid) -> String {
     format!("userspace/flows/{flow}/{revision}/epilogue/")
 }
 pub fn flow_key(flow: &str, revision: &uuid::Uuid, viewpoint: &Viewpoint) -> Result<String> {
     event::valid_flow(flow)?;
-    let key = format!(
-        "{}{}",
-        flow_prefix(flow, revision),
-        viewpoint.key()?.strip_prefix(BASIN_PREFIX).unwrap()
-    );
-    ensure!(
-        key.len() <= 1024,
-        "Flow CommitMarker key exceeds S3's key size limit"
-    );
-    Ok(key)
+    viewpoint.key(&flow_prefix(flow, revision))
 }
 /// Validate an incoming Flow namespace before its revision has been allocated.
 pub fn check_flow_key(flow: &str, viewpoint: &Viewpoint) -> Result<()> {
@@ -124,7 +113,7 @@ async fn key_after(
             crate::lexidecimal::decode(suffix)?;
             return Ok(None);
         }
-        let viewpoint = Viewpoint::from_key(&format!("{BASIN_PREFIX}{suffix}"))?;
+        let viewpoint = Viewpoint::from_key(prefix, &object.key)?;
         if object.size >= 16 {
             return Ok(Some((object.key.clone(), viewpoint)));
         }
@@ -219,9 +208,9 @@ impl Checkpoint {
         }
         Ok(headers)
     }
-    pub async fn load(&self, bucket: &Bucket) -> Result<crate::timeline::Basin> {
+    pub async fn load(&self, bucket: &Site) -> Result<crate::timeline::State> {
         let response = crate::object_read::if_present(bucket)?
-            .get_retrying(self.viewpoint.key()?)
+            .get_retrying(self.viewpoint.key(&bucket.reservoir.epilogue())?)
             .await?;
         ensure!(
             response.status_code() == 200,
@@ -277,7 +266,17 @@ impl Checkpoint {
             database.milestone()? == self.milestone.to_string(),
             "backup database Milestone mismatch"
         );
-        Ok(crate::timeline::Basin {
+        for state in [Some(&database), kernel_database.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                state.owner()? == bucket.reservoir,
+                "backup belongs to another Reservoir"
+            );
+        }
+        Ok(crate::timeline::State {
+            reservoir: bucket.reservoir,
             milestone: self.milestone.clone(),
             coordinate: self.coordinate.clone(),
             crc32c: self.crc32c,
@@ -289,17 +288,18 @@ impl Checkpoint {
     }
 }
 
-pub async fn latest_checkpoint(bucket: &Bucket) -> Result<Option<Checkpoint>> {
+pub async fn latest_checkpoint(bucket: &Site) -> Result<Option<Checkpoint>> {
     checkpoint_before(bucket, None).await
 }
 /// The latest recovery anchor older than `newer`.
 pub async fn checkpoint_before(
-    bucket: &Bucket,
+    bucket: &Site,
     newer: Option<&Checkpoint>,
 ) -> Result<Option<Checkpoint>> {
-    let mut after = newer.map(|cp| cp.viewpoint.key()).transpose()?;
+    let prefix = bucket.reservoir.epilogue();
+    let mut after = newer.map(|cp| cp.viewpoint.key(&prefix)).transpose()?;
     loop {
-        let Some((key, viewpoint)) = key_after(bucket, BASIN_PREFIX, after.clone()).await? else {
+        let Some((key, viewpoint)) = key_after(bucket, &prefix, after.clone()).await? else {
             return Ok(None);
         };
         let (head, status) = crate::object_read::if_present(bucket)?
@@ -413,6 +413,7 @@ pub async fn matches_marker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reservoir::Reservoir;
     #[test]
     fn reservoir_keys_are_disjoint_and_flow_ids_are_unambiguous() -> Result<()> {
         let revision = uuid::Uuid::new_v4();
@@ -421,7 +422,7 @@ mod tests {
         let mut keys = std::collections::BTreeSet::new();
         for flow in ids {
             let key = flow_key(flow, &revision, &vp)?;
-            assert!(!key.starts_with(BASIN_PREFIX));
+            assert_eq!(Reservoir::writing(&key), Reservoir::Basin);
             assert!(keys.insert(key));
         }
         assert!(flow_key(&"x".repeat(600), &revision, &vp).is_err());
@@ -432,14 +433,18 @@ mod tests {
     fn layouts_match_the_shared_object_key_table() -> Result<()> {
         let table: HashMap<String, String> =
             serde_json::from_str(include_str!("../tests/vectors/object-keys.json"))?;
-        assert_eq!(table["timeline"], crate::timeline::PREFIX);
-        assert_eq!(table["basinEpilogue"], BASIN_PREFIX);
-        assert_eq!(table["analogue"], crate::analogue::PREFIX);
-        assert_eq!(
-            format!("{}young/", table["kernelHeap"]),
-            crate::kernel::YOUNG
-        );
-        assert_eq!(format!("{}old/", table["kernelHeap"]), crate::kernel::OLD);
+        for reservoir in [Reservoir::Basin, Reservoir::Jet] {
+            let prefix = |name| table[name].replace("/basin/", &format!("/{}/", reservoir.name()));
+            for (name, key) in [
+                ("timeline", reservoir.timeline()),
+                ("basinEpilogue", reservoir.epilogue()),
+                ("analogue", reservoir.analogue()),
+                ("kernelHeap", reservoir.heap()),
+            ] {
+                assert_eq!(prefix(name), key);
+                assert_eq!(Reservoir::writing(&key), reservoir);
+            }
+        }
         assert_eq!(format!("{}young/", table["userHeap"]), crate::heap::YOUNG);
         assert_eq!(format!("{}old/", table["userHeap"]), crate::heap::OLD);
         let revision = uuid::Uuid::nil();
@@ -461,7 +466,7 @@ mod tests {
             let sign = flow_promotion_key("f-snow", &revision, &vp)?;
             assert!(sign.ends_with(&vp.lexidecimal()));
             assert!(marker < sign);
-            assert!(Viewpoint::from_key(&promotion_key(BASIN_PREFIX, &vp)?).is_err());
+            assert!(Viewpoint::from_key("e/", &promotion_key("e/", &vp)?).is_err());
             markers.push(marker);
             signs.push(sign);
         }

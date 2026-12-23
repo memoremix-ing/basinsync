@@ -3,13 +3,14 @@ use basinsync::{
     analogue::{self, Builder, Order},
     event::{self, FlowCommand, Marker},
     recovery::{Candidate, Coverage},
-    timeline::Basin,
+    timeline::State,
 };
 use num_bigint::BigUint;
 use std::collections::BTreeMap;
 
+const PREFIX: &str = "kernelspace/basin/analogue/";
 fn events() -> Result<Vec<Vec<u8>>> {
-    let mut state = Basin::default().into_stager();
+    let mut state = State::default().into_stager();
     (0..4)
         .map(|n| {
             let blob = vec![n as u8; n * 100 + 1];
@@ -47,8 +48,8 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
     assert_eq!(order.highest, 5u8.into());
     assert_eq!(index.ends.last(), Some(&range.start));
     assert_eq!(analogue::footer(&bytes)?.1, range);
-    let mut actual = Basin::default();
-    let mut expected = Basin::default();
+    let mut actual = State::default();
+    let mut expected = State::default();
     for (n, original) in events.iter().enumerate() {
         let m: BigUint = (n + 1).into();
         let selected = index.range(&m, &(&m + 1u8))?;
@@ -144,7 +145,7 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
             highest: b.into(),
         })
         .collect::<Vec<_>>();
-    orders.sort_by_key(|o| o.key(16, &0u8.into()).unwrap());
+    orders.sort_by_key(|o| o.key(PREFIX, 16, &0u8.into()).unwrap());
     assert_eq!(
         orders
             .iter()
@@ -159,8 +160,8 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
     );
     let mut coverage = Coverage::default();
     for order in &orders {
-        let key = order.key(16, &0u8.into())?;
-        assert_eq!(Order::from_key(&key)?, *order);
+        let key = order.key(PREFIX, 16, &0u8.into())?;
+        assert_eq!(Order::from_key(PREFIX, &key)?, *order);
         assert_eq!(analogue::manifest_start(&key)?, 16);
         assert!(key.ends_with("/v0/16/0"));
         coverage.observe(&Candidate {
@@ -170,11 +171,11 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
         })?;
     }
     assert_eq!(coverage.covered.len(), 3);
-    assert!(orders[0].key(16, &0u8.into())? > analogue::seek(&2u8.into()));
+    assert!(orders[0].key(PREFIX, 16, &0u8.into())? > analogue::seek(PREFIX, &2u8.into()));
     assert!(
         orders
             .iter()
-            .all(|o| o.key(16, &0u8.into()).unwrap() > analogue::seek(&3u8.into()))
+            .all(|o| o.key(PREFIX, 16, &0u8.into()).unwrap() > analogue::seek(PREFIX, &3u8.into()))
     );
     for bad in [
         "0yvf/0yve/v0/16/0",
@@ -182,7 +183,7 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
         "0zg1/0zg2/v0/16/0",
         "0yve/0yvd/v0/16/0/extra",
     ] {
-        assert!(Order::from_key(&format!("{}{bad}", analogue::PREFIX)).is_err());
+        assert!(Order::from_key(PREFIX, &format!("{}{bad}", PREFIX)).is_err());
     }
     for suffix in [
         "v0/016",
@@ -192,7 +193,7 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
         "v1/16",
         "v0/18446744073709551616",
     ] {
-        assert!(Order::from_key(&format!("{}0yve/0yvd/{suffix}/0", analogue::PREFIX)).is_err());
+        assert!(Order::from_key(PREFIX, &format!("{}0yve/0yvd/{suffix}/0", PREFIX)).is_err());
     }
     assert!(Builder::new(0u8.into()).is_err());
     assert!(Builder::new(1u8.into())?.finish().is_err());
@@ -209,7 +210,7 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
     let mut logical = 0;
     let mut physical = 0;
     let mut expected_ends = vec![];
-    let mut expected = Basin::default();
+    let mut expected = State::default();
     for (i, original) in originals.iter().enumerate() {
         let mut changed = event::coordinate_bytes(original)?.to_vec();
         for n in 0..i {
@@ -270,7 +271,7 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
     assert_eq!(range, same_range);
     assert_eq!(index.ends, expected_ends);
     assert_eq!(index.ends.len(), originals.len());
-    let mut recovered = Basin::default();
+    let mut recovered = State::default();
     for (i, variant) in variants.iter().enumerate() {
         let selected = index.range(&(i + 1).into(), &(i + 2).into())?;
         assert_eq!(
@@ -300,7 +301,7 @@ fn crc32c_accumulates_exactly_the_margin_free_coordinate_run() -> Result<()> {
     let originals = events()?;
     let mut accumulated = vec![];
     let mut before = 0;
-    let mut state = Basin::default();
+    let mut state = State::default();
     for (i, original) in originals.iter().enumerate() {
         let trimmed = event::trim_margins(original)?;
         accumulated.extend_from_slice(&trimmed);

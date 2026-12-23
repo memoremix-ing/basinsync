@@ -1,4 +1,6 @@
+[basin]: <../docs/glossary/basin.md>
 [development]: <../docs/development.md>
+[jet]: <../docs/glossary/jet.md>
 [rsocket]: <../docs/glossary/rsocket.md>
 [turso]: <../docs/glossary/turso.md>
 
@@ -46,6 +48,20 @@ until the trace's step releases them. A `*_server.qnt` module pins the choices
 the server makes deterministically. `BASINSYNC_MBT_TRACES` (default 40)
 deepens these runs and `QUINT_SEED` reproduces one; the pipeline's take about
 a second a trace.
+
+The *Jet*[~][jet] shares the *Basin's*[~][basin] Timeline, pipeline, and backups:
+`src/reservoir.rs` holds what differs between them, and `src/server_pipeline.rs`
+is generic over each one's requests. `src/server_jet/tests.rs` runs *Jets*[~][jet] and
+their clients end to end over the same in-process S3. No driver replays
+`specs/jet.qnt` yet.
+
+`examples/jet-benchmark.rs` measures deltaflow against that S3 with added latency:
+
+```sh
+cargo build --release --bin basinsync --example jet-benchmark
+BASINSYNC_SERVER=target/release/basinsync \
+  target/release/examples/jet-benchmark latency_ms=30,clients=1,depth=64
+```
 
 ## The `rsocket/` crate
 

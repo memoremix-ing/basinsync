@@ -79,5 +79,25 @@
     ["leaks a fire-and-forget stream", "outOpen: kind != \"fnf\", demand:", "outOpen: true, demand:"],
     ["never answers a PING", "{ ...quiet(end), out: [frame(\"PONG\", \"\", f.n)] }", "quiet(end)"],
     ["forgets streams still live when it closes", "    if (end.phase == \"closed\") { ...end, streams: IDS.mapBy(_ => NOTHING) } else end", "    end"]
+  ],
+  "jet": [
+    ["appends to the Flows that match", "REQUESTS.get(r).keys().forall(f => flows.get(f) ==", "REQUESTS.get(r).keys().exists(f => flows.get(f) =="],
+    ["checks Milestones without update ids", "flows.get(f) == REQUESTS.get(r).get(f).at)", "flows.get(f).milestone == REQUESTS.get(r).get(f).at.milestone)"],
+    ["decides against the published prefix", "foldl({ flows: prefix(s),", "foldl({ flows: replay(timeline, applied.get(s)),"],
+    ["publishes over an event", "if (not(isEvent(timeline, b.milestone))) all {", "if (b.milestone > 0) all {"],
+    ["answers before publication", "pipeline.get(s)[0].durable,", "true,"],
+    ["answers null feeds from a stale server", "probes(s),\n      writes(b)", "writes(b)"],
+    ["answers null feeds behind an open batch", "      writes(b) or drained(s),\n", ""],
+    ["publishes null feeds", "durable: r.appends == Set(),", "durable: false,"],
+    ["prepares a third batch", "open(s).length() < PIPELINE,\n      writes(b)", "open(s).length() <= PIPELINE,\n      writes(b)"],
+    ["catches up with batches open", "drained(s),\n    isEvent(", "isEvent("],
+    ["a conflict reports the Milestone alone", "mapBy(f => st.flows.get(f))", "mapBy(f => { ...st.flows.get(f), id: 0 })"],
+    ["commits a backup before its BulkOrders are recorded", "      MILESTONES.filter(k => k <= m).forall(k => timeline.get(k).appends.forall(a => done.exists(o => holds(o, a)))),\n", ""],
+    ["counts planned BulkOrders as uploaded", "val done = uploadedBy(timeline, applied.get(s))", "val done = plannedBy(timeline, applied.get(s))"],
+    ["uploads before the plan is published", "val waiting = plannedBy(timeline, applied.get(s)).exclude(uploadedBy(timeline, applied.get(s)))\n    all {", "val waiting = open(s).foldl(plannedBy(timeline, applied.get(s)), (a, b) => a.union(b.upkeep.planned)).exclude(uploadedBy(timeline, applied.get(s)))\n    all {"],
+    ["plans while another plan is open", "      workerIdle(s),\n", ""],
+    ["plans from the last uploaded BulkOrder", "lowest: endOf(plannedBy(timeline, applied.get(s)), f)", "lowest: endOf(uploadedBy(timeline, applied.get(s)), f)"],
+    ["plans events that are not published", " and o.highest <= latest.get(o.flow).milestone + 1)", ")"],
+    ["records BulkOrders it has not found", "      .filter(o => objects.keys().contains(o))\n", ""]
   ]
 }

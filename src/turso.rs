@@ -1,4 +1,4 @@
-use crate::{event::Marker, lexidecimal::Viewpoint};
+use crate::{event::Marker, lexidecimal::Viewpoint, reservoir::Reservoir};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -192,6 +192,25 @@ pub struct Location {
     pub sha384: String,
 }
 
+/// The Reservoir a database belongs to, whose name its table of the applied
+/// Milestone has.
+pub(crate) fn owner(conn: &Arc<Connection>) -> Result<Reservoir> {
+    let mut owners = vec![];
+    rows(
+        conn,
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('basin','jet')",
+        |row| {
+            owners.push(row.get::<String>(0)?);
+            Ok(())
+        },
+    )?;
+    match owners.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["basin"] => Ok(Reservoir::Basin),
+        ["jet"] => Ok(Reservoir::Jet),
+        _ => anyhow::bail!("database belongs to no single Reservoir"),
+    }
+}
+
 pub(crate) fn flow_revision(
     conn: &std::sync::Arc<turso_core::Connection>,
     flow: &str,
@@ -203,18 +222,19 @@ pub(crate) fn flow_revision(
     )?;
     let mut revision = None;
     query.run_with_row_callback(|row| {
-        let text: String = row.get(0)?;
-        let uuid = uuid::Uuid::parse_str(&text)
-            .map_err(|_| turso_core::LimboError::InternalError("invalid Flow revision".into()))?;
-        if uuid.get_version_num() != 4 || uuid.to_string() != text {
-            return Err(turso_core::LimboError::InternalError(
-                "noncanonical Flow UUIDv4".into(),
-            ));
-        }
-        revision = Some(uuid);
+        revision = Some(row.get::<String>(0)?);
         Ok(())
     })?;
-    Ok(revision)
+    revision.map(|text| self::revision(&text)).transpose()
+}
+/// A Flow's canonical UUIDv4.
+pub(crate) fn revision(text: &str) -> Result<uuid::Uuid> {
+    let uuid = uuid::Uuid::parse_str(text)?;
+    ensure!(
+        uuid.get_version_num() == 4 && uuid.to_string() == text,
+        "noncanonical Flow UUIDv4"
+    );
+    Ok(uuid)
 }
 
 pub struct State {
@@ -223,8 +243,15 @@ pub struct State {
 }
 
 impl State {
-    pub fn genesis() -> Result<Self> {
-        Self::genesis_schema(SCHEMA)
+    pub fn genesis(reservoir: Reservoir) -> Result<Self> {
+        Self::genesis_schema(&match reservoir {
+            Reservoir::Basin => SCHEMA.into(),
+            Reservoir::Jet => crate::deltaflow::schema(),
+        })
+    }
+    /// The Reservoir this database belongs to.
+    pub fn owner(&self) -> Result<Reservoir> {
+        owner(&self.native.conn)
     }
     pub(crate) fn genesis_schema(schema: &str) -> Result<Self> {
         let native = Native::open(&[], None)?;
@@ -261,12 +288,27 @@ impl State {
     pub(crate) fn connection(&self) -> &Arc<Connection> {
         &self.native.conn
     }
-    pub(crate) fn kernel_genesis(milestone: &num_bigint::BigUint) -> Result<Self> {
-        let mut state = Self::genesis_schema(crate::kernel::SCHEMA)?;
-        state.native.conn.execute(format!("UPDATE basin SET milestone='{milestone}'; UPDATE kernel_state SET activity='{milestone}'"))?;
+    pub(crate) fn kernel_genesis(
+        reservoir: Reservoir,
+        milestone: &num_bigint::BigUint,
+    ) -> Result<Self> {
+        let mut state = Self::genesis_schema(&crate::kernel::schema(reservoir))?;
+        state.native.conn.execute(format!(
+            "UPDATE {} SET milestone='{milestone}'; UPDATE kernel_state SET activity='{milestone}'",
+            reservoir.name()
+        ))?;
         state.native.checkpoint()?;
         state.image = state.native.image()?;
         Ok(state)
+    }
+    /// Whether it has recorded no Flow.
+    pub fn is_empty(&self) -> Result<bool> {
+        let mut empty = true;
+        rows(&self.native.conn, "SELECT id FROM flows LIMIT 1", |_| {
+            empty = false;
+            Ok(())
+        })?;
+        Ok(empty)
     }
     pub fn flows(&self) -> Result<BTreeMap<String, Viewpoint>> {
         let mut query = self
@@ -362,14 +404,17 @@ impl State {
         let mut query = self
             .native
             .conn
-            .query("SELECT milestone FROM basin WHERE id = 1")?
+            .query(format!(
+                "SELECT milestone FROM {} WHERE id = 1",
+                self.owner()?.name()
+            ))?
             .unwrap();
         ensure!(
             matches!(
                 ready_step(&*self.native.io, || query.step())?,
                 StepResult::Row
             ),
-            "missing Basin cursor"
+            "missing applied Milestone"
         );
         let value = query.row().unwrap().get::<String>(0)?;
         ensure!(
@@ -377,7 +422,7 @@ impl State {
                 ready_step(&*self.native.io, || query.step())?,
                 StepResult::Done
             ),
-            "duplicate Basin cursor"
+            "duplicate applied Milestone"
         );
         Ok(value)
     }
@@ -789,7 +834,7 @@ mod tests {
     use super::*;
     #[test]
     fn flow_revisions_are_stable_unique_and_recovered_from_frames() -> Result<()> {
-        let genesis = State::genesis()?;
+        let genesis = State::genesis(Reservoir::Basin)?;
         let make = |vp: &str| Marker {
             context: Default::default(),
             edges: Default::default(),
@@ -820,7 +865,7 @@ mod tests {
     }
     #[test]
     fn logical_recovery_reproduces_physical_database() -> Result<()> {
-        let state = State::genesis()?;
+        let state = State::genesis(Reservoir::Basin)?;
         let marker = Marker {
             context: Default::default(),
             edges: Default::default(),
@@ -857,7 +902,7 @@ mod tests {
 
     #[test]
     fn page_splits_overflow_utf8_and_large_counters_reconstruct() -> Result<()> {
-        let mut state = State::genesis()?;
+        let mut state = State::genesis(Reservoir::Basin)?;
         let huge_number = num_bigint::BigUint::from(1u8) << 1024usize;
         let huge = huge_number.to_string();
         for round in 0..4 {
@@ -893,7 +938,7 @@ mod tests {
 
     #[test]
     fn deletes_rollback_and_freelist_reuse_reconstruct() -> Result<()> {
-        let initial = State::genesis()?;
+        let initial = State::genesis(Reservoir::Basin)?;
         let markers = (0..600)
             .map(|n| {
                 (
@@ -938,7 +983,7 @@ mod tests {
     #![proptest_config(proptest::test_runner::Config::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(32)))]
         #[test]
         fn randomized_histories_reconstruct_at_every_prefix(ops in proptest::collection::vec(proptest::collection::vec(0u16..80, 1..16), 2..40)) {
-            let mut state = State::genesis().unwrap();
+            let mut state = State::genesis(Reservoir::Basin).unwrap();
             let mut expected: BTreeMap<String, Viewpoint> = BTreeMap::new();
             for (n, batch) in ops.into_iter().enumerate() {
                 let mut markers = BTreeMap::new();
@@ -959,7 +1004,7 @@ mod tests {
 
     #[test]
     fn rejects_truncated_corrupt_reordered_and_wrong_base_frames() -> Result<()> {
-        let state = State::genesis()?;
+        let state = State::genesis(Reservoir::Basin)?;
         let markers = BTreeMap::from([(
             "flow".into(),
             Marker {

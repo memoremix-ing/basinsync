@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 
 struct World {
     writer: timeline::Stager,
-    replay: timeline::Basin,
+    replay: timeline::State,
     snapshot: Option<timeline::Snapshot>,
 }
 impl World {
     fn new() -> Self {
         Self {
-            writer: timeline::Basin::default().into_stager(),
-            replay: timeline::Basin::default(),
+            writer: timeline::State::default().into_stager(),
+            replay: timeline::State::default(),
             snapshot: None,
         }
     }

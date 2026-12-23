@@ -155,7 +155,172 @@
   },
   {
     "name": "rsocket: unfinished requests have no common limit",
-    "edits": [["rsocket/src/connection.rs", "if !asked && self.unfinished()", "if false && self.unfinished()"]],
+    "edits": [["rsocket/src/connection.rs", "if self.unfinished() > self.limits.max_unfinished {", "if false {"]],
     "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::a_peer_can_hold_only_so_much_open"]
+  },
+  {
+    "name": "jet: a request appends to the Flows that match",
+    "edits": [["src/deltaflow.rs", "if request.appends().any(|(flow, at, _)| rows[flow].at != *at)", "if request.appends().all(|(flow, at, _)| rows[flow].at != *at)"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::batches_append_atomically_and_replay"]
+  },
+  {
+    "name": "jet: only Milestones are compared",
+    "edits": [["src/deltaflow.rs", "rows[flow].at != *at)", "rows[flow].at.milestone != at.milestone)"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::batches_append_atomically_and_replay"]
+  },
+  {
+    "name": "jet: replay refuses to confirm an unrecorded Flow",
+    "edits": [["src/deltaflow.rs", "Ok(Some(Row::new(revision)))", "Ok((!revision.is_nil()).then(|| Row::new(revision)))"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::batches_append_atomically_and_replay"]
+  },
+  {
+    "name": "jet: replay trusts an edit's positions",
+    "edits": [["src/deltaflow.rs", "Row::load(after, flow)?.as_ref() == Some(row),", "true || Row::load(after, flow)?.as_ref() == Some(row),"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::replay_checks_edits_against_their_deltaflow"]
+  },
+  {
+    "name": "jet: events need no update id",
+    "edits": [["src/deltaflow.rs", "events.iter().all(|(update, _)| !update.is_empty()),", "true,"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::requests_that_break_a_rule_are_malformed"]
+  },
+  {
+    "name": "jet: replies carry no conflicting positions",
+    "edits": [["src/server_jet.rs", "Verdict::Conflict(latest) => Outcome::Conflict(latest)", "Verdict::Conflict(_) => Outcome::Conflict(BTreeMap::new())"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::pipelined_requests_are_answered_in_order"]
+  },
+  {
+    "name": "jet: null feeds trust a batch still awaiting its response",
+    "edits": [["src/server_jet.rs", "let mut fresh = preparation.settled()?;", "let mut fresh = true;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::answers_account_for_other_servers"]
+  },
+  {
+    "name": "jet: a missing Flow is never looked up again",
+    "edits": [["src/server_jet.rs", "if !missing.is_empty() {", "if false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::answers_account_for_other_servers"]
+  },
+  {
+    "name": "jet: unpublished requests succeed",
+    "edits": [["src/server_jet.rs", "let outcome = if published {", "let outcome = if published || true {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::a_jet_that_loses_a_race_stops_alone"]
+  },
+  {
+    "name": "jet: a failed Jet keeps its connections",
+    "edits": [["src/server_jet.rs", "        closing.send_replace(true);\n", ""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::a_jet_that_loses_a_race_stops_alone"]
+  },
+  {
+    "name": "jet: idle channels outlive a stop",
+    "edits": [["src/server_jet.rs", "() = stopped_by(&mut stop), if open => input = None,", "() = stopped_by(&mut stop), if open && false => input = None,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::a_jet_told_to_stop_finishes_what_it_took"]
+  },
+  {
+    "name": "jet: commitkernel does not wait for BulkOrders",
+    "edits": [["src/backup.rs", "Some(archive) => archive.finish().await,", "Some(archive) => {\n            drop(archive);\n            Ok(())\n        }"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "jet: BulkOrders are uploaded before their plan is published",
+    "edits": [["src/flow_orders.rs", "            publish(self.queue, Change::Plan(rows)).await?;\n            self.upload(orders).await?;", "            let plan = publish(self.queue, Change::Plan(rows));\n            let (planned, uploaded) = tokio::join!(plan, self.upload(orders));\n            planned.and(uploaded)?;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "jet: a later backup forgets planned BulkOrders",
+    "edits": [["src/flow_orders.rs", "self.unfinished.remove(name).unwrap_or_default(),", "self.unfinished.remove(name).map(|_| VecDeque::new()).unwrap_or_default(),"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_wait_for_every_bulk_order"]
+  },
+  {
+    "name": "jet: a backup is accepted while a BulkOrder is missing",
+    "edits": [["src/timeline.rs", "crate::flow_orders::unfinished(conn)?.is_empty(),", "true,"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "jet: a BulkOrder may start at another coordinate",
+    "edits": [["src/flow_orders.rs", "                && self.coordinate == last.coordinate\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "jet: BulkOrders may pass a Flow's last event",
+    "edits": [["src/flow_orders.rs", "self.order.highest <= &row.at.milestone + 1u8,", "true,"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "jet: an existing BulkOrder's events are not checked",
+    "edits": [["src/flow_orders.rs", "            && existing.as_slice()[..range.start] == bytes[..footer.start]\n", "            && range.start == footer.start\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_never_accept_another_bulk_order_as_their_own"]
+  },
+  {
+    "name": "jet: the index keeps other ETags",
+    "edits": [["src/flow_orders.rs", "Ok::<_, anyhow::Error>((flow, lowest, etag))", "Ok::<_, anyhow::Error>((flow, lowest, format!(\"other {etag}\")))"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "jet: BulkOrders carry no update ids",
+    "edits": [["src/flow_orders.rs", "        updates: body.updates,", "        updates: vec![],"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "jet: manifests may lack update ids",
+    "edits": [["src/analogue.rs", "updates.len() == ends.len() && updates", "updates"]],
+    "cargo": ["test", "--locked", "--lib", "analogue::tests::shared_manifest_vectors"]
+  },
+  {
+    "name": "jet: a conflict's positions are not the Flow's",
+    "edits": [["src/deltaflow.rs", "rows.into_iter().map(|(flow, row)| (flow, row.at)).collect(),", "rows.into_keys().map(|flow| (flow, Position::default())).collect(),"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::resending_a_request_settles_a_lost_reply"]
+  },
+  {
+    "name": "jet: a server told to stop leaves its Jet running",
+    "edits": [["src/main.rs", "        jet_stop.send_replace(true);\n", ""]],
+    "cargo": ["test", "--locked", "--test", "jet", "the_binary_serves_a_jet_and_stops_with_clients_connected"]
+  },
+  {
+    "name": "jet: a channel busy when told to stop never hears of it",
+    "edits": [["src/server_jet.rs", "let open = input.is_some();", "let open = !*stop.borrow();"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::a_busy_jet_told_to_stop_ends_every_channel"]
+  },
+  {
+    "name": "rsocket: whole requests may exceed the payload limit",
+    "edits": [["rsocket/src/connection.rs", "            if content.size() > self.limits.max_payload {\n                return self.overrun(id);\n            }\n            self.ask", "            self.ask"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::payloads_beyond_the_limit_end_only_their_stream"]
+  },
+  {
+    "name": "rsocket: whole payloads may exceed the payload limit",
+    "edits": [["rsocket/src/connection.rs", "                if content.size() > self.limits.max_payload {\n                    return self.overrun(id);\n                }\n                return self.deliver", "                return self.deliver"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::payloads_beyond_the_limit_end_only_their_stream"]
+  },
+  {
+    "name": "rsocket: unfinished payloads of open streams are not counted",
+    "edits": [["rsocket/src/connection.rs", "            .values()\n            .filter_map(|s| s.partial.as_ref())", "            .values()\n            .filter(|s| !s.asked)\n            .filter_map(|s| s.partial.as_ref())"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::a_peer_can_hold_only_so_much_open"]
+  },
+  {
+    "name": "rsocket: a full server goes on reading",
+    "edits": [["rsocket/src/memory.rs", "held.wait_for(|held| *held < self.limit)", "held.wait_for(|_| true)"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "a_full_server_stops_reading"]
+  },
+  {
+    "name": "rsocket: long messages need no turn",
+    "edits": [["rsocket/src/memory.rs", "if input.turn.is_some() || input.unfinished < SMALL {", "if true || input.turn.is_some() {"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "long_messages_take_turns"]
+  },
+  {
+    "name": "rsocket: a peer whose turn has not come is taken for silent",
+    "edits": [["rsocket/src/memory.rs", "self.input().waiting ||", "self.input().waiting && false ||"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "long_messages_take_turns"]
+  },
+  {
+    "name": "rsocket: any page may connect",
+    "edits": [["rsocket/src/websocket.rs", "match policy.admits(request) {", "match policy.admits(request) || true {"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "unlisted_pages_are_refused"]
+  },
+  {
+    "name": "jet: oversized requests are decided",
+    "edits": [["src/server_jet.rs", "        max_payload: MAX_BODY,", "        max_payload: 2 * MAX_BODY,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::oversized_requests_change_nothing"]
+  },
+  {
+    "name": "jet: requests wait for the client to take replies",
+    "edits": [["src/server_jet.rs", "let open = input.is_some();", "let open = input.is_some();\n            let untaken = matches!(unanswered.front(), Some(Pending::Settled(..)));"], ["src/server_jet.rs", "payload = receive => match payload {", "payload = receive, if !untaken => match payload {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::untaken_replies_do_not_hold_requests"]
   }
 ]

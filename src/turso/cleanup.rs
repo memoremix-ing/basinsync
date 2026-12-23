@@ -341,7 +341,7 @@ mod tests {
             viewpoint: viewpoint.into(),
         }
     }
-    fn apply(state: &mut timeline::Basin, prepared: timeline::Prepared) -> Result<()> {
+    fn apply(state: &mut timeline::State, prepared: timeline::Prepared) -> Result<()> {
         let event::Entry::Wal { edit, .. } = event::decode_entry(prepared.bytes())? else {
             unreachable!()
         };
@@ -358,7 +358,7 @@ mod tests {
     }
     fn initialize(
         writer: &mut timeline::Stager,
-        replay: &mut timeline::Basin,
+        replay: &mut timeline::State,
         flows: &[&str],
     ) -> Result<()> {
         let initial = writer.prepare(flows.iter().map(|f| commit(f, "0")).collect())?;
@@ -368,8 +368,8 @@ mod tests {
     }
     #[test]
     fn queued_sweeps_are_bounded_retain_shared_nodes_and_survive_replay() -> Result<()> {
-        let mut writer = timeline::Basin::default().into_stager();
-        let mut replay = timeline::Basin::default();
+        let mut writer = timeline::State::default().into_stager();
+        let mut replay = timeline::State::default();
         initialize(&mut writer, &mut replay, &["f", "g"])?;
         let request = reserve("f", &[1, 2, 3]);
         let (prepared, _) = writer.prepare_heap(&request)?;
@@ -458,8 +458,8 @@ mod tests {
     }
     #[test]
     fn cleanup_frames_match_internal_operation_and_preserve_snapshot() -> Result<()> {
-        let mut writer = timeline::Basin::default().into_stager();
-        let mut replay = timeline::Basin::default();
+        let mut writer = timeline::State::default().into_stager();
+        let mut replay = timeline::State::default();
         initialize(&mut writer, &mut replay, &["f"])?;
         let (prepared, _) = writer.prepare_heap(&reserve("f", &[9]))?;
         apply(&mut replay, prepared.unwrap())?;

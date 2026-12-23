@@ -1,40 +1,47 @@
 use crate::{
     event,
     lexidecimal::{self, Viewpoint},
+    reservoir::{Reservoir, Site},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::{BigInt, BigUint};
-use s3::Bucket;
 use std::{collections::BTreeMap, future::Future};
 
-pub const PREFIX: &str = "kernelspace/basin/timeline/";
-
-pub fn key(milestone: &BigUint) -> Result<String> {
+pub fn key(reservoir: Reservoir, milestone: &BigUint) -> Result<String> {
+    key_in(&reservoir.timeline(), milestone)
+}
+/// Its key in a Timeline whose keys start with `prefix`.
+pub fn key_in(prefix: &str, milestone: &BigUint) -> Result<String> {
     ensure!(
         *milestone != BigUint::from(0u8),
         "Milestone zero has no Timeline object"
     );
     let key = format!(
-        "{PREFIX}{}",
+        "{prefix}{}",
         lexidecimal::encode(&!BigInt::from(milestone.clone()))
     );
     ensure!(key.len() <= 1024, "Milestone exceeds S3 key limit");
     Ok(key)
 }
 
-pub fn from_key(key: &str) -> Result<BigUint> {
+pub fn from_key(reservoir: Reservoir, key: &str) -> Result<BigUint> {
     let encoded = key
-        .strip_prefix(PREFIX)
+        .strip_prefix(&reservoir.timeline())
         .context("invalid Timeline prefix")?;
     let milestone = (!lexidecimal::decode(encoded)?)
         .to_biguint()
         .context("Timeline keys must encode complemented positive Milestones")?;
-    ensure!(self::key(&milestone)? == key, "invalid Timeline key");
+    ensure!(
+        self::key(reservoir, &milestone)? == key,
+        "invalid Timeline key"
+    );
     Ok(milestone)
 }
 
+/// A Reservoir's applied state.
 #[derive(Default)]
-pub struct Basin {
+pub struct State {
+    pub reservoir: Reservoir,
     pub recovery: crate::recovery::Config,
     pub recovery_stats: crate::recovery::Stats,
     pub milestone: BigUint,
@@ -48,7 +55,7 @@ pub struct Basin {
     pub head: Option<String>,
 }
 
-impl Basin {
+impl State {
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
         if let Some(writer) = &self.writer {
             ensure!(
@@ -61,6 +68,27 @@ impl Basin {
                 .as_ref()
                 .map_or(Ok(None), |db| db.flow_revision(flow))
         }
+    }
+
+    fn connection(&self) -> Result<Option<&std::sync::Arc<turso_core::Connection>>> {
+        let Some(writer) = &self.writer else {
+            return Ok(self.database.as_ref().map(|db| db.connection()));
+        };
+        ensure!(
+            writer.cursor() == &self.milestone,
+            "unpublished database state"
+        );
+        Ok(Some(writer.connection()))
+    }
+    /// A Flow that this Jet has recorded.
+    pub fn flow(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
+        self.connection()?
+            .map_or(Ok(None), |conn| crate::deltaflow::Row::load(conn, flow))
+    }
+    /// A Jet's index of its Flows' BulkOrders.
+    pub fn bulk_orders(&self) -> Result<Vec<crate::flow_orders::Planned>> {
+        self.connection()?
+            .map_or(Ok(vec![]), crate::flow_orders::all)
     }
 
     pub fn latest(&self, flow: &str) -> Result<Option<Viewpoint>> {
@@ -122,7 +150,7 @@ impl Basin {
         let base = if let Some(database) = &self.database {
             database
         } else {
-            genesis = crate::turso::State::genesis()?;
+            genesis = crate::turso::State::genesis(self.reservoir)?;
             &genesis
         };
         let milestone = (&self.milestone + 1u8).to_string();
@@ -237,8 +265,13 @@ pub struct Snapshot {
     pub(crate) activity: BigUint,
 }
 
+impl Snapshot {
+    pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
+        crate::turso::flow_revision(&self.view.connect()?, flow)
+    }
+}
 pub struct Stager {
-    state: Basin,
+    state: State,
 }
 impl Stager {
     pub fn prefix(&self) -> Prefix {
@@ -307,6 +340,7 @@ impl Stager {
                         );
                         crate::kernel::reserve(conn, graph, &viewpoint)
                     }
+                    crate::kernel::Operation::Orders(_) => Ok(()),
                     crate::kernel::Operation::Commit { command, etags } => {
                         ensure!(
                             command.graph.milestone.parse::<BigUint>()? < upstream,
@@ -316,14 +350,28 @@ impl Stager {
                     }
                 },
             )?;
-            if let crate::kernel::Operation::Commit { command, .. } = operation {
-                kernels.push(command);
-            }
+            let reservoir = state.reservoir;
             let primary = state.writer.as_mut().unwrap().transaction(
                 &state.milestone,
                 state.head.as_deref(),
-                |_| Ok(()),
+                |conn| match &operation {
+                    crate::kernel::Operation::Orders(change) => {
+                        ensure!(reservoir == Reservoir::Jet, "only a Jet indexes BulkOrders");
+                        crate::flow_orders::apply(conn, change)
+                    }
+                    crate::kernel::Operation::Commit { .. } if reservoir == Reservoir::Jet => {
+                        ensure!(
+                            crate::flow_orders::unfinished(conn)?.is_empty(),
+                            "a backup before its BulkOrders"
+                        );
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                },
             )?;
+            if let crate::kernel::Operation::Commit { command, .. } = operation {
+                kernels.push(command);
+            }
             let bytes = event::FlowChunks::new(&[])?.finish_group(
                 BTreeMap::from([
                     (crate::turso::ID.into(), primary),
@@ -399,27 +447,7 @@ impl Stager {
         else {
             return Ok(None);
         };
-        let bytes = self
-            .state
-            .finish_group(event::FlowChunks::new(&[])?, edit, &[])?;
-        let prepared = Prepared {
-            crc32c_base: self.state.crc32c,
-            crc32c: crate::checksum::event(self.state.crc32c, &bytes)?,
-            digest: event::entry_digest(&bytes)?,
-            bytes,
-            milestone: &self.state.milestone + 1u8,
-            parent: self.state.head.clone(),
-            view: self.state.writer.as_ref().unwrap().snapshot()?,
-            kernel_view: self.state.kernel_writer.as_ref().unwrap().snapshot()?,
-            activity: crate::kernel::activity(
-                self.state.kernel_writer.as_ref().unwrap().connection(),
-            )?,
-        };
-        self.state.coordinate += event::coordinate_length(&prepared.bytes)?;
-        self.state.milestone = prepared.milestone.clone();
-        self.state.crc32c = prepared.crc32c;
-        self.state.head = Some(prepared.digest.clone());
-        Ok(Some(prepared))
+        self.seal(event::FlowChunks::new(&[])?, edit).map(Some)
     }
     pub fn prepare_heap(
         &mut self,
@@ -438,27 +466,7 @@ impl Stager {
             request,
         )?;
         let prepared = if let Some((_command, edit)) = captured {
-            let bytes = self
-                .state
-                .finish_group(event::FlowChunks::new(&[])?, edit, &[])?;
-            let prepared = Prepared {
-                crc32c_base: self.state.crc32c,
-                crc32c: crate::checksum::event(self.state.crc32c, &bytes)?,
-                digest: event::entry_digest(&bytes)?,
-                bytes,
-                milestone: &self.state.milestone + 1u8,
-                parent: self.state.head.clone(),
-                view: self.state.writer.as_ref().unwrap().snapshot()?,
-                kernel_view: self.state.kernel_writer.as_ref().unwrap().snapshot()?,
-                activity: crate::kernel::activity(
-                    self.state.kernel_writer.as_ref().unwrap().connection(),
-                )?,
-            };
-            self.state.coordinate += event::coordinate_length(&prepared.bytes)?;
-            self.state.milestone = prepared.milestone.clone();
-            self.state.crc32c = prepared.crc32c;
-            self.state.head = Some(prepared.digest.clone());
-            Some(prepared)
+            Some(self.seal(event::FlowChunks::new(&[])?, edit)?)
         } else {
             None
         };
@@ -483,9 +491,40 @@ impl Stager {
         let Some((_command, edit)) = captured else {
             return Ok(None);
         };
-        let bytes = self
-            .state
-            .finish_group(event::FlowChunks::new(&[])?, edit, &[])?;
+        self.seal(event::FlowChunks::new(&[])?, edit).map(Some)
+    }
+    /// Append the requests a draft accepted, in one event.
+    pub fn prepare_deltaflow(&mut self, draft: &crate::deltaflow::Draft) -> Result<Prepared> {
+        ensure!(
+            self.state.reservoir == Reservoir::Jet && !draft.requests().is_empty(),
+            "only a Jet journals deltaflow, and never none"
+        );
+        key(self.state.reservoir, &(&self.state.milestone + 1u8))?;
+        self.transaction(|this| {
+            let mut chunks = event::FlowChunks::new(&[])?;
+            for request in draft.requests() {
+                chunks.append_deltaflow(request)?;
+            }
+            let edit = this.state.writer.as_mut().unwrap().transaction(
+                &this.state.milestone,
+                this.state.head.as_deref(),
+                |conn| draft.store(conn),
+            )?;
+            this.seal(chunks, edit)
+        })
+    }
+    /// A Flow the Jet has recorded.
+    pub fn flow(&mut self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
+        self.state.enable_vfs()?;
+        crate::deltaflow::Row::load(self.state.writer.as_ref().unwrap().connection(), flow)
+    }
+    /// Advance past an event of these commands and this edit.
+    fn seal(
+        &mut self,
+        chunks: event::FlowChunks,
+        edit: crate::turso::wal::Edit,
+    ) -> Result<Prepared> {
+        let bytes = self.state.finish_group(chunks, edit, &[])?;
         let prepared = Prepared {
             crc32c_base: self.state.crc32c,
             crc32c: crate::checksum::event(self.state.crc32c, &bytes)?,
@@ -503,9 +542,9 @@ impl Stager {
         self.state.milestone = prepared.milestone.clone();
         self.state.crc32c = prepared.crc32c;
         self.state.head = Some(prepared.digest.clone());
-        Ok(Some(prepared))
+        Ok(prepared)
     }
-    pub fn into_settled(self, published: &Prefix) -> Result<Basin> {
+    pub fn into_settled(self, published: &Prefix) -> Result<State> {
         ensure!(
             self.prefix() == *published,
             "unpublished preparation remains"
@@ -557,12 +596,12 @@ impl Prepared {
     pub fn milestone(&self) -> &BigUint {
         &self.milestone
     }
-    pub async fn publish(self, bucket: &Bucket, prefix: &Prefix) -> Result<Prefix> {
+    pub async fn publish(self, bucket: &Site, prefix: &Prefix) -> Result<Prefix> {
         Ok(self.publish_with_bytes(bucket, prefix).await?.0)
     }
     pub async fn publish_with_bytes(
         self,
-        bucket: &Bucket,
+        bucket: &Site,
         prefix: &Prefix,
     ) -> Result<(Prefix, Vec<u8>)> {
         // The conditional PUT is the race guard; the preparer already probed for
@@ -576,7 +615,7 @@ impl Prepared {
         );
         let response = crate::sequence::put_feed(
             bucket,
-            &key(&self.milestone)?,
+            &key(bucket.reservoir, &self.milestone)?,
             &self.bytes,
             entry_headers(&self.bytes, self.crc32c_base)?,
         )
@@ -599,7 +638,7 @@ impl Prepared {
         ))
     }
 }
-impl Basin {
+impl State {
     pub fn prefix(&self) -> Prefix {
         Prefix {
             milestone: self.milestone.clone(),
@@ -614,7 +653,7 @@ impl Basin {
             let image = if let Some(state) = &self.database {
                 &state.image
             } else {
-                genesis = crate::turso::State::genesis()?;
+                genesis = crate::turso::State::genesis(self.reservoir)?;
                 &genesis.image
             };
             self.writer = Some(crate::turso::wal::Writer::open_disk(image)?);
@@ -624,7 +663,7 @@ impl Basin {
             let bootstrap = self.kernel_database.is_none();
             let state = match self.kernel_database.take() {
                 Some(state) => state,
-                None => crate::turso::State::kernel_genesis(&self.milestone)?,
+                None => crate::turso::State::kernel_genesis(self.reservoir, &self.milestone)?,
             };
             let mut writer =
                 crate::turso::wal::Writer::open_disk_named(&state.image, crate::kernel::ID)?;
@@ -723,7 +762,7 @@ impl Basin {
     }
     fn prepare_wal_inner(&mut self, commands: Vec<event::FlowCommand>) -> Result<Prepared> {
         let milestone = &self.milestone + 1u8;
-        key(&milestone)?;
+        key(self.reservoir, &milestone)?;
         ensure!(
             self.milestone == 0u8.into() || self.head.is_some(),
             "missing predecessor event digest"
@@ -750,7 +789,7 @@ impl Basin {
             activity: crate::kernel::activity(self.kernel_writer.as_ref().unwrap().connection())?,
         })
     }
-    pub async fn publish(&mut self, bucket: &Bucket, prepared: Prepared) -> Result<()> {
+    pub async fn publish(&mut self, bucket: &Site, prepared: Prepared) -> Result<()> {
         let published = prepared.publish(bucket, &self.prefix()).await?;
         self.crc32c = published.crc32c;
         self.coordinate = published.coordinate;
@@ -771,6 +810,10 @@ impl Basin {
         let ranges = event::blob_ranges(bytes)?;
         match event::decode_entry(bytes)? {
             event::Entry::Legacy(command) => {
+                ensure!(
+                    self.reservoir == Reservoir::Basin,
+                    "only the Basin has historical events"
+                );
                 let next = self.legacy_candidate(&milestone, command)?;
                 validate_locations(&next, &milestone, &ranges, false)?;
                 self.database = Some(next);
@@ -781,7 +824,15 @@ impl Basin {
                 edit,
                 kernel,
                 kernels,
+                deltas,
             } => {
+                ensure!(
+                    match self.reservoir {
+                        Reservoir::Basin => deltas.is_empty(),
+                        Reservoir::Jet => commands.is_empty() && enveloped,
+                    },
+                    "another Reservoir's command"
+                );
                 edit.validate_version()?;
                 edit.physical
                     .validate_binding(&self.milestone, self.head.as_deref())?;
@@ -798,7 +849,9 @@ impl Basin {
                 if self.database.is_none() {
                     let genesis = crate::turso::State::from_image(base.clone())?;
                     ensure!(
-                        genesis.milestone()? == "0" && genesis.flows()?.is_empty(),
+                        genesis.milestone()? == "0"
+                            && genesis.owner()? == self.reservoir
+                            && genesis.is_empty()?,
                         "invalid initial database state"
                     );
                 }
@@ -822,6 +875,11 @@ impl Basin {
                     next.milestone()? == milestone.to_string(),
                     "recovered Milestone mismatch"
                 );
+                crate::deltaflow::Draft::verify(
+                    deltas,
+                    self.database.as_ref().map(|state| state.connection()),
+                    next.connection(),
+                )?;
                 for (flow, vp) in expected {
                     ensure!(
                         next.latest(&flow)? == Some(vp),
@@ -843,7 +901,8 @@ impl Basin {
                             .ingest(base, &self.milestone, self.head.as_deref())?;
                     let candidate = crate::turso::State::from_image(image)?;
                     ensure!(
-                        candidate.milestone()? == milestone.to_string(),
+                        candidate.milestone()? == milestone.to_string()
+                            && candidate.owner()? == self.reservoir,
                         "kernel Milestone mismatch"
                     );
                     for command in &kernels {
@@ -928,11 +987,11 @@ where
     Ok(low)
 }
 
-pub async fn exists(bucket: &Bucket, milestone: &BigUint) -> Result<bool> {
-    crate::object_read::exists(bucket, &key(milestone)?).await
+pub async fn exists(bucket: &Site, milestone: &BigUint) -> Result<bool> {
+    crate::object_read::exists(bucket, &key(bucket.reservoir, milestone)?).await
 }
 
-async fn replay(bucket: &Bucket, state: &mut Basin, tail: BigUint) -> Result<()> {
+async fn replay(bucket: &Site, state: &mut State, tail: BigUint) -> Result<()> {
     let config = state.recovery.clone();
     let stats = crate::recovery::replay(bucket, state, tail, &config).await?;
     tracing::debug!(?stats, "Timeline recovery downloads complete");
@@ -940,12 +999,13 @@ async fn replay(bucket: &Bucket, state: &mut Basin, tail: BigUint) -> Result<()>
     Ok(())
 }
 
-pub async fn recover(bucket: &Bucket) -> Result<Basin> {
+pub async fn recover(bucket: &Site) -> Result<State> {
     recover_with(bucket, crate::recovery::Config::default()).await
 }
 
-pub async fn recover_with(bucket: &Bucket, config: crate::recovery::Config) -> Result<Basin> {
-    let mut state = Basin {
+pub async fn recover_with(bucket: &Site, config: crate::recovery::Config) -> Result<State> {
+    let mut state = State {
+        reservoir: bucket.reservoir,
         recovery: config,
         ..Default::default()
     };
@@ -956,7 +1016,7 @@ pub async fn recover_with(bucket: &Bucket, config: crate::recovery::Config) -> R
 /// Avoid snapshot discovery when a read's settled prefix is still current.
 /// Probe the next Milestone first; read the recovery anchor and search for the
 /// tail only when another writer has published past this state.
-pub async fn refresh_if_advanced(bucket: &Bucket, state: &mut Basin) -> Result<()> {
+pub async fn refresh_if_advanced(bucket: &Site, state: &mut State) -> Result<()> {
     let next = &state.milestone + 1u8;
     if exists(bucket, &next).await? {
         advance(bucket, state).await?;
@@ -964,7 +1024,7 @@ pub async fn refresh_if_advanced(bucket: &Bucket, state: &mut Basin) -> Result<(
     Ok(())
 }
 
-async fn advance(bucket: &Bucket, state: &mut Basin) -> Result<()> {
+async fn advance(bucket: &Site, state: &mut State) -> Result<()> {
     let mut anchor = crate::epilogue::latest_checkpoint(bucket).await?;
     while let Some(checkpoint) = anchor {
         if checkpoint.milestone > state.milestone {
@@ -998,13 +1058,13 @@ async fn advance(bucket: &Bucket, state: &mut Basin) -> Result<()> {
     let tail = if state.milestone == 0u8.into() {
         // Descending keys list the newest Milestone first.
         let (page, status) = bucket
-            .list_page(PREFIX.into(), None, None, None, Some(1))
+            .list_page(bucket.reservoir.timeline(), None, None, None, Some(1))
             .await?;
         ensure!(status == 200, "Timeline LIST returned HTTP {status}");
         let Some(object) = page.contents.first() else {
             return Ok(());
         };
-        let milestone = from_key(&object.key)?;
+        let milestone = from_key(bucket.reservoir, &object.key)?;
         if object.size == 0 {
             return Err(crate::sequence::invalid_entry(bucket, &object.key));
         }
@@ -1039,14 +1099,14 @@ mod tests {
             serde_json::from_str(include_str!("../tests/vectors/timeline.json"))?;
         for (milestone, expected) in &vectors.keys {
             let milestone: BigUint = milestone.parse()?;
-            assert_eq!(&key(&milestone)?, expected);
-            assert_eq!(from_key(expected)?, milestone);
+            assert_eq!(&key(Reservoir::Basin, &milestone)?, expected);
+            assert_eq!(from_key(Reservoir::Basin, expected)?, milestone);
         }
         for bad in &vectors.invalid_keys {
-            assert!(from_key(bad).is_err(), "{bad}");
+            assert!(from_key(Reservoir::Basin, bad).is_err(), "{bad}");
         }
-        assert!(key(&0u8.into()).is_err());
-        assert!(key(&(BigUint::from(1u8) << 4096usize)).is_err());
+        assert!(key(Reservoir::Basin, &0u8.into()).is_err());
+        assert!(key(Reservoir::Basin, &(BigUint::from(1u8) << 4096usize)).is_err());
         Ok(())
     }
 
@@ -1058,8 +1118,9 @@ mod tests {
         ) {
             let a = BigUint::from_bytes_be(&a) + 1u8;
             let b = BigUint::from_bytes_be(&b) + 1u8;
-            prop_assert_eq!(from_key(&key(&a).unwrap()).unwrap(), a.clone());
-            prop_assert_eq!(key(&a).unwrap().cmp(&key(&b).unwrap()), b.cmp(&a));
+            let key = |m| key(Reservoir::Jet, m).unwrap();
+            prop_assert_eq!(from_key(Reservoir::Jet, &key(&a)).unwrap(), a.clone());
+            prop_assert_eq!(key(&a).cmp(&key(&b)), b.cmp(&a));
         }
     }
     fn marker(viewpoint: &str) -> event::Marker {
@@ -1076,24 +1137,24 @@ mod tests {
 
     #[test]
     fn snapshots_reject_unpublished_preparation() -> Result<()> {
-        let mut basin = Basin::default();
-        let first = basin.prepare_wal(vec![event::FlowCommand {
+        let mut state = State::default();
+        let first = state.prepare_wal(vec![event::FlowCommand {
             markers: BTreeMap::from([("flow".into(), marker("0"))]),
         }])?;
-        basin.milestone = first.milestone.clone();
-        basin.head = Some(first.digest.clone());
-        assert!(basin.snapshot()?.is_some());
-        let _unpublished = basin.prepare_wal(vec![event::FlowCommand {
+        state.milestone = first.milestone.clone();
+        state.head = Some(first.digest.clone());
+        assert!(state.snapshot()?.is_some());
+        let _unpublished = state.prepare_wal(vec![event::FlowCommand {
             markers: BTreeMap::from([("flow".into(), marker("1"))]),
         }])?;
-        assert!(basin.snapshot().is_err());
+        assert!(state.snapshot().is_err());
         Ok(())
     }
 
     #[test]
     fn pinned_backup_prefixes_recover_the_same_physical_state_as_genesis_replay() -> Result<()> {
-        let mut producer = Basin::default().into_stager();
-        let mut full = Basin::default();
+        let mut producer = State::default().into_stager();
+        let mut full = State::default();
         let mut entries = Vec::new();
         let mut checkpoints = Vec::new();
         for n in 0..48u32 {
@@ -1123,7 +1184,7 @@ mod tests {
             let (file, digest) = snapshot.view.export()?;
             assert_eq!(std::fs::read(file.path())?, image);
             assert_eq!(digest, event::digest(&image));
-            let mut recovered = Basin {
+            let mut recovered = State {
                 milestone: snapshot.prefix.milestone.clone(),
                 coordinate: snapshot.prefix.coordinate.clone(),
                 crc32c: snapshot.prefix.crc32c,
@@ -1149,8 +1210,8 @@ mod tests {
 
     #[test]
     fn staged_batches_link_before_publication_and_settle_only_at_the_same_prefix() -> Result<()> {
-        let committed = Basin::default().prefix();
-        let mut stager = Basin::default().into_stager();
+        let committed = State::default().prefix();
+        let mut stager = State::default().into_stager();
         let first = stager.prepare(vec![event::FlowCommand {
             markers: BTreeMap::from([("flow".into(), marker("0"))]),
         }])?;
@@ -1160,7 +1221,7 @@ mod tests {
         }])?;
         assert_eq!(second.parent, Some(event::entry_digest(first.bytes())?));
         assert_eq!(second.milestone(), &BigUint::from(2u8));
-        let mut recovered = Basin::default();
+        let mut recovered = State::default();
         recovered.apply_entry(1u8.into(), first.bytes())?;
         assert_ne!(stager.prefix(), recovered.prefix());
         recovered.apply_entry(2u8.into(), second.bytes())?;
@@ -1172,7 +1233,7 @@ mod tests {
 
     #[test]
     fn replay_applies_frames_atomically_and_preserves_big_counters() -> Result<()> {
-        let mut state = Basin::default();
+        let mut state = State::default();
         assert!(
             state
                 .prepare(BTreeMap::from([
@@ -1265,7 +1326,7 @@ mod group_tests {
     #[test]
     fn partial_local_commits_restore_every_database_without_object_storage() -> Result<()> {
         for (phase, reverse) in (0..4).flat_map(|phase| [(phase, false), (phase, true)]) {
-            let mut stager = Basin::default().into_stager();
+            let mut stager = State::default().into_stager();
             let first = stager.prepare(vec![command("0")])?;
             let prefix = stager.prefix();
             let primary = stager.state.writer.as_ref().unwrap().snapshot()?.unwrap();
@@ -1320,7 +1381,7 @@ mod group_tests {
             assert_eq!(kernel.image()?, b);
             // The earlier prepared group is preserved; the rejected group consumes no position.
             let second = stager.prepare(vec![command("1")])?;
-            let mut recovered = Basin::default();
+            let mut recovered = State::default();
             recovered.apply_entry(1u8.into(), first.bytes())?;
             recovered.apply_entry(2u8.into(), second.bytes())?;
             assert_eq!(recovered.latest("group")?.unwrap().decimal(), "1");
@@ -1333,7 +1394,7 @@ mod group_tests {
     }
     #[test]
     fn checkpoint_io_failure_restores_the_pair_and_reopens_clean_sidecars() -> Result<()> {
-        let mut stager = Basin::default().into_stager();
+        let mut stager = State::default().into_stager();
         stager.prepare(vec![command("0")])?;
         let prefix = stager.prefix();
         let before = stager.state.writer.as_ref().unwrap().image()?;
@@ -1360,9 +1421,9 @@ mod group_tests {
     }
     #[test]
     fn an_empty_live_observer_can_adopt_the_first_database_group() -> Result<()> {
-        let mut observer = Basin::default();
+        let mut observer = State::default();
         observer.enable_vfs()?;
-        let first = Basin::default().into_stager().prepare(vec![command("0")])?;
+        let first = State::default().into_stager().prepare(vec![command("0")])?;
         observer.apply_entry(1u8.into(), first.bytes())?;
         assert_eq!(observer.latest("group")?.unwrap().decimal(), "0");
         assert_eq!(observer.kernel_database.as_ref().unwrap().milestone()?, "1");
@@ -1370,10 +1431,10 @@ mod group_tests {
     }
     #[test]
     fn replay_validates_the_group_before_publishing_either_candidate() -> Result<()> {
-        let mut stager = Basin::default().into_stager();
+        let mut stager = State::default().into_stager();
         let first = stager.prepare(vec![command("0")])?;
         let second = stager.prepare(vec![command("1")])?;
-        let mut state = Basin::default();
+        let mut state = State::default();
         state.apply_entry(1u8.into(), first.bytes())?;
         let prefix = state.prefix();
         let image = state.database.as_ref().unwrap().image.clone();
@@ -1403,7 +1464,7 @@ mod group_tests {
     }
     #[test]
     fn kernel_reservations_commits_and_both_change_feeds_recover() -> Result<()> {
-        let mut stager = Basin::default().into_stager();
+        let mut stager = State::default().into_stager();
         let first = stager.prepare(vec![command("0")])?;
         let snapshot = first.snapshot().unwrap();
         let graph = crate::kernel::Graph::new(
@@ -1450,7 +1511,7 @@ mod group_tests {
             snapshot.activity,
             "backup bookkeeping must not trigger itself"
         );
-        let mut recovered = Basin::default();
+        let mut recovered = State::default();
         for (i, event) in [&first, &reserved, &committed].into_iter().enumerate() {
             let event::Entry::Wal {
                 edit,

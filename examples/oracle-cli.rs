@@ -1,7 +1,7 @@
 //! This implementation's side of scripts/cleanroom/oracle-interface.md: the
 //! reference the clean-room oracles are calibrated against.
 use anyhow::{Context, Result, bail};
-use basinsync::{envbuf, epilogue, event, flexbuffer, lexidecimal, timeline};
+use basinsync::{envbuf, epilogue, event, flexbuffer, lexidecimal, reservoir::Reservoir, timeline};
 use num_bigint::{BigInt, BigUint};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -72,9 +72,12 @@ fn answer(request: &Value) -> Result<Value> {
             }
         }
         "timeline.key" => json!(timeline::key(
+            Reservoir::Basin,
             &text(request, "milestone")?.parse::<BigUint>()?
         )?),
-        "timeline.milestone" => json!(timeline::from_key(text(request, "key")?)?.to_string()),
+        "timeline.milestone" => {
+            json!(timeline::from_key(Reservoir::Basin, text(request, "key")?)?.to_string())
+        }
         "flow.normalize" => json!(event::normalize_flow(text(request, "id")?)?),
         "json0.encode" => {
             use basinsync::json0::Scalar;
@@ -104,10 +107,10 @@ fn answer(request: &Value) -> Result<Value> {
         "keys.prefixes" => {
             let flows = epilogue::flow_prefix("x", &uuid::Uuid::nil());
             json!({
-                "timeline": timeline::PREFIX,
-                "basinEpilogue": epilogue::BASIN_PREFIX,
-                "analogue": basinsync::analogue::PREFIX,
-                "kernelHeap": basinsync::kernel::YOUNG.trim_end_matches("young/"),
+                "timeline": Reservoir::Basin.timeline(),
+                "basinEpilogue": Reservoir::Basin.epilogue(),
+                "analogue": Reservoir::Basin.analogue(),
+                "kernelHeap": Reservoir::Basin.heap(),
                 "userHeap": basinsync::heap::YOUNG.trim_end_matches("young/"),
                 "userFlows": &flows[..flows.find("x/").context("flow prefix")?],
             })

@@ -3,11 +3,11 @@ use crate::object_read::Retrying;
 use crate::{
     analogue::{self, Order},
     envbuf,
-    timeline::{self, Basin},
+    reservoir::Site,
+    timeline::{self, State},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
-use s3::Bucket;
 use serde::Serialize;
 use std::{
     cmp::Reverse,
@@ -106,6 +106,16 @@ impl Config {
             std::env::var_os("BASINSYNC_RECOVERY_DISK_DIRECTORY").map(Into::into);
         Ok(config)
     }
+    /// The Basin's settings, but for a mode of the Jet's own.
+    pub fn jet_from_env() -> Result<Self> {
+        Ok(Self {
+            mode: match std::env::var("BASINSYNC_JET_RECOVERY_MODE") {
+                Ok(value) => Mode::parse(&value)?,
+                Err(_) => Mode::Bidirectional,
+            },
+            ..Self::from_env()?
+        })
+    }
 }
 #[derive(Default, Debug, Serialize)]
 pub struct Stats {
@@ -179,27 +189,22 @@ impl Coverage {
 }
 
 async fn discover(
-    bucket: Bucket,
+    bucket: Site,
     mut cursor: watch::Receiver<BigUint>,
     floor: BigUint,
     output: mpsc::Sender<Candidate>,
 ) -> Result<()> {
+    let prefix = bucket.reservoir.analogue();
     let mut previous: Option<String> = None;
     loop {
         let current = cursor.borrow_and_update().clone();
-        let boundary = analogue::seek(&current);
+        let boundary = analogue::seek(&prefix, &current);
         if previous.as_ref().is_none_or(|old| boundary < *old) {
             let mut after = Some(boundary.clone());
             let mut coverage = Coverage::default();
             'pages: loop {
                 let (page, status) = bucket
-                    .list_page(
-                        analogue::PREFIX.into(),
-                        None,
-                        None,
-                        after.clone(),
-                        Some(128),
-                    )
+                    .list_page(prefix.clone(), None, None, after.clone(), Some(128))
                     .await?;
                 ensure!(status == 200, "Analogue LIST returned HTTP {status}");
                 for object in &page.contents {
@@ -211,7 +216,7 @@ async fn discover(
                         break 'pages;
                     }
                     after = Some(object.key.clone());
-                    let order = match Order::from_key(&object.key) {
+                    let order = match Order::from_key(&prefix, &object.key) {
                         Ok(order) => order,
                         Err(error) => {
                             tracing::warn!(%error, key=%object.key, "ignoring invalid BulkOrder key");
@@ -261,9 +266,9 @@ struct Download {
     entries: Vec<(BigUint, Entry)>,
 }
 
-async fn get_event(bucket: &Bucket, milestone: BigUint, max_bytes: usize) -> Result<Download> {
+async fn get_event(bucket: &Site, milestone: BigUint, max_bytes: usize) -> Result<Download> {
     let response = crate::object_read::if_present(bucket)?
-        .get_retrying(timeline::key(&milestone)?)
+        .get_retrying(timeline::key(bucket.reservoir, &milestone)?)
         .await?;
     ensure!(
         response.status_code() == 200,
@@ -298,7 +303,7 @@ async fn get_event(bucket: &Bucket, milestone: BigUint, max_bytes: usize) -> Res
 }
 
 async fn ranged_get(
-    bucket: &Bucket,
+    bucket: &Site,
     key: &str,
     range: Range<usize>,
     max_bytes: usize,
@@ -319,7 +324,7 @@ async fn ranged_get(
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
-async fn get_manifest(bucket: &Bucket, candidate: &Candidate) -> Result<analogue::Index> {
+async fn get_manifest(bucket: &Site, candidate: &Candidate) -> Result<analogue::Index> {
     let start = analogue::manifest_start(&candidate.key)?;
     let length = usize::try_from(candidate.size)?
         .checked_sub(start)
@@ -361,7 +366,7 @@ enum Fetched {
 }
 
 async fn get_order(
-    bucket: &Bucket,
+    bucket: &Site,
     candidate: &Candidate,
     start: BigUint,
     tail: BigUint,
@@ -485,7 +490,7 @@ fn coordinate_span(
 }
 
 async fn get_coordinate_order(
-    bucket: &Bucket,
+    bucket: &Site,
     candidate: &Candidate,
     low: BigUint,
     span: CoordinateSpan,
@@ -588,8 +593,8 @@ fn next_probe(
 }
 
 pub async fn replay(
-    bucket: &Bucket,
-    state: &mut Basin,
+    bucket: &Site,
+    state: &mut State,
     tail: BigUint,
     config: &Config,
 ) -> Result<Stats> {

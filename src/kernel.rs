@@ -1,6 +1,11 @@
 //! Internal, shallow KernelSpace reservations and Basin backup roots.
 use crate::object_read::Retrying;
-use crate::{event, heap, lexidecimal::Viewpoint, timeline, turso};
+use crate::{
+    event, heap,
+    lexidecimal::Viewpoint,
+    reservoir::{Reservoir, Site},
+    timeline, turso,
+};
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -11,9 +16,20 @@ pub mod promotion;
 pub(crate) mod roots;
 
 pub const ID: &str = "kernel.turso";
-pub const YOUNG: &str = "kernelspace/basin/heap/young/";
-pub const OLD: &str = "kernelspace/basin/heap/old/";
-pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK(id=1), milestone TEXT NOT NULL); INSERT INTO basin VALUES(1,'0'); CREATE TABLE kernel_state (id INTEGER PRIMARY KEY CHECK(id=1), next_viewpoint TEXT NOT NULL, activity TEXT NOT NULL); INSERT INTO kernel_state VALUES(1,'0','0'); CREATE TABLE kernelspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, etag TEXT NOT NULL DEFAULT '', promoted DATETIME NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}', sha384 TEXT NOT NULL); CREATE INDEX kernelspace_nodes_freed ON kernelspace_nodes(freed,id); CREATE INDEX kernelspace_nodes_promotion ON kernelspace_nodes(promoted,marked); CREATE TABLE kernelspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node,retainer), CHECK(retainer<node)); CREATE INDEX kernelspace_edges_retainer ON kernelspace_edges(retainer,node); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE kernel_commits (viewpoint TEXT PRIMARY KEY NOT NULL, upstream TEXT NOT NULL, covered TEXT NOT NULL, sha384 TEXT NOT NULL);";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generation {
+    Young,
+    Old,
+}
+use Generation::{Old, Young};
+/// The tables both Reservoirs keep, beside the one of the applied Milestone.
+const TABLES: &str = "CREATE TABLE kernel_state (id INTEGER PRIMARY KEY CHECK(id=1), next_viewpoint TEXT NOT NULL, activity TEXT NOT NULL); INSERT INTO kernel_state VALUES(1,'0','0'); CREATE TABLE kernelspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, etag TEXT NOT NULL DEFAULT '', promoted DATETIME NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}', sha384 TEXT NOT NULL); CREATE INDEX kernelspace_nodes_freed ON kernelspace_nodes(freed,id); CREATE INDEX kernelspace_nodes_promotion ON kernelspace_nodes(promoted,marked); CREATE TABLE kernelspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node,retainer), CHECK(retainer<node)); CREATE INDEX kernelspace_edges_retainer ON kernelspace_edges(retainer,node); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE kernel_commits (viewpoint TEXT PRIMARY KEY NOT NULL, upstream TEXT NOT NULL, covered TEXT NOT NULL, sha384 TEXT NOT NULL);";
+pub fn schema(reservoir: Reservoir) -> String {
+    let owner = reservoir.name();
+    format!(
+        "CREATE TABLE {owner} (id INTEGER PRIMARY KEY CHECK(id=1), milestone TEXT NOT NULL); INSERT INTO {owner} VALUES(1,'0'); {TABLES}"
+    )
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -33,13 +49,18 @@ impl Node {
             sha384,
         }
     }
-    pub fn key(&self, generation: &str) -> Result<String> {
+    pub fn key(&self, reservoir: Reservoir, generation: Generation) -> Result<String> {
         self.validate()?;
-        ensure!(
-            generation == YOUNG || generation == OLD,
-            "invalid KernelSpace generation"
-        );
-        Ok(format!("{generation}{}/{}", self.id, self.revision))
+        let generation = match generation {
+            Young => "young",
+            Old => "old",
+        };
+        Ok(format!(
+            "{}{generation}/{}/{}",
+            reservoir.heap(),
+            self.id,
+            self.revision
+        ))
     }
     pub fn validate(&self) -> Result<()> {
         heap::Node {
@@ -218,6 +239,8 @@ impl From<Commit> for CommitWire {
 pub enum Operation {
     Reserve(Graph),
     Promote(promotion::Change),
+    /// Change a Jet's index of its Flows' BulkOrders.
+    Orders(crate::flow_orders::Change),
     Commit {
         command: Commit,
         etags: BTreeMap<String, String>,
@@ -250,9 +273,10 @@ pub(crate) fn activity(conn: &std::sync::Arc<Connection>) -> Result<BigUint> {
 fn q(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
-fn retainer(kind: &str, viewpoint: &Viewpoint) -> String {
+fn retainer(owner: Reservoir, kind: &str, viewpoint: &Viewpoint) -> String {
     format!(
-        "_{kind}_basin/v.{}/e.{}",
+        "_{kind}_{}/v.{}/e.{}",
+        owner.name(),
         crate::lexidecimal::encode(&0.into()),
         viewpoint.lexidecimal()
     )
@@ -286,6 +310,7 @@ pub(crate) fn reserve(
 ) -> Result<()> {
     graph.validate()?;
     advancing(conn, graph)?;
+    let owner = turso::owner(conn)?;
     for node in graph.databases.values() {
         let mut existing = None;
         turso::rows(
@@ -314,7 +339,7 @@ pub(crate) fn reserve(
         conn.execute(format!(
             "INSERT OR IGNORE INTO kernelspace_edges VALUES({},{})",
             q(&node.id),
-            q(&retainer("a", viewpoint))
+            q(&retainer(owner, "a", viewpoint))
         ))?;
     }
     Ok(())
@@ -326,6 +351,7 @@ pub(crate) fn commit(
     upstream: &BigUint,
 ) -> Result<()> {
     let viewpoint = Viewpoint::parse(&command.viewpoint)?;
+    let owner = turso::owner(conn)?;
     ensure!(next(conn)? == viewpoint, "Kernel Viewpoint mismatch");
     command.graph.validate()?;
     advancing(conn, &command.graph)?;
@@ -337,7 +363,7 @@ pub(crate) fn commit(
                 "SELECT content_length,revision,sha384 FROM kernelspace_nodes WHERE id={} AND EXISTS(SELECT 1 FROM kernelspace_edges WHERE node={} AND retainer={})",
                 q(&node.id),
                 q(&node.id),
-                q(&retainer("a", &viewpoint))
+                q(&retainer(owner, "a", &viewpoint))
             ),
             |r| {
                 matched = r.get::<i64>(0)? == i64::try_from(node.length)?
@@ -359,12 +385,12 @@ pub(crate) fn commit(
         conn.execute(format!(
             "INSERT INTO kernelspace_edges VALUES({},{})",
             q(&node.id),
-            q(&retainer("m", &viewpoint))
+            q(&retainer(owner, "m", &viewpoint))
         ))?;
     }
     conn.execute(format!(
         "DELETE FROM kernelspace_edges WHERE retainer={}",
-        q(&retainer("a", &viewpoint))
+        q(&retainer(owner, "a", &viewpoint))
     ))?;
     let index = roots::Index::from_command(command, upstream)?;
     conn.execute(format!(
@@ -375,7 +401,8 @@ pub(crate) fn commit(
         q(&index.sha384)
     ))?;
     conn.execute(format!(
-        "INSERT INTO marking_tasks(flow,viewpoint,upstream) VALUES('basin',{},{})",
+        "INSERT INTO marking_tasks(flow,viewpoint,upstream) VALUES({},{},{})",
+        q(owner.name()),
         q(&viewpoint.lexidecimal()),
         q(&crate::promotion::upstream_key(upstream))
     ))?;
@@ -402,18 +429,18 @@ pub(crate) fn committed(view: &std::sync::Arc<turso::cow::View>) -> Result<Vec<r
 /// Read the immutable revision outside the writer; the transaction rechecks its
 /// descriptor. Young counts only with the reserved length and checksum, but any
 /// object in the old generation is present, whatever young holds.
-pub async fn verify(bucket: &s3::Bucket, graph: &Graph) -> Result<BTreeMap<String, String>> {
+pub async fn verify(bucket: &Site, graph: &Graph) -> Result<BTreeMap<String, String>> {
     graph.validate()?;
     let mut etags = BTreeMap::new();
     for node in graph.databases.values() {
         let mut found = None;
         let mut failure = "kernel node is not uploaded";
-        for generation in [YOUNG, OLD] {
+        for generation in [Young, Old] {
             let (head, status) = crate::object_read::if_present(bucket)?
-                .head_retrying(node.key(generation)?)
+                .head_retrying(node.key(bucket.reservoir, generation)?)
                 .await?;
             match status {
-                200 if generation == YOUNG
+                200 if generation == Young
                     && (head.content_length != Some(i64::try_from(node.length)?)
                         || head.metadata.as_ref().and_then(|m| m.get("sha384"))
                             != Some(&node.sha384)) =>
@@ -446,13 +473,13 @@ impl std::error::Error for CorruptImage {}
 
 /// The image whose bytes the root names, from whichever generation holds it.
 /// The server reclaims objects by this state, so other bytes are never used.
-pub async fn image(bucket: &s3::Bucket, node: &Node) -> Result<Vec<u8>> {
+pub async fn image(bucket: &Site, node: &Node) -> Result<Vec<u8>> {
     let mut corrupt = false;
     // Old first, then young, then old again: promotion DELETEs the young object
     // only after its COPY lands, so a reader that missed both can find the old.
-    for generation in [OLD, YOUNG, OLD] {
+    for generation in [Old, Young, Old] {
         let response = crate::object_read::if_present(bucket)?
-            .get_retrying(node.key(generation)?)
+            .get_retrying(node.key(bucket.reservoir, generation)?)
             .await?;
         match response.status_code() {
             200 => {
@@ -473,7 +500,7 @@ pub async fn image(bucket: &s3::Bucket, node: &Node) -> Result<Vec<u8>> {
 }
 
 pub async fn upload(
-    bucket: &s3::Bucket,
+    bucket: &Site,
     node: &Node,
     path: &std::path::Path,
     mut headers: axum::http::HeaderMap,
@@ -486,7 +513,13 @@ pub async fn upload(
         .iter()
         .map(|(k, v)| Ok((k.to_string(), v.to_str()?.to_string())))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let access = crate::range_get::signed_request(bucket, &node.key(YOUNG)?, "PUT", signed).await?;
+    let access = crate::range_get::signed_request(
+        bucket,
+        &node.key(bucket.reservoir, Young)?,
+        "PUT",
+        signed,
+    )
+    .await?;
     let mut request = bucket
         .http_client()
         .put(&access.url)

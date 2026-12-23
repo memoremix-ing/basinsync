@@ -2,7 +2,8 @@ use anyhow::Result;
 use basinsync::{
     event::{self, FlowCommand, Marker},
     lexidecimal::Viewpoint,
-    timeline::Basin,
+    reservoir::Reservoir,
+    timeline,
     turso::{State, wal::Writer},
 };
 use num_bigint::BigUint;
@@ -25,12 +26,12 @@ fn command(flow: &str, vp: &str) -> FlowCommand {
 
 #[test]
 fn unpublished_state_is_not_readable_and_bootstrap_is_verified() -> Result<()> {
-    let mut state = Basin::default();
+    let mut state = timeline::State::default();
     let prepared = state.prepare_wal(vec![command("f", "0")])?;
     assert!(state.latest("f").is_err());
     assert!(state.prepare_wal(vec![command("f", "1")]).is_err());
     let bytes = prepared.bytes().to_vec();
-    let mut recovered = Basin::default();
+    let mut recovered = timeline::State::default();
     recovered.apply_entry(1u8.into(), &bytes)?;
     assert_eq!(recovered.latest("f")?.unwrap().decimal(), "0");
     let event::Entry::Wal {
@@ -40,7 +41,7 @@ fn unpublished_state_is_not_readable_and_bootstrap_is_verified() -> Result<()> {
         panic!()
     };
     edit.logical.base.as_mut().unwrap().0[0] ^= 1;
-    let mut empty = Basin::default();
+    let mut empty = timeline::State::default();
     assert!(
         empty
             .apply_entry(1u8.into(), &event::encode_wal(commands, *edit)?)
@@ -52,7 +53,7 @@ fn unpublished_state_is_not_readable_and_bootstrap_is_verified() -> Result<()> {
 
 #[test]
 fn concatenated_events_keep_boundaries_alignment_ranges_and_recovery() -> Result<()> {
-    let mut stager = Basin::default().into_stager();
+    let mut stager = timeline::State::default().into_stager();
     let mut events = Vec::new();
     for n in 0..3 {
         events.push(
@@ -67,7 +68,7 @@ fn concatenated_events_keep_boundaries_alignment_ranges_and_recovery() -> Result
     for bytes in &events {
         feed.extend_from_slice(bytes);
     }
-    let mut recovered = Basin::default();
+    let mut recovered = timeline::State::default();
     let frames = basinsync::envbuf::all(&feed)?;
     assert_eq!(frames.len(), 4);
     let mut end = feed.len();
@@ -108,7 +109,7 @@ fn concatenated_events_keep_boundaries_alignment_ranges_and_recovery() -> Result
 
 #[test]
 fn legacy_history_can_be_extended_with_wal_batches() -> Result<()> {
-    let mut reader = Basin::default();
+    let mut reader = timeline::State::default();
     let (_, legacy) = reader.prepare(command("f", "0").markers)?;
     let bytes = event::encode(legacy)?;
     reader.apply_entry(1u8.into(), &bytes)?;
@@ -117,7 +118,7 @@ fn legacy_history_can_be_extended_with_wal_batches() -> Result<()> {
         command("f", "2"),
         command("g", "0"),
     ])?;
-    let mut recovered = Basin::default();
+    let mut recovered = timeline::State::default();
     recovered.apply_entry(1u8.into(), &bytes)?;
     recovered.apply_entry(2u8.into(), prepared.bytes())?;
     assert_eq!(recovered.latest("f")?.unwrap().decimal(), "2");
@@ -128,11 +129,11 @@ fn legacy_history_can_be_extended_with_wal_batches() -> Result<()> {
 
 #[test]
 fn corrupt_frames_lineage_order_and_versions_fail_atomically() -> Result<()> {
-    let mut writer = Writer::open(&State::genesis()?.image)?;
+    let mut writer = Writer::open(&State::genesis(Reservoir::Basin)?.image)?;
     let commands = vec![command("f", "0")];
     let edit = writer.prepare(&0u8.into(), None, &commands)?;
     let first = event::encode_wal(commands, edit)?;
-    let mut reader = Basin::default();
+    let mut reader = timeline::State::default();
     reader.apply_entry(1u8.into(), &first)?;
     let commands = vec![command("f", "1"), command("f", "2")];
     let edit = writer.prepare(&1u8.into(), Some(&event::entry_digest(&first)?), &commands)?;
@@ -168,7 +169,7 @@ fn corrupt_frames_lineage_order_and_versions_fail_atomically() -> Result<()> {
 #[test]
 fn wal_preserves_counters_above_machine_precision() -> Result<()> {
     let huge = BigUint::from(1u8) << 256usize;
-    let (base, _) = State::genesis()?.stage(
+    let (base, _) = State::genesis(Reservoir::Basin)?.stage(
         &huge.to_string(),
         &command("f", &huge.to_string()).markers,
         true,
@@ -198,8 +199,8 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(32)))]
     #[test]
     fn persistent_wal_batches_reconstruct_at_every_prefix(batches in proptest::collection::vec(proptest::collection::vec(0u16..64,1..20),2..30)){
-        let mut before=State::genesis().unwrap().image;
-        let mut writer=Writer::open(&before).unwrap();let mut reader=Basin::default();
+        let mut before=State::genesis(Reservoir::Basin).unwrap().image;
+        let mut writer=Writer::open(&before).unwrap();let mut reader=timeline::State::default();
         let mut latest:BTreeMap<String,Viewpoint>=BTreeMap::new();
         for (index,batch) in batches.into_iter().enumerate(){
             let mut commands=Vec::new();
@@ -225,7 +226,7 @@ proptest::proptest! {
         counter in proptest::prelude::any::<u64>(),
         margins in proptest::collection::vec(proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64), 0..4),
     ) {
-        let mut stager = Basin::default().into_stager();
+        let mut stager = timeline::State::default().into_stager();
         let first = stager.prepare(vec![command("f", "0")]).unwrap();
         let second = stager.prepare(vec![command("f", "1")]).unwrap();
         let original = first.bytes();
@@ -240,7 +241,7 @@ proptest::proptest! {
         proptest::prop_assert_eq!(event::blob_ranges(&stored).unwrap(), event::blob_ranges(original).unwrap());
         proptest::prop_assert_eq!(event::manifest_range(&stored).unwrap(), event::manifest_range(original).unwrap());
         proptest::prop_assert_eq!(basinsync::checksum::event(0, &stored).unwrap(), basinsync::checksum::event(0, original).unwrap());
-        let mut recovered = Basin::default();
+        let mut recovered = timeline::State::default();
         recovered.apply_entry(1u8.into(), &stored).unwrap();
         recovered.apply_entry(2u8.into(), second.bytes()).unwrap();
         proptest::prop_assert_eq!(recovered.prefix(), stager.prefix());
@@ -250,7 +251,7 @@ proptest::proptest! {
 
 #[test]
 fn byte_coordinates_are_digest_bound_and_contiguous() -> Result<()> {
-    let mut stager = Basin::default().into_stager();
+    let mut stager = timeline::State::default().into_stager();
     let first = stager.prepare(vec![command("f", "0")])?;
     let second = stager.prepare(vec![command("f", "1")])?;
     let original = first.bytes();
@@ -279,7 +280,7 @@ fn byte_coordinates_are_digest_bound_and_contiguous() -> Result<()> {
         let bad = event::encode_wal_at(commands.clone(), *edit.clone(), &wrong)?;
         assert_eq!(event::coordinate(&bad)?, Some(wrong));
         assert_ne!(event::entry_digest(&bad)?, event::entry_digest(original)?);
-        let mut recovered = Basin::default();
+        let mut recovered = timeline::State::default();
         assert!(recovered.apply_entry(1u8.into(), &bad).is_err());
         assert_eq!(recovered.milestone, 0u8.into());
         assert!(recovered.database.is_none());
@@ -289,7 +290,7 @@ fn byte_coordinates_are_digest_bound_and_contiguous() -> Result<()> {
 
 #[test]
 fn entries_reject_non_margin_suffixes_truncation_and_internal_margins() -> Result<()> {
-    let original = Basin::default()
+    let original = timeline::State::default()
         .into_stager()
         .prepare(vec![command("f", "0")])?;
     let original = original.bytes();

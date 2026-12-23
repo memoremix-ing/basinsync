@@ -10,7 +10,7 @@
 use axum::{
     Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::any,
@@ -37,6 +37,8 @@ pub enum Kind {
 
 enum Verdict {
     Serve,
+    /// Serve, but answer only once this ends.
+    Land(oneshot::Receiver<()>),
     /// Answer 500; a PUT first stores its bytes if `store` and its condition holds.
     Fail {
         store: bool,
@@ -56,6 +58,13 @@ impl Held {
     /// Serve the request.
     pub fn serve(self) -> bool {
         self.release.send(Verdict::Serve).is_ok()
+    }
+    /// Serve the request, but keep the answer until the returned sender is used
+    /// or dropped.
+    pub fn land(self) -> oneshot::Sender<()> {
+        let (answer, answered) = oneshot::channel();
+        let _ = self.release.send(Verdict::Land(answered));
+        answer
     }
     /// Fail with 500, storing a PUT's bytes first if `store`.
     pub fn fail(self, store: bool) -> bool {
@@ -112,7 +121,7 @@ impl Store {
     ) -> Response {
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
         let fail = match verdict {
-            Verdict::Serve => None,
+            Verdict::Serve | Verdict::Land(_) => None,
             Verdict::Fail { store } => Some(store),
         };
         if method != Method::PUT && fail.is_some() {
@@ -297,10 +306,20 @@ async fn object(
     } else {
         Verdict::Serve
     };
-    let mut store = shared.store.lock().unwrap();
-    let response = store.serve(&bucket, &method, &key, &headers, body, verdict);
-    if gated {
-        store.last.insert(bucket, response.status().as_u16());
+    let (verdict, answered) = match verdict {
+        Verdict::Land(answered) => (Verdict::Serve, Some(answered)),
+        verdict => (verdict, None),
+    };
+    let response = {
+        let mut store = shared.store.lock().unwrap();
+        let response = store.serve(&bucket, &method, &key, &headers, body, verdict);
+        if gated {
+            store.last.insert(bucket, response.status().as_u16());
+        }
+        response
+    };
+    if let Some(answered) = answered {
+        let _ = answered.await;
     }
     response
 }
@@ -354,6 +373,7 @@ impl Fake {
             .route("/{bucket}", any(listing))
             .route("/{bucket}/", any(listing))
             .route("/{bucket}/{*key}", any(object))
+            .layer(DefaultBodyLimit::disable())
             .with_state(shared.clone());
         runtime.spawn(async move { axum::serve(listener, app).await });
         let fake = Self {
@@ -373,6 +393,10 @@ impl Fake {
         *s3::Bucket::new(name, region, credentials)
             .unwrap()
             .with_path_style()
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {

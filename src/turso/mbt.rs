@@ -2,7 +2,7 @@
 //! Heap's Turso transactions and compare state after every step.
 //!
 //! Database steps run the server's own planning and transactions through a
-//! `Stager`, and each published event is replayed into a second `Basin`, whose
+//! `Stager`, and each published event is replayed into a second state, whose
 //! state is compared with the spec's. S3 is the driver's model: young and old
 //! objects, PromotionSigns, and the DELETEs it issued. A HEAD of a child or root
 //! without a cached ETag succeeds when the model stores that revision.
@@ -57,7 +57,7 @@ struct HeapState {
 
 struct HeapDriver {
     writer: timeline::Stager,
-    replay: timeline::Basin,
+    replay: timeline::State,
     ids: BTreeMap<&'static str, String>,
     /// Allocation revisions, numbered in order as the spec numbers them.
     revs: BTreeMap<String, i64>,
@@ -90,8 +90,8 @@ impl HeapDriver {
         let order: Vec<_> = ["d", "c", "a", "b"].iter().map(|n| &ids[n]).collect();
         assert!(order.is_sorted(), "node ids must sort as d, c, a, b");
         Self {
-            writer: timeline::Basin::default().into_stager(),
-            replay: timeline::Basin::default(),
+            writer: timeline::State::default().into_stager(),
+            replay: timeline::State::default(),
             ids,
             revs: BTreeMap::new(),
             young: BTreeSet::new(),

@@ -343,8 +343,9 @@ try {
     const next=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",bytes("second"),1n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await reach(app,"batches",2);assert.equal(done,0);
     release.resolve();await status(await first,201);await status(await next,201);
     const payload=await get(b,1n);assert.equal(envelopes(payload).at(-1)!.format===6,false,"servers append no margins");
-    const archives=await eventually(()=>committedObjects(s3,b,objectKeys.analogue),r=>r.length===1);
-    const archived=await s3.send(new GetObjectCommand({Bucket:b,Key:archives[0].Key!})),body=await archived.Body!.transformToByteArray(),order=decodeBulkOrder(body);
+    // Each event makes a BulkOrder of its own, and the first event's key sorts last.
+    const archives=await eventually(()=>committedObjects(s3,b,objectKeys.analogue),r=>r.length>0);
+    const archived=await s3.send(new GetObjectCommand({Bucket:b,Key:archives.at(-1)!.Key!})),body=await archived.Body!.transformToByteArray(),order=decodeBulkOrder(body);
     assert.deepEqual(order.events[0],payload,"archive handoff keeps the accepted event's bytes");
     assert.equal(archived.Metadata!["bulkmanifest-range"],`bytes=${order.range.start}-${order.range.end-1}`);
     assert.equal((editsAt(await get(b,2n)).turso["default.turso"] as WalEdit).physical.parent,entryDigest(payload));await assertManifestRange(b,1n,payload);await stop(app.process);

@@ -7,7 +7,8 @@ import { objectKeys } from "./object-keys";
 export {coordinateLength,trimMargins} from "./events";
 
 export const bulkmanifestPath="sts/0/databasin/bulkmanifest";
-export type BulkIndex={lowest:bigint;ends:number[];coordinate:bigint};
+// `updates` has each event's update id, in a Flow's BulkOrders only.
+export type BulkIndex={lowest:bigint;ends:number[];coordinate:bigint;updates?:Uint8Array[]};
 export function boundary(index:BulkIndex,n:number):number{return n===0?0:index.ends[n-1];}
 export function key(lowest:bigint,highest:bigint,start:number,coordinate:bigint):string {
   assert(lowest>0n&&highest>lowest&&coordinate>=0n);assert(Number.isSafeInteger(start)&&start>=16&&start%8===0);const key=`${objectKeys.analogue}${lex(~lowest)}/${lex(~highest)}/v0/${start}/${coordinate}`;assert(key.length<=1024);return key;
@@ -25,20 +26,25 @@ export function encodeBulkOrder(lowest:bigint,events:Uint8Array[]):Uint8Array {
 }
 export function decodeBulkOrder(bytes:Uint8Array):{index:BulkIndex;events:Uint8Array[];range:{start:number;end:number}} {
   const frames=all(bytes),readable=frames.filter(e=>e.format!==MARGIN),footer=readable.pop()!;
-  assert.equal(footer.format,5);const tuple=toReference(new Uint8Array(footer.content).buffer);
-  assert.equal(tuple.length(),4);assert.equal(tuple.get(0).symbolValue(),Symbol.species);assert.equal(tuple.get(1).stringValue(),"sync.memoremix.com");assert.equal(tuple.get(2).stringValue(),bulkmanifestPath);
-  assert.notEqual((tuple.get(3).get("ends") as any).valueType,VT_VECTOR_UINT);
-  const index=tuple.get(3).toObject() as BulkIndex;
-  assert.deepEqual(Object.keys(index).sort(),["coordinate","ends","lowest"]);
-  assert(typeof index.coordinate==="bigint"&&index.coordinate>=0n&&typeof index.lowest==="bigint"&&index.lowest>0n&&index.ends.length>0);
-  let previous=0;
-  index.ends.forEach(end=>{assert(Number.isSafeInteger(end)&&end%8===0&&end>previous);previous=end;});
+  assert.equal(footer.format,5);const index=decodeManifest(footer.content);
   assert.equal(index.ends.at(-1),footer.start);assert.equal(readable.length,index.ends.length);
   const events=readable.map((frame,i)=>{assert.equal(frame.format,NESTED);assert.equal(frame.start,boundary(index,i));assert.equal(frame.end,index.ends[i]);return bytes.subarray(frame.start,frame.end);});
   events.forEach((event,i)=>{const at=eventCoordinate(event);if(at!==undefined)assert.equal(at,index.coordinate+BigInt(boundary(index,i)));assert.equal(coordinateLength(event),event.length,"archived events carry no trailing margin");});
   assert(frames.slice(readable.length+1).every(frame=>frame.format===MARGIN));
   assert.equal(before(bytes,footer.end).format,5);
   return {index,events,range:{start:footer.start,end:footer.end}};
+}
+export function decodeManifest(message:Uint8Array):BulkIndex {
+  const tuple=toReference(new Uint8Array(message).buffer);
+  assert.equal(tuple.length(),4);assert.equal(tuple.get(0).symbolValue(),Symbol.species);assert.equal(tuple.get(1).stringValue(),"sync.memoremix.com");assert.equal(tuple.get(2).stringValue(),bulkmanifestPath);
+  assert.notEqual((tuple.get(3).get("ends") as any).valueType,VT_VECTOR_UINT);
+  const index=tuple.get(3).toObject() as BulkIndex;
+  assert.deepEqual(Object.keys(index).filter(name=>name!=="updates").sort(),["coordinate","ends","lowest"]);
+  assert(typeof index.coordinate==="bigint"&&index.coordinate>=0n&&typeof index.lowest==="bigint"&&index.lowest>0n&&index.ends.length>0);
+  let previous=0;
+  index.ends.forEach(end=>{assert(Number.isSafeInteger(end)&&end%8===0&&end>previous);previous=end;});
+  if("updates" in index)assert(index.updates!.length===index.ends.length&&index.updates!.every(id=>id instanceof Uint8Array&&id.length>0),"each event needs one update id");
+  return index;
 }
 export function eventCoordinate(bytes:Uint8Array):bigint|undefined {
   const frames=all(eventEnvelope(bytes).content),footer=frames.filter(e=>e.format!==MARGIN).at(-1)!;

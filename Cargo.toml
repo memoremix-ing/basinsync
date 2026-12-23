@@ -10,6 +10,7 @@ edition = "2024"
 rust-version = "1.92"
 
 [dependencies]
+basinsync-rsocket = { path = "rsocket" }
 anyhow = "1"
 hmac = "0.12"
 url = "2"
@@ -20,6 +21,7 @@ turso_core = { path = "vendor/turso/core", default-features = false, features = 
 base64 = "0.22"
 flexbuffers = "25.12.19"
 serde_bytes = "0.11"
+bytes = "1"
 axum = { version = "0.8", features = ["multipart"] }
 num-bigint = "0.4"
 rust-s3 = { version = "0.38", default-features = false, features = ["tokio-rustls-tls"] }

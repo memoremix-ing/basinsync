@@ -3,7 +3,9 @@ use crate::object_read::Retrying;
 use crate::{
     envbuf, event,
     flexbuffer::{self, Extension},
-    lexidecimal, timeline,
+    lexidecimal,
+    reservoir::Site,
+    timeline,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::{BigInt, BigUint};
@@ -12,7 +14,6 @@ use serde::Serialize;
 use std::{ops::Range, time::Duration};
 use tokio::sync::{mpsc, watch};
 
-pub const PREFIX: &str = "kernelspace/basin/analogue/";
 pub const COMMAND: &str = "sts/0/databasin/bulkmanifest";
 pub const RANGE_HEADER: &str = "x-amz-meta-bulkmanifest-range";
 
@@ -22,23 +23,24 @@ pub struct Order {
     pub highest: BigUint,
 }
 impl Order {
-    pub fn key(&self, start: usize, coordinate: &BigUint) -> Result<String> {
+    /// Its key in an Analogue whose keys start with `prefix`.
+    pub fn key(&self, prefix: &str, start: usize, coordinate: &BigUint) -> Result<String> {
         ensure!(
             self.lowest > 0u8.into() && self.highest > self.lowest,
             "invalid BulkOrder interval"
         );
         ensure!(start >= 16 && start.is_multiple_of(8), "invalid event end");
         let key = format!(
-            "{PREFIX}{}/{}/v0/{start}/{coordinate}",
+            "{prefix}{}/{}/v0/{start}/{coordinate}",
             lexidecimal::encode(&!BigInt::from(self.lowest.clone())),
             lexidecimal::encode(&!BigInt::from(self.highest.clone()))
         );
         ensure!(key.len() <= 1024, "BulkOrder exceeds S3 key limit");
         Ok(key)
     }
-    pub fn from_key(key: &str) -> Result<Self> {
+    pub fn from_key(prefix: &str, key: &str) -> Result<Self> {
         let parts = key
-            .strip_prefix(PREFIX)
+            .strip_prefix(prefix)
             .context("invalid Analogue prefix")?
             .split('/')
             .collect::<Vec<_>>();
@@ -57,7 +59,7 @@ impl Order {
                 .context("invalid upper bound")?,
         };
         ensure!(
-            order.key(start, &key_coordinate(key)?)? == key,
+            order.key(prefix, start, &key_coordinate(key)?)? == key,
             "noncanonical BulkOrder key"
         );
         Ok(order)
@@ -86,19 +88,21 @@ pub fn key_coordinate(key: &str) -> Result<BigUint> {
     Ok(value)
 }
 
-pub fn seek(milestone: &BigUint) -> String {
+pub fn seek(prefix: &str, milestone: &BigUint) -> String {
     format!(
-        "{PREFIX}{}/",
+        "{prefix}{}/",
         lexidecimal::encode(&!BigInt::from(milestone.clone()))
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
     pub coordinate: BigUint,
     pub lowest: BigUint,
     /// Exclusive event ends, shared by logical coordinates and physical offsets.
     pub ends: Vec<usize>,
+    /// Each event's update id, in a Flow's; otherwise none.
+    pub updates: Vec<Vec<u8>>,
 }
 impl Index {
     pub fn order(&self) -> Order {
@@ -136,7 +140,14 @@ impl Index {
             "invalid BulkOrder tuple"
         );
         let query = tuple.index(3)?.get_map()?;
-        ensure!(query.len() == 3, "invalid BulkOrder query");
+        let fields: Vec<_> = query.iter_keys().collect();
+        ensure!(
+            matches!(
+                fields[..],
+                ["coordinate", "ends", "lowest"] | ["coordinate", "ends", "lowest", "updates"]
+            ),
+            "invalid BulkOrder query"
+        );
         let Extension::BigInt(lowest) = flexbuffer::read(query.index("lowest")?)? else {
             anyhow::bail!("lowest must be a bigint")
         };
@@ -163,10 +174,25 @@ impl Index {
             ends.push(end);
         }
         ensure!(!ends.is_empty(), "empty BulkOrder ends");
+        let mut updates = vec![];
+        if fields.contains(&"updates") {
+            for update in query.index("updates")?.get_vector()?.iter() {
+                ensure!(
+                    update.flexbuffer_type() == flexbuffers::FlexBufferType::Blob,
+                    "an update id must be a blob"
+                );
+                updates.push(update.get_blob()?.0.to_vec());
+            }
+            ensure!(
+                updates.len() == ends.len() && updates.iter().all(|update| !update.is_empty()),
+                "each event needs one update id"
+            );
+        }
         Ok(Self {
             lowest,
             coordinate,
             ends,
+            updates,
         })
     }
 }
@@ -176,6 +202,8 @@ struct Query {
     coordinate: Vec<u8>,
     lowest: Vec<u8>,
     ends: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    updates: Vec<serde_bytes::ByteBuf>,
 }
 
 pub struct Builder {
@@ -190,6 +218,7 @@ impl Builder {
                 lowest,
                 coordinate: BigUint::default(),
                 ends: vec![],
+                updates: vec![],
             },
             bytes: vec![],
         })
@@ -225,31 +254,36 @@ impl Builder {
         self.index.ends.push(self.bytes.len());
         Ok(())
     }
-    pub fn finish(mut self) -> Result<(Order, Vec<u8>, Range<usize>)> {
-        ensure!(!self.is_empty(), "empty BulkOrder");
-        let order = self.index.order();
-        let query = Query {
-            lowest: flexbuffer::bigint_payload(&self.index.lowest)?,
-            coordinate: flexbuffer::bigint_payload(&self.index.coordinate)?,
-            ends: self
-                .index
-                .ends
-                .into_iter()
-                .map(|end| Ok(i64::try_from(end)?))
-                .collect::<Result<_>>()?,
-        };
-        let message = flexbuffer::command(
-            COMMAND,
-            &query,
-            &[
-                ("lowest", &self.index.lowest),
-                ("coordinate", &self.index.coordinate),
-            ],
-        )?;
-        let start = self.bytes.len();
-        let end = envbuf::append(&mut self.bytes, &message, envbuf::FLEXBUFFERS)?;
-        Ok((order, self.bytes, start..end))
+    pub fn finish(self) -> Result<(Order, Vec<u8>, Range<usize>)> {
+        seal(self.index, self.bytes)
     }
+}
+
+/// Append the footer that indexes these events, returning its range.
+pub fn seal(index: Index, mut bytes: Vec<u8>) -> Result<(Order, Vec<u8>, Range<usize>)> {
+    let start = bytes.len();
+    ensure!(
+        start > 0 && index.ends.last() == Some(&start),
+        "BulkOrder index must end with its events"
+    );
+    let order = index.order();
+    let query = Query {
+        lowest: flexbuffer::bigint_payload(&index.lowest)?,
+        coordinate: flexbuffer::bigint_payload(&index.coordinate)?,
+        ends: index
+            .ends
+            .iter()
+            .map(|end| Ok(i64::try_from(*end)?))
+            .collect::<Result<_>>()?,
+        updates: index.updates.into_iter().map(Into::into).collect(),
+    };
+    let message = flexbuffer::command(
+        COMMAND,
+        &query,
+        &[("lowest", &index.lowest), ("coordinate", &index.coordinate)],
+    )?;
+    let end = envbuf::append(&mut bytes, &message, envbuf::FLEXBUFFERS)?;
+    Ok((order, bytes, start..end))
 }
 
 pub fn footer(bytes: &[u8]) -> Result<(Index, Range<usize>)> {
@@ -295,8 +329,26 @@ pub fn decode(bytes: &[u8], order: &Order) -> Result<Index> {
     Ok(index)
 }
 
+/// Conditional creation plus a BulkOrder's metadata.
+pub fn headers(
+    footer: &Range<usize>,
+    coordinate: &BigUint,
+    run: crate::checksum::Run,
+) -> Result<axum::http::HeaderMap> {
+    let mut headers = crate::epilogue::conditional_headers();
+    headers.insert(
+        RANGE_HEADER,
+        format!("bytes={}-{}", footer.start, footer.end - 1).parse()?,
+    );
+    headers.insert("x-amz-meta-coordinate", coordinate.to_string().parse()?);
+    run.headers(&mut headers)?;
+    Ok(headers)
+}
+
+/// Publish under `prefix`, or find the same events there.
 pub async fn publish(
     bucket: &Bucket,
+    prefix: &str,
     order: &Order,
     bytes: &[u8],
     range: Range<usize>,
@@ -307,14 +359,8 @@ pub async fn publish(
         before: crc32c_base,
         after: crate::checksum::append(crc32c_base, &bytes[..range.start]),
     };
-    let key = order.key(range.start, &coordinate)?;
-    let mut headers = crate::epilogue::conditional_headers();
-    headers.insert(
-        RANGE_HEADER,
-        format!("bytes={}-{}", range.start, range.end - 1).parse()?,
-    );
-    headers.insert("x-amz-meta-coordinate", coordinate.to_string().parse()?);
-    checksums.headers(&mut headers)?;
+    let key = order.key(prefix, range.start, &coordinate)?;
+    let headers = headers(&range, &coordinate, checksums)?;
     let response = crate::sequence::put_feed(bucket, &key, bytes, headers).await?;
     if response.status_code() == 412 {
         ensure!(
@@ -404,15 +450,16 @@ pub struct DurableEvent {
     pub bytes: Vec<u8>,
 }
 
-async fn resume(bucket: &Bucket, target: &BigUint, coverage: &Coverage) -> Result<(BigUint, u32)> {
+async fn resume(bucket: &Site, target: &BigUint, coverage: &Coverage) -> Result<(BigUint, u32)> {
+    let prefix = bucket.reservoir.analogue();
     let mut crc32c = 0;
     let mut next = BigUint::from(1u8);
     while &next <= target {
-        let mut after = Some(seek(&next));
+        let mut after = Some(seek(&prefix, &next));
         let mut candidates = vec![];
         loop {
             let (page, status) = bucket
-                .list_page(PREFIX.into(), None, None, after.clone(), Some(128))
+                .list_page(prefix.clone(), None, None, after.clone(), Some(128))
                 .await?;
             ensure!(status == 200, "Analogue resume LIST failed");
             for object in &page.contents {
@@ -422,7 +469,7 @@ async fn resume(bucket: &Bucket, target: &BigUint, coverage: &Coverage) -> Resul
                 );
                 after = Some(object.key.clone());
                 if object.size >= 16
-                    && let Ok(order) = Order::from_key(&object.key)
+                    && let Ok(order) = Order::from_key(&prefix, &object.key)
                     && order.covers(&next)
                 {
                     candidates.push((order, object.key.clone()));
@@ -486,12 +533,14 @@ async fn resume(bucket: &Bucket, target: &BigUint, coverage: &Coverage) -> Resul
 
 /// Coalesced durable targets never hold up the publisher. Timeline bytes are the queue.
 pub async fn run(
-    bucket: Box<Bucket>,
+    bucket: Site,
     mut targets: watch::Receiver<timeline::Prefix>,
     config: Config,
     mut events: mpsc::Receiver<DurableEvent>,
     coverage: Coverage,
 ) {
+    let prefix = bucket.reservoir.analogue();
+    let operation = bucket.reservoir.operation("analogue", "jet_analogue");
     let target = targets.borrow().milestone().clone();
     let (mut next, mut crc32c) = match resume(&bucket, &target, &coverage).await {
         Ok(next) => next,
@@ -522,7 +571,7 @@ pub async fn run(
                     bytes
                 } else {
                     let response = crate::object_read::if_present(&bucket)?
-                        .get_retrying(timeline::key(&next)?)
+                        .get_retrying(timeline::key(bucket.reservoir, &next)?)
                         .await?;
                     ensure!(
                         response.status_code() == 200,
@@ -551,10 +600,11 @@ pub async fn run(
             }
             next += 1u8;
         }
-        metrics::gauge!("basinsync_analogue_buffer_bytes").set(
-            builder.as_ref().map_or(0, |b| b.len()) as f64
-                + pending.as_ref().map_or(0, |(_, bytes, _, _)| bytes.len()) as f64,
-        );
+        metrics::gauge!("basinsync_analogue_buffer_bytes", "reservoir"=>bucket.reservoir.name())
+            .set(
+                builder.as_ref().map_or(0, |b| b.len()) as f64
+                    + pending.as_ref().map_or(0, |(_, bytes, _, _)| bytes.len()) as f64,
+            );
         let due = builder.as_ref().is_some_and(|b| {
             b.len() >= config.target_bytes
                 || started.elapsed() >= config.max_age
@@ -572,8 +622,8 @@ pub async fn run(
         if let Some((order, bytes, range, base_crc)) = &pending {
             match crate::observability::measured(
                 "publish",
-                "analogue",
-                publish(&bucket, order, bytes, range.clone(), *base_crc),
+                operation,
+                publish(&bucket, &prefix, order, bytes, range.clone(), *base_crc),
             )
             .await
             {
@@ -582,7 +632,7 @@ pub async fn run(
                     if let Ok(mut chain) = coverage.lock() {
                         chain.push((order.lowest.clone(), order.highest.clone()));
                     }
-                    metrics::gauge!("basinsync_last_success_timestamp_seconds", "operation"=>"analogue").set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
+                    metrics::gauge!("basinsync_last_success_timestamp_seconds", "operation"=>operation).set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
                     pending = None;
                 }
                 Err(error) => {
@@ -614,8 +664,55 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::gets_after;
-    use num_bigint::BigUint;
+    use super::*;
+
+    /// A Flow's manifests carry an update id for each event, and others none.
+    #[test]
+    fn shared_manifest_vectors() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Vectors {
+            manifests: Vec<Manifest>,
+            invalid: Vec<Invalid>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            message: String,
+            lowest: String,
+            coordinate: String,
+            ends: Vec<usize>,
+            updates: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Invalid {
+            why: String,
+            message: String,
+        }
+        let bytes = |hex: &str| -> Vec<u8> {
+            let digits = (0..hex.len()).step_by(2);
+            digits
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect()
+        };
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../tests/vectors/bulk-manifest.json"))?;
+        for vector in vectors.manifests {
+            let index = Index {
+                lowest: vector.lowest.parse()?,
+                coordinate: vector.coordinate.parse()?,
+                ends: vector.ends,
+                updates: vector.updates.iter().map(|id| bytes(id)).collect(),
+            };
+            assert_eq!(Index::decode(&bytes(&vector.message))?, index);
+            let events = vec![0; *index.ends.last().unwrap()];
+            let (_, sealed, footer) = seal(index.clone(), events)?;
+            let frame = envbuf::before(&sealed, footer.end)?;
+            assert_eq!(Index::decode(frame.content)?, index);
+        }
+        for Invalid { why, message } in vectors.invalid {
+            assert!(Index::decode(&bytes(&message)).is_err(), "{why}");
+        }
+        Ok(())
+    }
 
     fn chain(links: &[(u32, u32)]) -> Vec<(BigUint, BigUint)> {
         links.iter().map(|&(l, h)| (l.into(), h.into())).collect()

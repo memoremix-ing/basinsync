@@ -1,6 +1,9 @@
 //! Sequence objects: conditional creates, tombstones, PromotionSigns, and the
 //! zero-byte invalid entries operators reserve.
-use crate::object_read::Retrying;
+use crate::{
+    object_read::Retrying,
+    reservoir::{Reservoir, Site},
+};
 use anyhow::{Result, ensure};
 use axum::http::HeaderMap;
 use s3::{Bucket, request::ResponseData};
@@ -20,26 +23,28 @@ pub fn sign_bytes() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Invalid entries found, by bucket, for the commit worker to stop on.
-static INVALID: OnceLock<Mutex<BTreeMap<String, watch::Sender<Option<String>>>>> = OnceLock::new();
-fn invalid_sender(bucket: &Bucket) -> watch::Sender<Option<String>> {
+type Invalid = BTreeMap<(String, Reservoir), watch::Sender<Option<String>>>;
+/// Invalid entries found, by bucket and the Reservoir whose worker is to stop.
+static INVALID: OnceLock<Mutex<Invalid>> = OnceLock::new();
+fn invalid_sender(bucket: &Bucket, writer: Reservoir) -> watch::Sender<Option<String>> {
     INVALID
         .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .entry(bucket.name())
+        .entry((bucket.name(), writer))
         .or_insert_with(|| watch::channel(None).0)
         .clone()
 }
-/// The first invalid entry any task found in this bucket, once there is one.
-pub fn invalid_entries(bucket: &Bucket) -> watch::Receiver<Option<String>> {
-    invalid_sender(bucket).subscribe()
+/// The first invalid entry any task found in this Reservoir's sequences, once
+/// there is one.
+pub fn invalid_entries(bucket: &Site) -> watch::Receiver<Option<String>> {
+    invalid_sender(bucket, bucket.reservoir).subscribe()
 }
 /// Record a zero-byte object found where an entry was expected. Servers do not
-/// interpret these, so the commit worker stops as after a lost race.
+/// interpret these, so the worker of the sequence stops as after a lost race.
 pub fn invalid_entry(bucket: &Bucket, key: &str) -> anyhow::Error {
     tracing::error!(key, "zero-byte invalid entry at a sequence key");
-    invalid_sender(bucket).send_if_modified(|found| {
+    invalid_sender(bucket, Reservoir::writing(key)).send_if_modified(|found| {
         let first = found.is_none();
         if first {
             *found = Some(key.to_owned());

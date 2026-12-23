@@ -478,7 +478,7 @@ impl Outcome {
 pub(crate) mod tests {
     use super::*;
     use base64::Engine;
-    pub(crate) fn seeded(flows: &[&str]) -> Result<crate::timeline::Basin> {
+    pub(crate) fn seeded(flows: &[&str]) -> Result<crate::timeline::State> {
         let markers = flows
             .iter()
             .map(|flow| {
@@ -497,9 +497,11 @@ pub(crate) mod tests {
             .collect();
         // These WAL tests replay the UserSpace database in isolation.
         let commands = vec![event::FlowCommand { markers }];
-        let mut writer = crate::turso::wal::Writer::open(&crate::turso::State::genesis()?.image)?;
+        let mut writer = crate::turso::wal::Writer::open(
+            &crate::turso::State::genesis(crate::reservoir::Reservoir::Basin)?.image,
+        )?;
         let edit = writer.prepare(&0u8.into(), None, &commands)?;
-        let mut replay = crate::timeline::Basin::default();
+        let mut replay = crate::timeline::State::default();
         replay.apply_entry(1u8.into(), &event::encode_wal(commands, edit)?)?;
         Ok(replay)
     }

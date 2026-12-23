@@ -126,26 +126,23 @@ impl Viewpoint {
         Self(&self.0 + 1u8)
     }
 
-    pub fn key(&self) -> Result<String> {
-        let key = format!(
-            "{}{}",
-            crate::epilogue::BASIN_PREFIX,
-            encode(&!BigInt::from(self.0.clone()))
-        );
+    /// Its key in an Epilogue whose keys start with `prefix`.
+    pub fn key(&self, prefix: &str) -> Result<String> {
+        let key = format!("{prefix}{}", encode(&!BigInt::from(self.0.clone())));
         ensure!(key.len() <= 1024, "viewpoint exceeds S3's key size limit");
         Ok(key)
     }
 
-    pub fn from_key(key: &str) -> Result<Self> {
+    pub fn from_key(prefix: &str, key: &str) -> Result<Self> {
         let encoded = key
-            .strip_prefix(crate::epilogue::BASIN_PREFIX)
+            .strip_prefix(prefix)
             .context("invalid Epilogue prefix")?;
         let signed = decode(encoded)?;
         if signed.sign() != Sign::Minus {
             bail!("Epilogue keys must encode complemented viewpoints");
         }
         let result = Self((!signed).to_biguint().context("invalid viewpoint")?);
-        ensure!(result.key()? == key, "noncanonical Epilogue key");
+        ensure!(result.key(prefix)? == key, "noncanonical Epilogue key");
         Ok(result)
     }
 }
@@ -190,14 +187,19 @@ mod tests {
         for bad in ["", "-1", "+1", "01", "1.0", " 1", "١"] {
             assert!(Viewpoint::parse(bad).is_err(), "{bad}");
         }
+        let prefix = "kernelspace/basin/epilogue/";
         for bad in [
             "kernelspace/basin/epilogue/0zg0",
             "kernelspace/basin/epilogue/0yvf/extra",
             "other/0yvf",
         ] {
-            assert!(Viewpoint::from_key(bad).is_err(), "{bad}");
+            assert!(Viewpoint::from_key(prefix, bad).is_err(), "{bad}");
         }
-        assert!(Viewpoint(BigUint::from(1u8) << 4096usize).key().is_err());
+        assert!(
+            Viewpoint(BigUint::from(1u8) << 4096usize)
+                .key(prefix)
+                .is_err()
+        );
     }
 
     proptest! {
@@ -224,8 +226,8 @@ mod tests {
                 prop_assert_eq!(decode(&encode(&pair[0])).unwrap(), pair[0].clone());
                 if let (true, Some(a), Some(b)) = (bits < 2048, pair[0].to_biguint(), pair[1].to_biguint()) {
                     let (a, b) = (Viewpoint(a), Viewpoint(b));
-                    prop_assert!(a.key().unwrap() > b.key().unwrap());
-                    prop_assert_eq!(Viewpoint::from_key(&a.key().unwrap()).unwrap(), a);
+                    prop_assert!(a.key("e/").unwrap() > b.key("e/").unwrap());
+                    prop_assert_eq!(Viewpoint::from_key("e/", &a.key("e/").unwrap()).unwrap(), a);
                 }
             }
         }

@@ -5,7 +5,7 @@
 
 # Message schemas
 
-Stored *FlexBuffers*[~][flexbuffers] messages are specified in *CDDL*[~][cddl].
+*FlexBuffers*[~][flexbuffers] messages, stored or sent, are specified in *CDDL*[~][cddl].
 Each message's schema sits beside its prose; together with the definitions
 below, every `cddl` block in this documentation forms one schema. Maps are
 closed: a key the schema does not name makes a message invalid. A `ts` block
@@ -42,7 +42,7 @@ type HexCrc32c = string;               // 8 lowercase hexadecimal digits
 ```
 
 ```cddl
-; Shared definitions for stored messages.
+; Shared definitions.
 big = #6.2(bstr) / #6.3(bstr)
 well-known-symbol<name> = #6.60000(name)
 global-symbol = #6.60001(tstr)

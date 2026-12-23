@@ -21,11 +21,9 @@
 //!
 //! `BASINSYNC_MBT_TRACES` (default 40) deepens a run; `QUINT_SEED` reproduces one.
 use super::*;
-#[path = "../fake_s3.rs"]
-mod fake_s3;
+use crate::fake_s3::{Fake, Held, Kind, Store};
 use anyhow::ensure;
-use basinsync::epilogue::BASIN_PREFIX;
-use fake_s3::{Fake, Held, Kind, Store};
+use basinsync::reservoir::Reservoir;
 use progress::Phase;
 use quint_connect::{Driver, Result, State as SpecState, Step, switch};
 use serde::Deserialize;
@@ -237,7 +235,7 @@ fn is_put(held: &Held) -> bool {
 }
 
 fn on_timeline(held: &Held) -> bool {
-    held.key.starts_with(timeline::PREFIX)
+    held.key.starts_with(&Reservoir::Basin.timeline())
 }
 
 /// What a Timeline event is to the spec.
@@ -308,11 +306,12 @@ impl Layout {
             events: BTreeMap::new(),
             digests: BTreeMap::new(),
         };
-        for (key, object) in store.objects.range(timeline::PREFIX.to_owned()..) {
-            if !key.starts_with(timeline::PREFIX) {
+        let prefix = Reservoir::Basin.timeline();
+        for (key, object) in store.objects.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
                 break;
             }
-            let milestone = u64::try_from(&timeline::from_key(key)?)?;
+            let milestone = u64::try_from(&timeline::from_key(Reservoir::Basin, key)?)?;
             let (class, commits, parent) = classify(&object.bytes)?;
             layout
                 .digests
@@ -366,7 +365,11 @@ impl PipelineDriver {
             .enable_all()
             .build()
             .unwrap();
-        let (fake, gates) = Fake::start(&runtime, &[timeline::PREFIX, BASIN_PREFIX], &SERVERS);
+        let (fake, gates) = Fake::start(
+            &runtime,
+            &[&Reservoir::Basin.timeline(), &Reservoir::Basin.epilogue()],
+            &SERVERS,
+        );
         let servers = gates
             .into_iter()
             .map(|(s, (name, gate))| {
@@ -456,7 +459,7 @@ impl PipelineDriver {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let bucket = server.bucket.clone();
+        let bucket = Site::basin(&server.bucket);
         let config = basinsync::recovery::Config {
             mode: basinsync::recovery::Mode::Sequential,
             ..Default::default()
@@ -478,30 +481,34 @@ impl PipelineDriver {
         let (queue, receiver) = mpsc::channel(32);
         let worker = Worker {
             maintenance: queue.clone(),
-            cleanup: CleanupConfig {
-                interval: Duration::ZERO,
-                tasks: 16,
-                edges: 256,
-                nodes: 32,
-                concurrency: 4,
-                // Promotion off: a zero batch fails each cycle before any I/O.
-                marking: 0,
-            },
-            bucket: Box::new(server.bucket.clone()),
+            context: (),
+            snapshots: watch::Sender::new(None),
+            bucket: Site::basin(&server.bucket),
             state,
-            batch_max: 2,
-            batch_wait: Duration::ZERO,
-            // Any interval runs the worker; passes start only at `backup`.
-            backup_interval: Duration::from_secs(1),
-            backup_on_shutdown: false,
-            backup_bytes: 0u8.into(),
-            backup_gets: 0u8.into(),
-            analogue: basinsync::analogue::Config {
-                target_bytes: 1 << 20,
-                max_age: Duration::ZERO,
+            settings: Settings {
+                cleanup: CleanupConfig {
+                    interval: Duration::ZERO,
+                    tasks: 16,
+                    edges: 256,
+                    nodes: 32,
+                    concurrency: 4,
+                    // Promotion off: a zero batch fails each cycle before any I/O.
+                    marking: 0,
+                },
+                batch_max: 2,
+                batch_wait: Duration::ZERO,
+                // Any interval runs the worker; passes start only at `backup`.
+                backup_interval: Duration::from_secs(1),
+                backup_on_shutdown: false,
+                backup_bytes: 0u8.into(),
+                backup_gets: 0u8.into(),
+                analogue: basinsync::analogue::Config {
+                    target_bytes: 1 << 20,
+                    max_age: Duration::ZERO,
+                },
+                // Every status request probes, so `backup` catches up first.
+                status_probe_max_age: Duration::ZERO,
             },
-            // Every status request probes, so `backup` catches up first.
-            status_probe_max_age: Duration::ZERO,
         };
         let worker = runtime.spawn(worker.run(receiver, published, shutdown_rx));
         server.process = Some(Process {
@@ -531,7 +538,7 @@ impl PipelineDriver {
                 }
             }
             while let Ok(held) = server.gate.try_recv() {
-                let basin = held.key.starts_with(BASIN_PREFIX);
+                let basin = held.key.starts_with(&Reservoir::Basin.epilogue());
                 if halted {
                     held.fail(false);
                     continue;
@@ -818,8 +825,9 @@ impl SpecState<PipelineDriver> for TimelineState {
             timeline.insert(layout.spec(m), event);
         }
         let mut anchors = BTreeSet::new();
-        for (key, object) in store.objects.range(BASIN_PREFIX.to_owned()..) {
-            if !key.starts_with(BASIN_PREFIX) {
+        let prefix = Reservoir::Basin.epilogue();
+        for (key, object) in store.objects.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
                 break;
             }
             let covered = object

@@ -1,0 +1,172 @@
+//! The server binary with a Jet beside its HTTP API.
+use anyhow::{Context, Result, ensure};
+use basinsync::{
+    deltaflow::{Append, Position, encode},
+    envbuf, event,
+    recovery::{Config, Mode},
+    reservoir::{Reservoir, Site},
+    timeline,
+};
+use basinsync_rsocket::{
+    Payload, Setup,
+    connection::Limits,
+    socket::{NoResponder, Receiver, Sender},
+    websocket,
+};
+use fake_s3::Fake;
+use std::{
+    collections::BTreeMap,
+    process::{Child, Command, ExitStatus, Stdio},
+    time::Duration,
+};
+use tokio::time::{sleep, timeout};
+
+#[path = "../src/fake_s3.rs"]
+mod fake_s3;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct Server {
+    process: Child,
+    http: String,
+    jet: String,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn free_address() -> Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.to_string())
+}
+
+impl Server {
+    async fn start(fake: &Fake, bucket: &str) -> Result<Self> {
+        let (http, jet) = (free_address()?, free_address()?);
+        let process = Command::new(env!("CARGO_BIN_EXE_basinsync"))
+            .envs([
+                ("S3_ENDPOINT", fake.endpoint()),
+                ("S3_BUCKET", bucket),
+                ("AWS_ACCESS_KEY_ID", "test"),
+                ("AWS_SECRET_ACCESS_KEY", "test"),
+                ("BASINSYNC_LISTEN", &http),
+                ("BASINSYNC_JET_LISTEN", &jet),
+                ("BASINSYNC_BACKUP_INTERVAL_MS", "0"),
+            ])
+            .stdout(Stdio::null())
+            .spawn()?;
+        let server = Self { process, http, jet };
+        // The HTTP API listens last.
+        timeout(PATIENCE, async {
+            while tokio::net::TcpStream::connect(&server.http).await.is_err() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("server not ready")?;
+        Ok(server)
+    }
+    /// Append one event to `flow` after `at`, on a channel that stays open.
+    async fn append(&self, at: Position, update: &str) -> Result<(Sender, Receiver)> {
+        let event = envbuf::nest(&envbuf::wrap(update.as_bytes())?)?;
+        let events = vec![(update.into(), event)];
+        let request = encode(&BTreeMap::from([("flow".into(), Append { at, events })]))?;
+        let url = format!("ws://{}", self.jet);
+        let limits = Limits::default();
+        let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
+        let (sender, mut receiver) = socket.request_channel(Payload::new(request), 8)?;
+        let reply = timeout(PATIENCE, receiver.recv()).await?;
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            error: Option<serde_json::Value>,
+        }
+        let reply: Reply = flexbuffers::from_slice(&reply.context("no reply")??.data)?;
+        ensure!(reply.error.is_none(), "{:?}", reply.error);
+        Ok((sender, receiver))
+    }
+    /// Ask it to stop, as a supervisor would.
+    async fn terminate(mut self) -> Result<ExitStatus> {
+        let pid = self.process.id().to_string();
+        ensure!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()?
+                .success()
+        );
+        timeout(PATIENCE, async {
+            loop {
+                if let Some(status) = self.process.try_wait()? {
+                    return Ok(status);
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    }
+}
+
+/// A connected client neither holds up a graceful stop nor loses what was accepted.
+#[test]
+fn the_binary_serves_a_jet_and_stops_with_clients_connected() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (fake, gates) = Fake::start(&runtime, &[], &["jet"]);
+    let name = &gates["jet"].0;
+    runtime.block_on(async {
+        let site = Site::basin(&fake.bucket(name));
+        let state = timeline::State::default();
+        let prefix = state.prefix();
+        let marker = event::Marker {
+            context: Default::default(),
+            edges: Default::default(),
+            verified: Default::default(),
+            viewpoint: "0".into(),
+            sha384: event::digest(&[]),
+            blob: vec![],
+        };
+        let prepared = state.into_stager().prepare(vec![event::FlowCommand {
+            markers: BTreeMap::from([("flow".into(), marker)]),
+        }])?;
+        prepared.publish(&site, &prefix).await?;
+
+        let server = Server::start(&fake, name).await?;
+        let (_sender, mut receiver) = server.append(Position::default(), "first").await?;
+        assert!(server.terminate().await?.success());
+        assert!(timeout(PATIENCE, receiver.recv()).await?.is_none());
+
+        let server = Server::start(&fake, name).await?;
+        let first = Position {
+            milestone: 1u8.into(),
+            update: b"first".to_vec(),
+        };
+        server.append(first, "second").await?;
+
+        // The first server archived its event when it stopped; the second left a tail.
+        let jet = Site::new(&fake.bucket(name), Reservoir::Jet);
+        let archived = |store: &fake_s3::Store| {
+            let prefix = Reservoir::Jet.analogue();
+            store.objects.keys().any(|key| key.starts_with(&prefix))
+        };
+        assert!(archived(&fake.store()));
+        let expected = timeline::recover(&jet).await?;
+        assert_eq!(expected.milestone, 2u8.into());
+        for mode in [
+            Mode::BulkParallel,
+            Mode::RangeParallel,
+            Mode::RangePrefetch,
+            Mode::Bidirectional,
+        ] {
+            let config = Config {
+                mode,
+                ..Config::default()
+            };
+            let recovered = timeline::recover_with(&jet, config).await?;
+            assert_eq!(recovered.prefix(), expected.prefix(), "{mode:?}");
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    runtime.shutdown_background();
+    Ok(())
+}

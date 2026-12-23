@@ -14,6 +14,10 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   drivers that replay them against it (`../.docs/development.md` lists them);
 - `rsocket.qnt`: one RSocket connection, following `../docs/rsocket.md`; no clean
   room has checked it;
+- `jet.qnt`: atomic appends to several Flows, following `../docs/jet-timeline.md`:
+  update ids, pipelined and null requests, and the BulkOrders that a backup waits
+  for. It leaves what a Jet shares with the Basin to `timeline.qnt`, and has no
+  driver or clean room yet;
 - `mutants.json`: the safety and trace mutants `check.py` and `compare-specs.py`
   apply.
 
@@ -28,7 +32,8 @@ reject their traces. Mutants marked `internal` show only in private state, and
 `quint verify` (Apalache) finds no violation of `safety` in any behaviour of up
 to 5 steps of `epilogue` and `timeline` and 6 of `heap` (for kit v2, `epilogue`
 takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
-minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes.
+minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes. `jet` has no
+violation in 3 steps, which take half a minute; 5 did not finish in 10 minutes.
 Deeper behaviour is only simulated.
 
 ## History

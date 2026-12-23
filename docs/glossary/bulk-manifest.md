@@ -3,10 +3,12 @@
 [delta-event]: <delta-event.md>
 [envbuf]: <envbuf.md>
 [flexbuffers]: <flexbuffers.md>
+[flow]: <flow.md>
 [margin]: <margin.md>
 [message-schemas]: <../message-schemas.md>
 [milestone]: <milestone.md>
 [object-keys]: <../object-keys.md>
+[update-id]: <update-id.md>
 
 # BulkManifest
 
@@ -16,6 +18,7 @@ A format `101` *EnvBuf*[~][envbuf] indexing complete, trimmed
 ```ts
 type BulkManifestCommand = Command<"sync.memoremix.com", "sts/0/databasin/bulkmanifest", {
   lowest: Big; coordinate: Big; ends: [number, ...number[]];
+  updates?: [Uint8Array, ...Uint8Array[]];
 }>;
 const example: BulkManifestCommand = [
   Symbol.species, "sync.memoremix.com", "sts/0/databasin/bulkmanifest",
@@ -25,7 +28,7 @@ const example: BulkManifestCommand = [
 
 ```cddl
 bulkmanifest-command = command<"sync.memoremix.com", "sts/0/databasin/bulkmanifest", {
-  lowest: big, coordinate: big, ends: [+ uint],
+  lowest: big, coordinate: big, ends: [+ uint], ? updates: [+ bstr],
 }>
 ```
 
@@ -39,6 +42,8 @@ Starts are implicit: zero for the first event, then the preceding end.
 Require positive, strictly increasing eight-byte boundaries; the last end is
 the footer's start. Derive the exclusive upper *Milestone*[~][milestone] as
 `lowest + BigInt(ends.length)` and each global end by adding `coordinate`.
+In a *Flow's*[~][flow] orders, and only there, `updates` has each event's
+*update id*[~][update-id], which the event itself does not carry.
 Trimmed events have no trailing *margins*[~][margin], so logical and
 physical offsets coincide throughout the event prefix.
 

@@ -1,9 +1,10 @@
 import {expect,test} from "bun:test";
-import {encodeBulkOrder,decodeBulkOrder,key,fromKey,eventCoordinate,coordinateLength} from "./bulkorder";
+import {encodeBulkOrder,decodeBulkOrder,decodeManifest,key,fromKey,eventCoordinate,coordinateLength} from "./bulkorder";
 import {encodeTuples,entryDigest,trimMargins} from "./events";
 import {at,all,concat,wrap,MARGIN,nestedMessage} from "./envbuf";
 import {encode} from "./flexbuffer";
 import { objectKeys } from "./object-keys";
+import {vectors} from "./vectors";
 
 const event=encodeTuples([[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]]);
 test("dense BulkOrder index retains nested event boundaries and arbitrary-precision lowest",()=>{
@@ -53,4 +54,10 @@ test("trimming preserves internal margins, messages, alignment, and digest",()=>
   expect(coordinateLength(original)).toBe(trimmed.length);
   expect(Array.from(trimmed.subarray(0,4))).toEqual(Array.from(original.subarray(0,4)));
   const frames=all(nestedMessage(trimmed));expect(frames[0].format).toBe(MARGIN);expect(Array.from(frames[0].content)).toEqual([1,2,3]);expect(frames.at(-1)!.format).toBe(5);
+});
+
+test("BulkManifests carry an update id for each event, or none",()=>{
+  const {manifests,invalid}=vectors<{manifests:{message:string;lowest:string;coordinate:string;ends:number[];updates:string[]}[];invalid:{message:string}[]}>("bulk-manifest"),bytes=(hex:string)=>new Uint8Array(Buffer.from(hex,"hex"));
+  for(const m of manifests)expect(decodeManifest(bytes(m.message))).toEqual({lowest:BigInt(m.lowest),coordinate:BigInt(m.coordinate),ends:m.ends,...(m.updates.length?{updates:m.updates.map(bytes)}:{})});
+  for(const {message} of invalid)expect(()=>decodeManifest(bytes(message))).toThrow();
 });

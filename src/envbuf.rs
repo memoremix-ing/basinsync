@@ -172,6 +172,11 @@ pub fn finish_nested(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// One nested envelope, such as a client's DeltaEvent, around these envelopes.
+pub fn nest(content: &[u8]) -> Result<Vec<u8>> {
+    finish_nested([&[0; FRAME], content].concat())
+}
+
 /// Borrow one complete nested message, with no concatenated siblings or suffix.
 pub fn nested_message(bytes: &[u8]) -> Result<&[u8]> {
     let envelope = at(bytes, 0)?;

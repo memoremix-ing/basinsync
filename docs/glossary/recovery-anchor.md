@@ -1,9 +1,11 @@
 [basin]: <basin.md>
 [basin-backup]: <../basin-backup.md>
+[bulk-order]: <bulk-order.md>
 [commit-marker]: <commit-marker.md>
 [delta-event]: <delta-event.md>
 [epilogue]: <epilogue.md>
 [flow]: <flow.md>
+[jet]: <jet.md>
 [milestone]: <milestone.md>
 [publication]: <publication.md>
 [timeline]: <timeline.md>
@@ -24,4 +26,5 @@ indexes, in order, whichever server made it. A server that stops, even one
 answering the backup's published event, leaves its root to that repair, so no later anchor is published past it. Recovery loads
 the latest anchor and replays the *Timeline*[~][timeline] from `M + 1`; an anchor
 permits *Timeline eviction*[~][timeline-eviction] through `M` once *Flow*[~][flow]
-*markers*[~][commit-marker] are replicated.
+*markers*[~][commit-marker], or for a *Jet*[~][jet] the events in
+*Flow*[~][flow] *BulkOrders*[~][bulk-order], are there.

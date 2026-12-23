@@ -54,7 +54,8 @@ fn valid_task(conn: &Arc<Connection>, task: &Task) -> Result<()> {
     turso::rows(
         conn,
         &format!(
-            "SELECT 1 FROM marking_tasks WHERE flow='basin' AND viewpoint={} AND upstream={}",
+            "SELECT 1 FROM marking_tasks WHERE flow={} AND viewpoint={} AND upstream={}",
+            q(turso::owner(conn)?.name()),
             q(&task.index.viewpoint.lexidecimal()),
             q(&crate::promotion::upstream_key(&task.upstream))
         ),
@@ -75,7 +76,11 @@ fn valid_task(conn: &Arc<Connection>, task: &Task) -> Result<()> {
 }
 
 fn candidate(conn: &Arc<Connection>, task: &Task, node: &Node) -> Result<Candidate> {
-    let owner = retainer("m", &Viewpoint::parse(&task.commit.viewpoint)?);
+    let owner = retainer(
+        turso::owner(conn)?,
+        "m",
+        &Viewpoint::parse(&task.commit.viewpoint)?,
+    );
     let mut found = None;
     turso::rows(
         conn,
@@ -118,7 +123,8 @@ fn pending(view: &Arc<turso::cow::View>, limits: Limits) -> Result<Vec<roots::In
     turso::rows(
         &conn,
         &format!(
-            "SELECT c.viewpoint,c.upstream,c.covered,c.sha384 FROM marking_tasks t JOIN kernel_commits c ON c.viewpoint=t.viewpoint AND c.upstream=t.upstream WHERE t.flow='basin' ORDER BY t.prioritized,t.flow,t.viewpoint LIMIT {}",
+            "SELECT c.viewpoint,c.upstream,c.covered,c.sha384 FROM marking_tasks t JOIN kernel_commits c ON c.viewpoint=t.viewpoint AND c.upstream=t.upstream WHERE t.flow={} ORDER BY t.prioritized,t.flow,t.viewpoint LIMIT {}",
+            q(turso::owner(&conn)?.name()),
             limits.tasks
         ),
         |r| {
@@ -187,7 +193,8 @@ pub(crate) fn apply(conn: &Arc<Connection>, change: &Change) -> Result<()> {
                 );
             }
             conn.execute(format!(
-                "DELETE FROM marking_tasks WHERE flow='basin' AND viewpoint={} AND upstream={}",
+                "DELETE FROM marking_tasks WHERE flow={} AND viewpoint={} AND upstream={}",
+                q(turso::owner(conn)?.name()),
                 q(&Viewpoint::parse(&task.commit.viewpoint)?.lexidecimal()),
                 q(&crate::promotion::upstream_key(&task.upstream))
             ))?;
@@ -195,10 +202,10 @@ pub(crate) fn apply(conn: &Arc<Connection>, change: &Change) -> Result<()> {
     }
     Ok(())
 }
-async fn old_exists(bucket: &s3::Bucket, proof: &Proof) -> Result<bool> {
+async fn old_exists(bucket: &Site, proof: &Proof) -> Result<bool> {
     // Presence is enough; restore verifies image lengths and checksums.
     let (_, status) = crate::object_read::if_present(bucket)?
-        .head_retrying(proof.node.key(OLD)?)
+        .head_retrying(proof.node.key(bucket.reservoir, Old)?)
         .await?;
     match status {
         200 => Ok(true),
@@ -206,17 +213,19 @@ async fn old_exists(bucket: &s3::Bucket, proof: &Proof) -> Result<bool> {
         _ => anyhow::bail!("kernel destination HEAD returned HTTP {status}"),
     }
 }
-async fn promote_one(bucket: &s3::Bucket, proof: &Proof) -> Result<()> {
+async fn promote_one(bucket: &Site, proof: &Proof) -> Result<()> {
     if !old_exists(bucket, proof).await? {
-        let mut reader = bucket.clone();
+        let mut reader = s3::Bucket::clone(bucket);
         reader.add_header("if-match", &proof.etag);
-        let (_, status) = reader.head_retrying(proof.node.key(YOUNG)?).await?;
+        let (_, status) = reader
+            .head_retrying(proof.node.key(bucket.reservoir, Young)?)
+            .await?;
         ensure!(status == 200, "young KernelSpace object changed");
         let metadata = BTreeMap::from([("x-amz-meta-sha384".into(), proof.node.sha384.clone())]);
         if let Err(error) = crate::promotion::conditional_copy(
             bucket,
-            &proof.node.key(YOUNG)?,
-            &proof.node.key(OLD)?,
+            &proof.node.key(bucket.reservoir, Young)?,
+            &proof.node.key(bucket.reservoir, Old)?,
             &proof.etag,
             &metadata,
         )
@@ -229,20 +238,24 @@ async fn promote_one(bucket: &s3::Bucket, proof: &Proof) -> Result<()> {
             "kernel promotion has no verified destination"
         );
     }
-    let response = bucket.delete_object(proof.node.key(YOUNG)?).await?;
+    let response = bucket
+        .delete_object(proof.node.key(bucket.reservoir, Young)?)
+        .await?;
     ensure!(
         matches!(response.status_code(), 200..=299 | 404),
         "young KernelSpace DELETE failed"
     );
     Ok(())
 }
-async fn confirm(bucket: &s3::Bucket, task: Task) -> Result<ConfirmedSign> {
+async fn confirm(bucket: &Site, task: Task) -> Result<ConfirmedSign> {
     let vp = Viewpoint::parse(&task.commit.viewpoint)?;
     let cp = task.commit.graph.checkpoint(vp.clone(), &task.blob)?;
     let reader = crate::object_read::if_present(bucket)?;
-    let (head, status) = reader.head_retrying(vp.key()?).await?;
+    let prefix = bucket.reservoir.epilogue();
+    let key = vp.key(&prefix)?;
+    let (head, status) = reader.head_retrying(&key).await?;
     if status == 200 && head.content_length == Some(0) {
-        return Err(crate::sequence::invalid_entry(bucket, &vp.key()?));
+        return Err(crate::sequence::invalid_entry(bucket, &key));
     }
     ensure!(
         status == 200 && head.content_length.is_some_and(|n| n >= 16),
@@ -257,14 +270,14 @@ async fn confirm(bucket: &s3::Bucket, task: Task) -> Result<ConfirmedSign> {
     cp.verify_headers(&headers)?;
     crate::epilogue::confirm_promotion_sign(
         bucket,
-        &crate::epilogue::promotion_key(crate::epilogue::BASIN_PREFIX, &vp)?,
+        &crate::epilogue::promotion_key(&prefix, &vp)?,
         &task.upstream,
     )
     .await?;
     Ok(ConfirmedSign { task })
 }
 async fn work(
-    bucket: &s3::Bucket,
+    bucket: &Site,
     targets: &tokio::sync::watch::Receiver<Option<timeline::Snapshot>>,
     limits: Limits,
     cache: &mut roots::Cache,
@@ -293,7 +306,7 @@ async fn work(
 }
 /// All object I/O stays outside preparation; each phase is acknowledged through the Timeline.
 pub(crate) async fn cycle(
-    bucket: &s3::Bucket,
+    bucket: &Site,
     targets: &tokio::sync::watch::Receiver<Option<timeline::Snapshot>>,
     queue: &tokio::sync::mpsc::Sender<Request>,
     limits: Limits,
@@ -429,7 +442,7 @@ mod tests {
             .collect()
     }
     fn initial() -> Result<(timeline::Stager, Vec<timeline::Prepared>, Task)> {
-        let mut stager = timeline::Basin::default().into_stager();
+        let mut stager = timeline::State::default().into_stager();
         let first = stager.prepare(vec![event::FlowCommand {
             markers: BTreeMap::from([(
                 "kernel-test".into(),
@@ -610,7 +623,7 @@ mod tests {
         let prefix = stager.prefix();
         assert!(stager.prepare_kernel(Operation::Promote(signed)).is_err());
         assert_eq!(stager.prefix(), prefix);
-        let mut replay = timeline::Basin::default();
+        let mut replay = timeline::State::default();
         for (i, event) in events.iter().enumerate() {
             let event::Entry::Wal {
                 edit,

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use basinsync::{analogue, recovery, timeline};
+use basinsync::{analogue, recovery, reservoir::Site, timeline};
 use s3::{Bucket, Region, creds::Credentials};
 use std::io::{Read, Write};
 
@@ -11,7 +11,7 @@ async fn main() -> Result<()> {
         Some("--generate") => {
             let count: usize = args.get(2).context("missing count")?.parse()?;
             let length: usize = args.get(3).context("missing blob length")?.parse()?;
-            let mut state = timeline::Basin::default().into_stager();
+            let mut state = timeline::State::default().into_stager();
             let mut output = std::io::BufWriter::new(std::io::stdout());
             for n in 0..count {
                 let blob = vec![(n % 251) as u8; length];
@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
                 config.mode = recovery::Mode::parse(mode)?;
             }
             let started = std::time::Instant::now();
-            let state = timeline::recover_with(&bucket, config).await?;
+            let state = timeline::recover_with(&Site::basin(&bucket), config).await?;
             let elapsed = started.elapsed();
             let database = state.database.context("empty recovery")?;
             let flows: std::collections::BTreeMap<_, _> = database

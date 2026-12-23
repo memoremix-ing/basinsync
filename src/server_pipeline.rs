@@ -109,13 +109,65 @@ fn submission_outcome<T>(
     }
 }
 
-struct CommitReply {
+/// One Reservoir's requests, for the pipeline that both share.
+pub(super) trait Work: Sized + Send + 'static {
+    type Reply: Answer;
+    /// What preparation needs besides the Reservoir's own state.
+    type Context: Send + 'static;
+    fn kernel(request: basinsync::kernel::Request) -> Self;
+    fn barrier(reply: oneshot::Sender<Result<()>>) -> Self;
+    /// Its size, if it can share a batch.
+    fn batched(&self) -> Option<usize>;
+    /// Answer that publication stopped.
+    fn reject(self, prefix: &timeline::Prefix);
+    /// Prepare queued requests until the queue closes.
+    fn prepare(
+        preparation: &mut Preparation<Self>,
+        queue: &mut mpsc::Receiver<Self>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Start the Reservoir's own background work, if it has any.
+    fn upkeep(
+        bucket: Site,
+        snapshots: watch::Receiver<Option<timeline::Snapshot>>,
+        queue: mpsc::Sender<Self>,
+        config: CleanupConfig,
+        halted: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let _ = (bucket, snapshots, queue, config, halted, shutdown);
+        None
+    }
+}
+
+/// A reply that waits for its batch's publication.
+pub(super) trait Answer: Send + 'static {
+    fn kernel(channel: oneshot::Sender<Result<Viewpoint>>, viewpoint: Viewpoint) -> Self;
+    fn finish(self, published: bool, prefix: &timeline::Prefix);
+    #[cfg(test)]
+    fn is_kernel(&self) -> bool;
+    /// Whether it accepts a client's request.
+    fn accepts(&self) -> bool;
+}
+
+pub(super) fn answer_kernel(
+    channel: oneshot::Sender<Result<Viewpoint>>,
+    viewpoint: Viewpoint,
+    published: bool,
+) {
+    let _ = channel.send(if published {
+        Ok(viewpoint)
+    } else {
+        Err(anyhow::anyhow!("publication stopped"))
+    });
+}
+
+pub(super) struct CommitReply {
     trace: obs::Submission,
     channel: oneshot::Sender<ApiReply<Position>>,
     result: Result<Position, Failure>,
     _admission: OwnedSemaphorePermit,
 }
-enum Reply {
+pub(super) enum Reply {
     Kernel {
         channel: oneshot::Sender<Result<Viewpoint>>,
         viewpoint: Viewpoint,
@@ -129,65 +181,78 @@ enum Reply {
         _admission: OwnedSemaphorePermit,
     },
 }
-struct Batch {
-    trace: obs::BatchTrace,
-    prepared: Option<timeline::Prepared>,
-    prefix: timeline::Prefix,
-    replies: Vec<Reply>,
-    _permit: OwnedSemaphorePermit,
-}
-impl Batch {
-    fn finish(mut self, published: bool, prefix: &timeline::Prefix) {
-        self.trace.finish(published);
-        for reply in self.replies {
-            match reply {
-                Reply::Kernel { channel, viewpoint } => {
-                    let _ = channel.send(if published {
-                        Ok(viewpoint)
-                    } else {
-                        Err(anyhow::anyhow!("publication stopped"))
-                    });
-                }
-                Reply::Cleanup(reply) => {
-                    let _ = reply.send(if published {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!("publication stopped"))
-                    });
-                }
-                Reply::Commit(reply) => {
-                    let result = if published {
-                        reply.result
-                    } else {
-                        Err(stopped())
-                    };
-                    reply.trace.finish(
-                        submission_outcome(&result, published),
-                        prefix.milestone(),
-                        !reply.channel.is_closed(),
-                    );
-                    let _ = reply.channel.send(observed(result, prefix));
-                }
-                Reply::Reserve {
-                    trace,
-                    channel,
-                    result,
-                    _admission,
-                } => {
-                    let result = if published { result } else { Err(stopped()) };
-                    trace.finish(
-                        submission_outcome(&result, published),
-                        prefix.milestone(),
-                        !channel.is_closed(),
-                    );
-                    let _ = channel.send(observed(result, prefix));
-                }
+impl Answer for Reply {
+    fn kernel(channel: oneshot::Sender<Result<Viewpoint>>, viewpoint: Viewpoint) -> Self {
+        Self::Kernel { channel, viewpoint }
+    }
+    #[cfg(test)]
+    fn is_kernel(&self) -> bool {
+        matches!(self, Self::Kernel { .. })
+    }
+    fn accepts(&self) -> bool {
+        matches!(
+            self,
+            Self::Commit(CommitReply { result: Ok(_), .. }) | Self::Reserve { result: Ok(_), .. }
+        )
+    }
+    fn finish(self, published: bool, prefix: &timeline::Prefix) {
+        match self {
+            Reply::Kernel { channel, viewpoint } => answer_kernel(channel, viewpoint, published),
+            Reply::Cleanup(reply) => {
+                let _ = reply.send(if published {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("publication stopped"))
+                });
+            }
+            Reply::Commit(reply) => {
+                let result = if published {
+                    reply.result
+                } else {
+                    Err(stopped())
+                };
+                reply.trace.finish(
+                    submission_outcome(&result, published),
+                    prefix.milestone(),
+                    !reply.channel.is_closed(),
+                );
+                let _ = reply.channel.send(observed(result, prefix));
+            }
+            Reply::Reserve {
+                trace,
+                channel,
+                result,
+                _admission,
+            } => {
+                let result = if published { result } else { Err(stopped()) };
+                trace.finish(
+                    submission_outcome(&result, published),
+                    prefix.milestone(),
+                    !channel.is_closed(),
+                );
+                let _ = channel.send(observed(result, prefix));
             }
         }
     }
 }
-enum Publication {
-    Batch(Batch),
+
+pub(super) struct Batch<R> {
+    pub trace: obs::BatchTrace,
+    pub prepared: Option<timeline::Prepared>,
+    pub prefix: timeline::Prefix,
+    pub replies: Vec<R>,
+    pub _permit: OwnedSemaphorePermit,
+}
+impl<R: Answer> Batch<R> {
+    fn finish(mut self, published: bool, prefix: &timeline::Prefix) {
+        self.trace.finish(published);
+        for reply in self.replies {
+            reply.finish(published, prefix);
+        }
+    }
+}
+pub(super) enum Publication<R> {
+    Batch(Batch<R>),
     Barrier(oneshot::Sender<Result<timeline::Prefix>>),
     Refresh(
         timeline::Prefix,
@@ -195,7 +260,7 @@ enum Publication {
         oneshot::Sender<Result<timeline::Prefix>>,
     ),
 }
-impl Publication {
+impl<R: Answer> Publication<R> {
     fn reject(self, prefix: &timeline::Prefix) {
         match self {
             Self::Batch(batch) => batch.finish(false, prefix),
@@ -223,9 +288,9 @@ impl Drop for Stop {
     }
 }
 
-async fn publish(
-    bucket: Box<Bucket>,
-    mut queue: mpsc::Receiver<Publication>,
+async fn publish<R: Answer>(
+    bucket: Site,
+    mut queue: mpsc::Receiver<Publication<R>>,
     published: watch::Sender<timeline::Prefix>,
     stop: Stop,
     mut halted: watch::Receiver<bool>,
@@ -257,7 +322,7 @@ async fn publish(
                     batch.trace.publishing();
                     let snapshot = batch.prepared.as_ref().and_then(|p| p.snapshot());
                     let next = match batch.prepared.take() {
-                        Some(prepared) => match obs::measured("publish", "timeline", prepared.publish_with_bytes(&bucket, &prefix)).await {
+                        Some(prepared) => match obs::measured("publish", bucket.reservoir.operation("timeline", "jet_timeline"), prepared.publish_with_bytes(&bucket, &prefix)).await {
                             Ok((next, bytes)) => {
                                 if let Some(orders) = &orders {
                                     let _ = orders.try_send(basinsync::analogue::DurableEvent { milestone: next.milestone().clone(), bytes });
@@ -279,13 +344,13 @@ async fn publish(
                         backups.send_replace(Some(snapshot));
                     }
                     if advanced {
-                        metrics::gauge!("basinsync_last_success_timestamp_seconds", "operation"=>"timeline").set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
-                        tracing::info!(milestone=%prefix.milestone(), requests=batch.replies.iter().filter(|r|matches!(r,Reply::Commit(CommitReply {result:Ok(_),..})|Reply::Reserve {result:Ok(_),..})).count(), "put of success");
+                        metrics::gauge!("basinsync_last_success_timestamp_seconds", "operation"=>bucket.reservoir.operation("timeline", "jet_timeline")).set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
+                        tracing::info!(milestone=%prefix.milestone(), requests=batch.replies.iter().filter(|r| r.accepts()).count(), "put of success");
                     }
                     progress!(bucket, |p| p.answered += batch
                         .replies
                         .iter()
-                        .filter(|r| matches!(r, Reply::Kernel { .. }))
+                        .filter(|r| r.is_kernel())
                         .count());
                     batch.finish(true, &prefix);
                     Ok::<_, anyhow::Error>(())
@@ -317,23 +382,28 @@ async fn publish(
     result
 }
 
-struct Preparation {
-    bucket: Box<Bucket>,
-    stager: Option<timeline::Stager>,
-    output: mpsc::Sender<Publication>,
+pub(super) struct Preparation<W: Work> {
+    pub bucket: Site,
+    pub stager: Option<timeline::Stager>,
+    pub context: W::Context,
+    output: mpsc::Sender<Publication<W::Reply>>,
     published: watch::Receiver<timeline::Prefix>,
     halted: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
     draining: bool,
     batches: Arc<Semaphore>,
-    batch_max: usize,
-    batch_wait: Duration,
+    pub batch_max: usize,
+    pub batch_wait: Duration,
     status_probe_max_age: Duration,
     last_probe: Option<tokio::time::Instant>,
 }
-impl Preparation {
-    async fn next(&mut self, queue: &mut mpsc::Receiver<Message>) -> Result<Option<Message>> {
+impl<W: Work> Preparation<W> {
+    pub async fn next(&mut self, queue: &mut mpsc::Receiver<W>) -> Result<Option<W>> {
         anyhow::ensure!(!*self.halted.borrow(), "publication stopped");
+        if *self.shutdown.borrow() && !self.draining {
+            self.draining = true;
+            queue.close();
+        }
         loop {
             tokio::select! {
                 biased;
@@ -346,13 +416,60 @@ impl Preparation {
             }
         }
     }
-    async fn refreshed(&mut self, before_write: bool) -> Result<timeline::Basin> {
-        let (reply, complete) = oneshot::channel();
+    /// Fill a batch from the queue, and return the message that ended it, if any.
+    pub async fn collect(
+        &mut self,
+        queue: &mut mpsc::Receiver<W>,
+        first: W,
+    ) -> Result<(Vec<W>, Option<W>)> {
+        let mut total = first.batched().unwrap_or(0);
+        let mut batch = vec![first];
+        let deadline = tokio::time::Instant::now() + self.batch_wait;
+        while batch.len() < self.batch_max {
+            anyhow::ensure!(!*self.halted.borrow(), "publication stopped");
+            let message = match queue.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::error::TryRecvError::Disconnected) => None,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    tokio::time::timeout_at(deadline, self.next(queue))
+                        .await
+                        .unwrap_or(Ok(None))?
+                }
+            };
+            let Some(message) = message else { break };
+            progress!(self.bucket, |p| p.taken += 1);
+            match message.batched() {
+                Some(size) if total + size <= MAX_BODY => {
+                    total += size;
+                    batch.push(message);
+                }
+                _ => return Ok((batch, Some(message))),
+            }
+        }
+        Ok((batch, None))
+    }
+    /// Wait for a place in the pipeline.
+    pub async fn slot(&self) -> Result<OwnedSemaphorePermit> {
+        self.batches
+            .clone()
+            .acquire_owned()
+            .await
+            .context("publication stopped")
+    }
+    pub async fn send(&mut self, publication: Publication<W::Reply>) -> Result<()> {
+        anyhow::ensure!(!*self.halted.borrow(), "publication stopped");
         self.output
-            .send(Publication::Barrier(reply))
+            .send(publication)
             .await
             .map_err(|_| anyhow::anyhow!("publication stopped"))?;
         progress!(self.bucket, |p| p.sent += 1);
+        Ok(())
+    }
+    /// The published state, which nothing prepared is ahead of. Unless a recent
+    /// probe will do, it includes what other servers had published by now.
+    pub async fn refreshed(&mut self, before_write: bool) -> Result<timeline::State> {
+        let (reply, complete) = oneshot::channel();
+        self.send(Publication::Barrier(reply)).await?;
         let prefix = complete.await.context("publication barrier stopped")??;
         let mut basin = self
             .stager
@@ -372,30 +489,102 @@ impl Preparation {
         }
         let (reply, complete) = oneshot::channel();
         let snapshot = basin.snapshot()?;
-        self.output
-            .send(Publication::Refresh(basin.prefix(), snapshot, reply))
-            .await
-            .map_err(|_| anyhow::anyhow!("publication stopped"))?;
-        progress!(self.bucket, |p| p.sent += 1);
+        self.send(Publication::Refresh(basin.prefix(), snapshot, reply))
+            .await?;
         anyhow::ensure!(
             complete.await.context("publication refresh stopped")?? == basin.prefix(),
             "refresh acknowledgement mismatch"
         );
         Ok(basin)
     }
-    async fn write_stager(&mut self) -> Result<timeline::Stager> {
-        let settled = self
-            .stager
-            .as_ref()
-            .context("missing preparation state")?
-            .prefix()
-            == *self.published.borrow();
-        if settled {
+    /// Whether everything prepared is published.
+    pub fn settled(&self) -> Result<bool> {
+        let stager = self.stager.as_ref().context("missing preparation state")?;
+        Ok(stager.prefix() == *self.published.borrow())
+    }
+    pub async fn write_stager(&mut self) -> Result<timeline::Stager> {
+        if self.settled()? {
             let basin = self.refreshed(true).await?;
             self.stager = Some(basin.into_stager());
         }
         self.stager.take().context("missing preparation state")
     }
+    /// Answer once everything prepared so far is published.
+    pub async fn barrier(&mut self, reply: oneshot::Sender<Result<()>>) -> Result<()> {
+        let (barrier, complete) = oneshot::channel();
+        self.output
+            .send(Publication::Barrier(barrier))
+            .await
+            .map_err(|_| anyhow::anyhow!("publication stopped"))?;
+        let result = complete
+            .await
+            .context("backup barrier stopped")
+            .and_then(|r| r)
+            .map(|_| ());
+        let _ = reply.send(result);
+        Ok(())
+    }
+    /// Publish a KernelSpace operation in an event of its own.
+    pub async fn kernel(&mut self, request: basinsync::kernel::Request) -> Result<()> {
+        #[cfg(test)]
+        let backup = matches!(
+            request.operation,
+            basinsync::kernel::Operation::Commit { .. }
+        );
+        let permit = self
+            .batches
+            .clone()
+            .acquire_owned()
+            .await
+            .context("publication stopped")?;
+        let mut stager = self.write_stager().await?;
+        let operation = self.bucket.reservoir.operation("kernel", "jet_kernel");
+        #[cfg(test)]
+        let name = self.bucket.name();
+        let (stager, batch) = tokio::task::spawn_blocking(move || {
+            let mut trace = obs::BatchTrace::new(operation);
+            trace.span.follows_from(request.span.id());
+            let _entered = trace.span.clone().entered();
+            match stager.prepare_kernel(request.operation) {
+                Ok((prepared, viewpoint)) => {
+                    trace.prepared(stager.prefix().milestone());
+                    let batch = Batch {
+                        trace,
+                        prefix: stager.prefix(),
+                        prepared: Some(prepared),
+                        replies: vec![W::Reply::kernel(request.reply, viewpoint)],
+                        _permit: permit,
+                    };
+                    Ok((stager, Some(batch)))
+                }
+                Err(error) => {
+                    trace.finish(false);
+                    #[cfg(test)]
+                    progress::update(&name, |p| p.answered += 1);
+                    let _ = request.reply.send(Err(error));
+                    anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
+                    Ok((stager, None))
+                }
+            }
+        })
+        .await
+        .context("kernel preparation panicked")??;
+        self.stager = Some(stager);
+        if let Some(batch) = batch {
+            #[cfg(test)]
+            if backup {
+                progress::update(&self.bucket.name(), |p| p.batches.push(None));
+            }
+            self.output
+                .send(Publication::Batch(batch))
+                .await
+                .map_err(|_| anyhow::anyhow!("publication stopped"))?;
+            progress!(self.bucket, |p| p.sent += 1);
+        }
+        Ok(())
+    }
+}
+impl Preparation<Message> {
     async fn run(&mut self, queue: &mut mpsc::Receiver<Message>) -> Result<()> {
         let mut pending = None;
         loop {
@@ -428,80 +617,18 @@ impl Preparation {
             };
             async {
                 match message {
-                    Message::BackupBarrier(reply) => {
-                        let (barrier, complete) = oneshot::channel();
-                        self.output
-                            .send(Publication::Barrier(barrier))
-                            .await
-                            .map_err(|_| anyhow::anyhow!("publication stopped"))?;
-                        let result = complete
-                            .await
-                            .context("backup barrier stopped")
-                            .and_then(|r| r)
-                            .map(|_| ());
-                        let _ = reply.send(result);
-                    }
-                    Message::Kernel(request) => {
-                        #[cfg(test)]
-                        let backup = matches!(
-                            request.operation,
-                            basinsync::kernel::Operation::Commit { .. }
-                        );
-                        let permit = self
-                            .batches
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .context("publication stopped")?;
-                        let mut stager = self.write_stager().await?;
-                        #[cfg(test)]
-                        let name = self.bucket.name();
-                        let (stager, batch) = tokio::task::spawn_blocking(move || {
-                            let mut trace = obs::BatchTrace::new("kernel");
-                            trace.span.follows_from(request.span.id());
-                            let _entered = trace.span.clone().entered();
-                            match stager.prepare_kernel(request.operation) {
-                                Ok((prepared, viewpoint)) => {
-                                    trace.prepared(stager.prefix().milestone());
-                                    let batch = Batch {
-                                        trace,
-                                        prefix: stager.prefix(),
-                                        prepared: Some(prepared),
-                                        replies: vec![Reply::Kernel {
-                                            channel: request.reply,
-                                            viewpoint,
-                                        }],
-                                        _permit: permit,
-                                    };
-                                    Ok((stager, Some(batch)))
-                                }
-                                Err(error) => {
-                                    trace.finish(false);
-                                    #[cfg(test)]
-                                    progress::update(&name, |p| p.answered += 1);
-                                    let _ = request.reply.send(Err(error));
-                                    anyhow::ensure!(
-                                        !stager.poisoned(),
-                                        "database group restoration failed"
-                                    );
-                                    Ok((stager, None))
-                                }
+                    Message::BackupBarrier(reply) => self.barrier(reply).await?,
+                    Message::Kernel(request) => self.kernel(request).await?,
+                    Message::Revisions { flows, reply } => {
+                        let basin = self.refreshed(true).await?;
+                        let mut revisions = BTreeMap::new();
+                        for flow in flows {
+                            if let Some(revision) = basin.flow_revision(&flow)? {
+                                revisions.insert(flow, revision);
                             }
-                        })
-                        .await
-                        .context("kernel preparation panicked")??;
-                        self.stager = Some(stager);
-                        if let Some(batch) = batch {
-                            #[cfg(test)]
-                            if backup {
-                                progress::update(&self.bucket.name(), |p| p.batches.push(None));
-                            }
-                            self.output
-                                .send(Publication::Batch(batch))
-                                .await
-                                .map_err(|_| anyhow::anyhow!("publication stopped"))?;
-                            progress!(self.bucket, |p| p.sent += 1);
                         }
+                        self.stager = Some(basin.into_stager());
+                        let _ = reply.send(revisions);
                     }
                     Message::InspectCommit { mut request, reply } => {
                         let mut stager = self.write_stager().await?;
@@ -515,12 +642,7 @@ impl Preparation {
                         let _ = reply.send(Ok(request));
                     }
                     Message::Promote { command, reply } => {
-                        let permit = self
-                            .batches
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .context("publication stopped")?;
+                        let permit = self.slot().await?;
                         let mut stager = self.write_stager().await?;
                         let (stager, batch) = tokio::task::spawn_blocking(move || {
                             let trace = obs::BatchTrace::new("promotion");
@@ -548,12 +670,7 @@ impl Preparation {
                         let _ = reply.send(Ok(request));
                     }
                     Message::Cleanup { command, reply } => {
-                        let permit = self
-                            .batches
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .context("publication stopped")?;
+                        let permit = self.slot().await?;
                         let mut stager = self.write_stager().await?;
                         let (stager, batch) = tokio::task::spawn_blocking(move || {
                             let trace = obs::BatchTrace::new("cleanup");
@@ -570,12 +687,7 @@ impl Preparation {
                             .map_err(|_| anyhow::anyhow!("publication stopped"))?;
                     }
                     Message::Reserve(reservation) => {
-                        let permit = self
-                            .batches
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .context("publication stopped")?;
+                        let permit = self.slot().await?;
                         let stager = self.write_stager().await?;
                         let (stager, batch) = tokio::task::spawn_blocking(move || {
                             prepare_reservation(stager, reservation, permit)
@@ -601,7 +713,10 @@ impl Preparation {
                                 let mut milestone = basin.milestone.clone();
                                 while milestone > 0u8.into() {
                                     let bytes = basinsync::object_read::if_present(&self.bucket)?
-                                        .get_retrying(timeline::key(&milestone)?)
+                                        .get_retrying(timeline::key(
+                                            self.bucket.reservoir,
+                                            &milestone,
+                                        )?)
                                         .await?;
                                     anyhow::ensure!(
                                         bytes.status_code() == 200,
@@ -649,7 +764,7 @@ impl Preparation {
                                 Some(
                                     basinsync::range_get::presign(
                                         &self.bucket,
-                                        &timeline::key(&location.upstream)?,
+                                        &timeline::key(self.bucket.reservoir, &location.upstream)?,
                                         location.offset,
                                         location.length,
                                     )
@@ -670,44 +785,19 @@ impl Preparation {
                     }
                     Message::Commit(first) => {
                         progress!(self.bucket, |p| p.preparer = progress::Phase::Slot);
-                        let permit = self
-                            .batches
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .context("publication stopped")?;
+                        let permit = self.slot().await?;
                         progress!(self.bucket, |p| p.preparer = progress::Phase::Working);
                         #[cfg(test)]
                         progress::close(&self.bucket.name(), self.halted.clone()).await;
-                        let mut size = first.size();
-                        let mut batch = vec![first];
-                        let deadline = tokio::time::Instant::now() + self.batch_wait;
-                        while batch.len() < self.batch_max {
-                            anyhow::ensure!(!*self.halted.borrow(), "publication stopped");
-                            let message = match queue.try_recv() {
-                                Ok(message) => Some(message),
-                                Err(mpsc::error::TryRecvError::Disconnected) => None,
-                                Err(mpsc::error::TryRecvError::Empty) => {
-                                    tokio::time::timeout_at(deadline, self.next(queue))
-                                        .await
-                                        .unwrap_or(Ok(None))?
-                                }
-                            };
-                            if message.is_some() {
-                                progress!(self.bucket, |p| p.taken += 1);
-                            }
-                            match message {
-                                Some(Message::Commit(c)) if size + c.size() <= MAX_BODY => {
-                                    size += c.size();
-                                    batch.push(c);
-                                }
-                                Some(message) => {
-                                    pending = Some(message);
-                                    break;
-                                }
-                                None => break,
-                            }
-                        }
+                        let batch;
+                        (batch, pending) = self.collect(queue, Message::Commit(first)).await?;
+                        let batch: Vec<_> = batch
+                            .into_iter()
+                            .filter_map(|message| match message {
+                                Message::Commit(commit) => Some(commit),
+                                _ => None,
+                            })
+                            .collect();
                         progress!(self.bucket, |p| p.batches.push(Some(
                             batch
                                 .iter()
@@ -742,7 +832,7 @@ fn maintenance_batch(
     reply: oneshot::Sender<Result<()>>,
     permit: OwnedSemaphorePermit,
     mut trace: obs::BatchTrace,
-) -> Result<(timeline::Stager, Batch)> {
+) -> Result<(timeline::Stager, Batch<Reply>)> {
     if result.is_err() {
         trace.preparation_failed();
     }
@@ -769,7 +859,7 @@ fn prepare(
     mut stager: timeline::Stager,
     mut requests: Vec<QueuedCommit>,
     permit: OwnedSemaphorePermit,
-) -> Result<(timeline::Stager, Batch)> {
+) -> Result<(timeline::Stager, Batch<Reply>)> {
     let mut trace = obs::BatchTrace::new("commit");
     let _entered = trace.span.clone().entered();
     for request in &mut requests {
@@ -863,7 +953,7 @@ fn prepare_reservation(
     mut stager: timeline::Stager,
     mut reservation: QueuedReservation,
     permit: OwnedSemaphorePermit,
-) -> Result<(timeline::Stager, Batch)> {
+) -> Result<(timeline::Stager, Batch<Reply>)> {
     let mut trace = obs::BatchTrace::new("reserve");
     let _entered = trace.span.clone().entered();
     reservation.trace.assigned(&trace);
@@ -923,71 +1013,109 @@ fn prepare_reservation(
     ))
 }
 
-impl Worker {
+impl Work for Message {
+    type Reply = Reply;
+    type Context = ();
+    fn kernel(request: basinsync::kernel::Request) -> Self {
+        Self::Kernel(request)
+    }
+    fn barrier(reply: oneshot::Sender<Result<()>>) -> Self {
+        Self::BackupBarrier(reply)
+    }
+    fn batched(&self) -> Option<usize> {
+        match self {
+            Self::Commit(commit) => Some(commit.size()),
+            _ => None,
+        }
+    }
+    fn reject(self, prefix: &timeline::Prefix) {
+        Message::reject(self, prefix)
+    }
+    async fn prepare(
+        preparation: &mut Preparation<Self>,
+        queue: &mut mpsc::Receiver<Self>,
+    ) -> Result<()> {
+        preparation.run(queue).await
+    }
+    fn upkeep(
+        bucket: Site,
+        snapshots: watch::Receiver<Option<timeline::Snapshot>>,
+        queue: mpsc::Sender<Self>,
+        config: CleanupConfig,
+        halted: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        (!config.interval.is_zero()).then(|| {
+            tokio::spawn(cleanup_loop(
+                bucket, snapshots, queue, config, halted, shutdown,
+            ))
+        })
+    }
+}
+
+impl<W: Work> Worker<W> {
     pub(super) async fn run(
         mut self,
-        mut queue: mpsc::Receiver<Message>,
+        mut queue: mpsc::Receiver<W>,
         published: watch::Sender<timeline::Prefix>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         self.state.enable_vfs()?;
         let (orders, events) = mpsc::channel(2);
-        let analogue_enabled = !self.analogue.max_age.is_zero();
+        let analogue_enabled = !self.settings.analogue.max_age.is_zero();
         let coverage = basinsync::analogue::Coverage::default();
         let analogue_job = analogue_enabled.then(|| {
             tokio::spawn(basinsync::analogue::run(
                 self.bucket.clone(),
                 published.subscribe(),
-                self.analogue.clone(),
+                self.settings.analogue.clone(),
                 events,
                 coverage.clone(),
             ))
         });
-        let (targets, snapshots) = watch::channel(self.state.snapshot()?);
+        let targets = self.snapshots;
+        targets.send_replace(self.state.snapshot()?);
+        let snapshots = targets.subscribe();
         let (kernel_queue, mut kernel_requests) = mpsc::channel::<basinsync::kernel::Request>(2);
         let maintenance = self.maintenance.clone();
         #[cfg(test)]
         let name = self.bucket.name();
+        let kernel_prefix = published.subscribe();
         let kernel_bridge = tokio::spawn(async move {
             while let Some(request) = kernel_requests.recv().await {
                 #[cfg(test)]
                 progress::update(&name, |p| p.kernel += 1);
-                if let Err(error) = maintenance.send(Message::Kernel(request)).await
-                    && let Message::Kernel(request) = error.0
-                {
-                    let _ = request
-                        .reply
-                        .send(Err(anyhow::anyhow!("request handler closed")));
+                if let Err(error) = maintenance.send(W::kernel(request)).await {
+                    error.0.reject(&kernel_prefix.borrow());
                 }
             }
         });
         let (backup_stop, backup_shutdown) = watch::channel(false);
-        let backup_on_shutdown = self.backup_on_shutdown;
-        let backup_job = if !self.backup_interval.is_zero() || backup_on_shutdown {
+        let backup_on_shutdown = self.settings.backup_on_shutdown;
+        let backup_job = if !self.settings.backup_interval.is_zero() || backup_on_shutdown {
             Some(tokio::spawn(basinsync::backup::run(
                 self.bucket.clone(),
                 snapshots.clone(),
                 basinsync::backup::Cadence {
-                    interval: self.backup_interval,
-                    bytes: self.backup_bytes.clone(),
-                    gets: self.backup_gets.clone(),
+                    interval: self.settings.backup_interval,
+                    bytes: self.settings.backup_bytes.clone(),
+                    gets: self.settings.backup_gets.clone(),
                     coverage,
                 },
                 kernel_queue,
                 backup_shutdown,
                 backup_on_shutdown,
                 basinsync::kernel::promotion::Limits {
-                    tasks: self.cleanup.tasks,
-                    nodes: self.cleanup.marking,
-                    concurrency: self.cleanup.concurrency,
+                    tasks: self.settings.cleanup.tasks,
+                    nodes: self.settings.cleanup.marking,
+                    concurrency: self.settings.cleanup.concurrency,
                 },
+                self.settings.analogue.target_bytes,
             )))
         } else {
             drop(kernel_queue);
             None
         };
-        let telemetry_snapshots = snapshots.clone();
-        let snapshots = (!self.cleanup.interval.is_zero()).then_some(snapshots);
         let backups = Some(targets);
         let (output, receiver) = mpsc::channel(PIPELINE_BATCHES - 1);
         let published_rx = published.subscribe();
@@ -995,7 +1123,8 @@ impl Worker {
         #[cfg(test)]
         progress::update(&self.bucket.name(), |p| p.halted = Some(halted.clone()));
         let telemetry = tokio::spawn(obs::sample_loop(
-            telemetry_snapshots,
+            self.bucket.reservoir,
+            snapshots.clone(),
             shutdown.clone(),
             halted.clone(),
         ));
@@ -1024,16 +1153,14 @@ impl Worker {
             analogue_enabled.then_some(orders),
         ));
         let coordination_queue = self.maintenance.clone();
-        let cleanup_job = snapshots.map(|snapshots| {
-            tokio::spawn(cleanup_loop(
-                self.bucket.clone(),
-                snapshots,
-                self.maintenance,
-                self.cleanup,
-                halted.clone(),
-                shutdown.clone(),
-            ))
-        });
+        let cleanup_job = W::upkeep(
+            self.bucket.clone(),
+            snapshots,
+            self.maintenance,
+            self.settings.cleanup,
+            halted.clone(),
+            shutdown.clone(),
+        );
         let (drain, preparation_shutdown) = watch::channel(false);
         let mut external_shutdown = shutdown.clone();
         let mut failed = halted.clone();
@@ -1044,11 +1171,7 @@ impl Worker {
             }
             if backup_on_shutdown && backup_job.is_some() && !*failed.borrow() {
                 let (reply, complete) = oneshot::channel();
-                if maintenance
-                    .send(Message::BackupBarrier(reply))
-                    .await
-                    .is_ok()
-                {
+                if maintenance.send(W::barrier(reply)).await.is_ok() {
                     let _ = complete.await;
                 }
             }
@@ -1061,21 +1184,22 @@ impl Worker {
             drain.send_replace(true);
             backup
         });
-        let mut preparation = Preparation {
+        let mut preparation = Preparation::<W> {
             bucket: self.bucket,
             stager: Some(self.state.into_stager()),
+            context: self.context,
             output,
             published: published_rx,
             halted,
             shutdown: preparation_shutdown,
             draining: false,
             batches,
-            batch_max: self.batch_max,
-            batch_wait: self.batch_wait,
-            status_probe_max_age: self.status_probe_max_age,
+            batch_max: self.settings.batch_max,
+            batch_wait: self.settings.batch_wait,
+            status_probe_max_age: self.settings.status_probe_max_age,
             last_probe: None,
         };
-        let result = preparation.run(&mut queue).await;
+        let result = W::prepare(&mut preparation, &mut queue).await;
         if let Err(error) = &result {
             tracing::error!(%error, "preparation stopped");
             stop.stop();
@@ -1115,6 +1239,7 @@ impl Worker {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct CleanupConfig {
     pub interval: Duration,
     pub tasks: usize,
@@ -1139,7 +1264,7 @@ async fn promote_maintenance(
     complete.await.context("promotion publication stopped")?
 }
 async fn cleanup_loop(
-    bucket: Box<Bucket>,
+    bucket: Site,
     snapshots: watch::Receiver<Option<timeline::Snapshot>>,
     queue: mpsc::Sender<Message>,
     config: CleanupConfig,

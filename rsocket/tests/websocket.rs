@@ -1,14 +1,20 @@
 //! The interactions end to end over real WebSockets.
-use basinsync_rsocket::connection::Limits;
+use basinsync_rsocket::connection::{Connection, Event, Limits};
+use basinsync_rsocket::frame::Interaction;
+use basinsync_rsocket::memory::{Memory, SMALL};
 use basinsync_rsocket::socket::{RSocket, Receiver, Responder, Sender, connect as connect_over};
-use basinsync_rsocket::{Error, Failure, Payload, Setup, code, websocket};
+use basinsync_rsocket::websocket::{self, Policy};
+use basinsync_rsocket::{Error, Failure, Payload, Setup, code};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 type Result<T = (), E = anyhow::Error> = std::result::Result<T, E>;
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -358,6 +364,203 @@ async fn text_messages_are_refused() -> Result {
         let (mut raw, _) = tokio_tungstenite::connect_async(url).await?;
         raw.send(Message::text("hello")).await?;
         assert!(matches!(server.await?, Err(Error::Closed(_))));
+        Ok(())
+    })
+    .await
+}
+
+/// Keeps every payload it gets until the gate opens, granting all it can.
+struct Hoarder(watch::Receiver<bool>);
+impl Responder for Hoarder {
+    async fn request_response(&self, request: Payload) -> Result<Option<Payload>, Failure> {
+        Ok(Some(Payload::new(request.data.len().to_string())))
+    }
+    async fn request_channel(&self, mut input: Receiver, _: &mut Sender) -> Result<(), Failure> {
+        let _ = input.grant(1000);
+        let mut kept = vec![];
+        let mut gate = self.0.clone();
+        loop {
+            tokio::select! {
+                payload = input.recv() => match payload {
+                    Some(payload) => kept.push(payload),
+                    None => return Ok(()),
+                },
+                _ = gate.wait_for(|open| *open), if !kept.is_empty() => kept.clear(),
+            }
+        }
+    }
+}
+
+/// Serve every connection under one policy.
+async fn public(policy: Policy, gate: watch::Receiver<bool>) -> Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (policy, app) = (policy.clone(), Hoarder(gate.clone()));
+            tokio::spawn(async move {
+                websocket::serve_public(stream, &policy, async |_, _| Ok(app)).await
+            });
+        }
+    });
+    Ok(url)
+}
+
+fn policy(memory: &Memory) -> Policy {
+    Policy {
+        limits: Limits::default(),
+        memory: memory.clone(),
+        origins: ["https://app.example".into()].into(),
+    }
+}
+
+/// Credit bounds how many payloads a peer sends, not how long they are. The rest
+/// wait with the peer.
+#[tokio::test]
+async fn a_full_server_stops_reading() -> Result {
+    within(async {
+        const PAYLOAD: usize = 100_000;
+        const COUNT: usize = 100;
+        let memory = Memory::new(10 * PAYLOAD, 4);
+        let (open, gate) = watch::channel(false);
+        let url = public(policy(&memory), gate).await?;
+        let mut channels = vec![];
+        for _ in 0..2 {
+            let socket = connect(&url).await?;
+            let (mut output, input) = socket.request_channel(Payload::default(), 1)?;
+            let sending = tokio::spawn(async move {
+                for _ in 0..COUNT {
+                    output.send(Payload::new(vec![0; PAYLOAD])).await?;
+                }
+                output.complete().await
+            });
+            channels.push((socket, sending, input));
+        }
+        while memory.held() < 10 * PAYLOAD {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut most = 0;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            most = most.max(memory.held());
+        }
+        assert!(most < 13 * PAYLOAD, "held {most} bytes");
+        open.send_replace(true);
+        for (_, sending, input) in channels {
+            sending.await??;
+            assert_eq!(all(input).await?, []);
+        }
+        while memory.held() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A client that sends one long request in pieces.
+struct Slow {
+    connection: Connection,
+    socket: WebSocketStream<TcpStream>,
+    rest: Bytes,
+}
+impl Slow {
+    async fn start(url: &str, lifetime: u32, length: usize, now: usize) -> Result<Self> {
+        let stream = TcpStream::connect(url.trim_start_matches("ws://")).await?;
+        let (mut socket, _) = tokio_tungstenite::client_async(url, stream).await?;
+        let setup = Setup {
+            lifetime,
+            ..Setup::default()
+        };
+        let mut connection = Connection::client(&setup, Limits::default())?;
+        let request = Payload::new(vec![0; length]);
+        connection.request(Interaction::Response, 0, &request, false)?;
+        let setup = connection.poll_frame().unwrap();
+        socket.send(Message::Binary(setup)).await?;
+        // A client's message, with a mask that changes nothing.
+        let request = connection.poll_frame().unwrap();
+        let mut rest = vec![0x82, 0xff];
+        rest.extend((request.len() as u64).to_be_bytes());
+        rest.extend([0; 4]);
+        rest.extend(request);
+        let mut slow = Self {
+            connection,
+            socket,
+            rest: rest.into(),
+        };
+        slow.write(now).await?;
+        Ok(slow)
+    }
+    async fn write(&mut self, length: usize) -> Result {
+        let bytes = self.rest.split_to(length.min(self.rest.len()));
+        self.socket.get_mut().write_all(&bytes).await?;
+        Ok(())
+    }
+    async fn answer(&mut self) -> Result<String> {
+        loop {
+            match self.connection.poll_event() {
+                Some(Event::Payload { payload, .. }) => return Ok(text(&payload)),
+                Some(Event::Closed(error)) => anyhow::bail!("closed: {error:?}"),
+                Some(_) => {}
+                None => {
+                    let message = self.socket.next().await.unwrap()?;
+                    self.connection.receive(&message.into_data());
+                }
+            }
+        }
+    }
+}
+
+/// Peers that only begin long messages cannot make the server hold many of them,
+/// nor keep it from short ones. One that waits its turn is not silent.
+#[tokio::test]
+async fn long_messages_take_turns() -> Result {
+    within(async {
+        const LENGTH: usize = 8 * SMALL;
+        let memory = Memory::new(1 << 30, 1);
+        let (_open, gate) = watch::channel(false);
+        let url = public(policy(&memory), gate).await?;
+        let mut first = Slow::start(&url, 60_000, LENGTH, LENGTH / 2).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut second = Slow::start(&url, 200, LENGTH, usize::MAX).await?;
+        let early = timeout(Duration::from_millis(1000), second.answer()).await;
+        assert!(early.is_err(), "answered out of turn: {early:?}");
+        let short = connect(&url).await?;
+        let answer = short.request_response(Payload::new("short")).await?;
+        assert_eq!(answer, Some(Payload::new("5")));
+        first.write(usize::MAX).await?;
+        assert_eq!(first.answer().await?, LENGTH.to_string());
+        assert_eq!(second.answer().await?, LENGTH.to_string());
+        Ok(())
+    })
+    .await
+}
+
+/// A browser says which page connects, and only listed ones may.
+#[tokio::test]
+async fn unlisted_pages_are_refused() -> Result {
+    within(async {
+        let (_open, gate) = watch::channel(false);
+        let url = public(policy(&Memory::new(1 << 20, 1)), gate).await?;
+        for (origins, admitted) in [
+            (&[][..], true),
+            (&["https://app.example"], true),
+            (&["https://app.example.evil"], false),
+            (&["null"], false),
+            (&["https://app.example", "https://evil.example"], false),
+        ] {
+            let mut request = url.as_str().into_client_request()?;
+            for origin in origins {
+                request.headers_mut().append("origin", origin.parse()?);
+            }
+            match tokio_tungstenite::connect_async(request).await {
+                Ok(_) => assert!(admitted, "{origins:?} may connect"),
+                Err(WsError::Http(refusal)) => {
+                    assert_eq!((refusal.status().as_u16(), admitted), (403, false));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok(())
     })
     .await

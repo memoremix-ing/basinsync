@@ -64,6 +64,12 @@ pub struct Content<'a> {
     pub metadata: Option<&'a [u8]>,
     pub data: &'a [u8],
 }
+impl Content<'_> {
+    /// The bytes of its payload, without what frames them.
+    pub(crate) fn size(&self) -> usize {
+        self.metadata.map_or(0, <[u8]>::len) + self.data.len()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupFrame<'a> {

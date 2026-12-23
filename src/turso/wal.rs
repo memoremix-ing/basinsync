@@ -376,10 +376,11 @@ impl Writer {
         conn.set_portable_logical_changes_enabled(true);
         conn.execute("BEGIN CONCURRENT")?;
         let milestone = base + 1u8;
+        let owner = super::owner(conn)?.name();
         let result = (|| {
             change(conn)?;
             conn.execute(format!(
-                "UPDATE basin SET milestone='{milestone}' WHERE id=1"
+                "UPDATE {owner} SET milestone='{milestone}' WHERE id=1"
             ))?;
             conn.execute("COMMIT")?;
             Ok(())

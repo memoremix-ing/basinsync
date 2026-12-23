@@ -10,6 +10,7 @@
 [envbuf]: <glossary/envbuf.md>
 [flow]: <glossary/flow.md>
 [heap]: <glossary/heap.md>
+[jet]: <glossary/jet.md>
 [kernelspace]: <glossary/kernelspace.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
@@ -28,7 +29,7 @@
 
 # Object keys
 
-All implemented S3 key patterns, relative to the configured bucket:
+All S3 key patterns, relative to the configured bucket:
 
 | Object | Key |
 | --- | --- |
@@ -36,10 +37,17 @@ All implemented S3 key patterns, relative to the configured bucket:
 | *Basin*[~][basin] *Analogue*[~][analogue] *BulkOrder*[~][bulk-order] | `kernelspace/basin/analogue/${lex(~lowest)}/${lex(~highest)}/v0/${bulkmanifest_start}/${coordinate}` |
 | *Basin*[~][basin] backup *CommitMarker*[~][commit-marker] | `kernelspace/basin/epilogue/${lex(~viewpoint)}` |
 | *Basin*[~][basin] *PromotionSign*[~][promotion-sign] | `kernelspace/basin/epilogue/${lex(viewpoint)}` |
+| *Basin*[~][basin] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `kernelspace/basin/heap/young/${node_id}/${node_revision}` |
+| *Basin*[~][basin] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `kernelspace/basin/heap/old/${node_id}/${node_revision}` |
+| *Jet*[~][jet] *DeltaEvent*[~][delta-event] | `kernelspace/jet/timeline/${lex(~milestone)}` |
+| *Jet*[~][jet] *Analogue*[~][analogue] *BulkOrder*[~][bulk-order] | `kernelspace/jet/analogue/${lex(~lowest)}/${lex(~highest)}/v0/${bulkmanifest_start}/${coordinate}` |
+| *Jet*[~][jet] backup *CommitMarker*[~][commit-marker] | `kernelspace/jet/epilogue/${lex(~viewpoint)}` |
+| *Jet*[~][jet] *PromotionSign*[~][promotion-sign] | `kernelspace/jet/epilogue/${lex(viewpoint)}` |
+| *Jet*[~][jet] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `kernelspace/jet/heap/young/${node_id}/${node_revision}` |
+| *Jet*[~][jet] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `kernelspace/jet/heap/old/${node_id}/${node_revision}` |
 | *Flow*[~][flow] *CommitMarker*[~][commit-marker] | `userspace/flows/${flow}/${flow_revision}/epilogue/${lex(~viewpoint)}` |
 | *Flow*[~][flow] *PromotionSign*[~][promotion-sign] | `userspace/flows/${flow}/${flow_revision}/epilogue/${lex(viewpoint)}` |
-| *KernelSpace*[~][kernelspace] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `kernelspace/basin/heap/young/${node_id}/${node_revision}` |
-| *KernelSpace*[~][kernelspace] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `kernelspace/basin/heap/old/${node_id}/${node_revision}` |
+| *Flow*[~][flow] *Analogue*[~][analogue] *BulkOrder*[~][bulk-order] | `userspace/flows/${flow}/${flow_revision}/analogue/${lex(~lowest)}/${lex(~highest)}/v0/${bulkmanifest_start}/${coordinate}` |
 | *UserSpace*[~][userspace] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `userspace/heap/young/${node_id}/${node_revision}` |
 | *UserSpace*[~][userspace] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `userspace/heap/old/${node_id}/${node_revision}` |
 
@@ -78,7 +86,8 @@ _a_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # staging area
 _m_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # CommitMarker
 ```
 
-For *KernelSpace*[~][kernelspace], replace `${flow}` with the internal owner `basin`.
+For *KernelSpace*[~][kernelspace], replace `${flow}` with the internal owner,
+`basin` or `jet`.
 
 An outgoing *node*[~][node] edge uses the parent's `node_id` as its
 *retainer*[~][retainer]. Require `retainer < node`; `_a_`/`_m_` precede `n-`,
