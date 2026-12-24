@@ -1,4 +1,5 @@
 [analogue]: <glossary/analogue.md>
+[auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
 [basin-timeline]: <basin-timeline.md>
@@ -102,7 +103,7 @@ in a `null` feed before then: it has no row, and is at *Milestone*[~][milestone]
 
 Clients open an *RSocket*[~][rsocket] channel and send one deltaflow tuple
 per payload, as a bare *FlexBuffers*[~][flexbuffers] message in its data. Ignore
-payload metadata and SETUP's MIME types. A channel keeps requests in order even when large
+payload metadata, and SETUP's too unless it is an *API key*[~][auth-protocol]. A channel keeps requests in order even when large
 ones are fragmented, and its credit is the server's admission limit: grant only
 what admission can hold. Separate channels are independent. However much credit is
 out, hold at most about 512 MiB of all clients' requests: past that, stop reading
@@ -134,6 +135,7 @@ flow-latest = { milestone: positive-lexidecimal, update: bstr }
 | `code` | Meaning |
 | --- | --- |
 | `malformed` | The request breaks a rule above |
+| `unauthenticated`, `forbidden` | *Authorization*[~][auth-protocol] refuses it |
 | `flow_not_found` | The *Basin*[~][basin] has no such *Flow*[~][flow] |
 | `conflict` | A *Flow's*[~][flow] latest *Milestone*[~][milestone] or *update id*[~][update-id] differs; `latest` gives them |
 | `internal` | The transaction failed to prepare |
@@ -143,8 +145,8 @@ A failed request leaves its channel open, except `stopped`. `timelines.jet.miles
 is the *Milestone*[~][milestone] a success was *published*[~][publication] at, or
 otherwise the *Jet's*[~][jet] known *published*[~][publication] one.
 
-As for a commit, answer a success or conflict only once the prefix it was decided
-against, including its own event, is *published*[~][publication]. Either also means
+As for a commit, answer a success, conflict, or refusal only once the prefix it was decided
+against, including its own event, is *published*[~][publication]. Each also means
 that no server had *published*[~][publication] past that prefix when the request
 arrived. Creating the batch's event proves it, but a batch that journals nothing,
 such as `null` feeds alone, has no event. Decide one only once everything before

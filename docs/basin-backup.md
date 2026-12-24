@@ -1,3 +1,4 @@
+[auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [commit-marker]: <glossary/commit-marker.md>
 [conditional-write]: <glossary/conditional-write.md>
@@ -45,7 +46,7 @@ type BasinRoot = {
   coordinate: Decimal;     // exclusive coordinate
   crc32c: HexCrc32c;       // cumulative CRC32C
   parent: Hex384;          // event SHA-384 at M
-  databases: Record<"default.turso" | "kernel.turso", BackupNode>;
+  databases: Record<"default.turso" | "kernel.turso", BackupNode> & { "auth.turso"?: BackupNode };
 };
 type BackupNode = { id: string; revision: string; length: number; sha384: Hex384 };
 ```
@@ -57,7 +58,10 @@ basin-root = {
   coordinate: decimal,     ; exclusive coordinate
   crc32c: hex-crc32c,      ; cumulative CRC32C
   parent: hex384,          ; event SHA-384 at M
-  databases: { "default.turso": backup-node, "kernel.turso": backup-node },
+  databases: {
+    "default.turso": backup-node, "kernel.turso": backup-node,
+    ? "auth.turso": backup-node,  ; once it exists
+  },
 }
 backup-node = { id: tstr, revision: tstr, length: uint, sha384: hex384 }
 ```
@@ -65,19 +69,19 @@ backup-node = { id: tstr, revision: tstr, length: uint, sha384: hex384 }
 Shared definitions such as `command` and `decimal`, and TypeScript ones such as
 `Command` and `Decimal`, are in the *message schemas*[~][message-schemas].
 
-Both database images are height-zero *KernelSpace*[~][kernelspace] *nodes*[~][node]
-at the same prefix. Their bytes decide which objects the server keeps, so verify
-their checksums and recorded *Milestones*[~][milestone] before exposing either; when one
+The database images are height-zero *KernelSpace*[~][kernelspace] *nodes*[~][node]
+at the same prefix, though `auth.turso` may have *last changed*[~][auth-protocol]
+before it. Their bytes decide which objects the server keeps, so verify their checksums and recorded *Milestones*[~][milestone] before exposing any; when one
 generation's object does not match, use the other's. The root's *SHA-384*[~][sha384]
 decides, not the length. When both generations answered and an image still does not
-match, discard that pair and try the next older anchor, or the *Timeline*[~][timeline]
+match, discard that set and try the next older anchor, or the *Timeline*[~][timeline]
 alone once none is left: either recovers the same state while the events it needs
 remain, and otherwise the server refuses to start. An image found in one generation
 with the wrong bytes and absent from the other does not match. Never fall back after
 a read that failed, or for an image absent from both, which a concurrent promotion
 can make momentary: a reader can miss the old object before promotion's COPY lands, then the
 young one after its DELETE. Read the old generation, then the young, then the old
-again before calling an image absent. Restore both, then replay
+again before calling an image absent. Restore all, then replay
 from `M + 1`; the *marker's*[~][commit-marker] own reservation and commit events
 follow `M`. Fetch immutable revisions from either generation using the
 *object-key patterns*[~][object-keys].
@@ -118,7 +122,7 @@ accepted one's; a refused backup takes no
 *Basin's*[~][basin] *Epilogue*[~][epilogue] stays gapless.
 
 Queue *marking tasks*[~][marking-task] with `commitkernel`; retain them through
-*promotion*[~][node-promotion] of both database images and S3 confirmation of the
+*promotion*[~][node-promotion] of every database image and S3 confirmation of the
 *PromotionSign*[~][promotion-sign]. Preserve image checksums through COPY.
 A sign's `upstream` is the committing *Milestone*[~][milestone], which follows
 the root's covered prefix `M`.

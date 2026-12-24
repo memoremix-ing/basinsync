@@ -23,14 +23,13 @@ impl World {
             .replay
             .database
             .as_ref()
-            .map(|s| s.image.clone())
-            .or_else(|| edit.logical.base.as_ref().map(|b| b.0.clone()))
-            .unwrap();
-        let logical = State::ingest_logical(&base, &edit.logical)?;
+            .map(State::image)
+            .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
+        let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
         self.snapshot = prepared.snapshot();
         self.replay
             .apply_entry(prepared.milestone().clone(), prepared.bytes())?;
-        assert_eq!(self.db().image, logical.image);
+        assert_eq!(self.db().image()?, logical.image()?);
         Ok(())
     }
     fn db(&self) -> &State {
@@ -91,7 +90,7 @@ impl World {
             freed_at: cleanup::now()?,
             edge_limit: 1,
         };
-        let before = State::from_image(self.db().image.clone())?;
+        let before = State::from_image(&self.db().image()?)?;
         let prepared = self.writer.prepare_cleanup(command.clone())?;
         if let Some(prepared) = prepared {
             self.apply(prepared)?;

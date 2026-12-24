@@ -12,6 +12,7 @@
 [diy/0zg8/261119-observability]: <diy/0zg8/261119-observability/README.md>
 [diy/0zg8/261223-jet-deltaflow]: <diy/0zg8/261223-jet-deltaflow/README.md>
 [diy/0zg9/261223-iroh-followers]: <diy/0zg9/261223-iroh-followers/README.md>
+[diy/0zga/261223-api-keys]: <diy/0zga/261223-api-keys/README.md>
 [flow]: <glossary/flow.md>
 [follower]: <glossary/follower.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -63,6 +64,8 @@ Append events to *Flows*[~][flow] over those connections with
 
 Keep servers that lose a race serving as *followers*[~][follower] with
 *iroh followers*[~][diy/0zg9/261223-iroh-followers].
+
+Say who may do what with *API keys*[~][diy/0zga/261223-api-keys].
 
 Audit storage layouts in the *object-key reference*[~][object-keys], and stored
 messages against the *message schemas*[~][message-schemas].

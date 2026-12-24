@@ -30,22 +30,27 @@ fn is_event(held: &Held) -> bool {
     held.kind == Kind::PutNew
 }
 
-struct Server {
-    fake: Arc<Fake>,
-    name: String,
+pub(crate) struct Server {
+    pub(crate) fake: Arc<Fake>,
+    pub(crate) name: String,
     policy: Arc<Mutex<Policy>>,
+    /// The first administrator's key, if it has one.
+    pub(crate) admin: Option<&'static str>,
+    /// What its clients present.
+    pub(crate) key: Option<String>,
+    pub(crate) jet: bool,
     held: mpsc::UnboundedReceiver<Held>,
     /// Addresses to publish instead of its own.
-    advertise: Vec<String>,
+    pub(crate) advertise: Vec<String>,
     timeout: Duration,
-    settings: Settings,
+    pub(crate) settings: Settings,
     process: Option<Process>,
 }
-struct Process {
+pub(crate) struct Process {
     runtime: Runtime,
-    running: Running,
+    pub(crate) running: Running,
     presence: Presence,
-    jet: SocketAddr,
+    pub(crate) jet: SocketAddr,
 }
 
 impl Server {
@@ -67,6 +72,9 @@ impl Server {
             fake: fake.clone(),
             name,
             policy,
+            admin: None,
+            key: None,
+            jet: true,
             held,
             advertise: vec![],
             timeout: PATIENT,
@@ -74,13 +82,13 @@ impl Server {
             process: None,
         }
     }
-    fn when(&self, policy: impl FnMut(&Held) -> Action + Send + 'static) {
+    pub(crate) fn when(&self, policy: impl FnMut(&Held) -> Action + Send + 'static) {
         *self.policy.lock().unwrap() = Box::new(policy);
     }
-    fn serve(&self) {
+    pub(crate) fn serve(&self) {
         self.when(|_| Action::Serve);
     }
-    fn hold_events(&self) {
+    pub(crate) fn hold_events(&self) {
         self.when(|held| match is_event(held) {
             true => Action::Hold,
             false => Action::Serve,
@@ -90,12 +98,12 @@ impl Server {
     fn cut_off(&self) {
         self.when(|_| Action::Fail { store: false });
     }
-    async fn held(&mut self) -> Held {
+    pub(crate) async fn held(&mut self) -> Held {
         let held = timeout(PATIENCE, self.held.recv()).await;
         held.expect("no request to hold").unwrap()
     }
 
-    async fn start(&mut self) -> Result<()> {
+    pub(crate) async fn start(&mut self) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -107,6 +115,7 @@ impl Server {
             relay: None,
         };
         let (patience, settings) = (self.timeout, self.settings.clone());
+        let (gate, has_jet) = (basinsync::auth::Gate::new(self.admin)?, self.jet);
         let started = runtime.spawn(async move {
             let presence = Presence::start(listen, &bucket).await?;
             let peers = Peers {
@@ -118,10 +127,11 @@ impl Server {
             let jet = listener.local_addr()?;
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
             let plan = Plan {
+                gate,
                 recovery: Default::default(),
                 heap_limits: Default::default(),
                 basin: settings.clone(),
-                jet: Some((listener, Arc::new([]), settings)),
+                jet: has_jet.then_some((listener, Arc::new([]), settings)),
                 metrics: recorder.handle(),
             };
             let running = crate::start(bucket, Some((&presence, peers)), plan).await?;
@@ -136,10 +146,10 @@ impl Server {
         });
         Ok(())
     }
-    fn process(&self) -> &Process {
+    pub(crate) fn process(&self) -> &Process {
         self.process.as_ref().expect("server not running")
     }
-    fn crash(&mut self) {
+    pub(crate) fn crash(&mut self) {
         if let Some(process) = self.process.take() {
             process.runtime.shutdown_background();
         }
@@ -159,7 +169,7 @@ impl Server {
             Role::Leading(_)
         )
     }
-    fn follows(&self) -> bool {
+    pub(crate) fn follows(&self) -> bool {
         matches!(
             self.process().running.app.route.current().role,
             Role::Following(..)
@@ -179,7 +189,7 @@ impl Server {
     }
 
     /// Ask the API, as a task that outlives this server's process.
-    fn ask(
+    pub(crate) fn ask(
         &self,
         method: &str,
         target: &str,
@@ -189,9 +199,12 @@ impl Server {
         let request = Request::builder()
             .method(method)
             .uri(target)
-            .header("content-type", kind)
-            .body(Body::from(body))
-            .unwrap();
+            .header("content-type", kind);
+        let request = match &self.key {
+            Some(key) => request.header("authorization", format!("Bearer {key}")),
+            None => request,
+        };
+        let request = request.body(Body::from(body)).unwrap();
         let router = self.process().running.router.clone();
         tokio::spawn(async move {
             let Ok(response) = timeout(PATIENCE, router.oneshot(request)).await?;
@@ -201,7 +214,10 @@ impl Server {
         })
     }
     /// Create `flow` by its first commit.
-    fn commit(&self, flow: &str) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
+    pub(crate) fn commit(
+        &self,
+        flow: &str,
+    ) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
         self.commit_blob(flow, &format!("blob of {flow}"))
     }
     fn commit_blob(
@@ -220,12 +236,15 @@ impl Server {
         let kind = "multipart/form-data; boundary=X";
         self.ask("PUT", "/api/v0/epilogue", kind, body.into())
     }
-    async fn commits(&self, flow: &str) -> Result<()> {
+    pub(crate) async fn commits(&self, flow: &str) -> Result<()> {
         let (status, body) = self.commit(flow).await??;
         anyhow::ensure!(status == 201, "{} on {flow}: {status} {body}", self.name);
         Ok(())
     }
-    fn status(&self, flow: &str) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
+    pub(crate) fn status(
+        &self,
+        flow: &str,
+    ) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
         let target = format!("/api/v0/epilogue/status?flow={flow}");
         self.ask("GET", &target, "", vec![])
     }
@@ -237,8 +256,8 @@ impl Server {
     async fn healthy(&self) -> Result<bool> {
         Ok(self.ask("GET", "/health", "", vec![]).await??.0 == 200)
     }
-    async fn client(&self) -> Result<Client> {
-        Ok(Client::connect(self.process().jet).await?)
+    pub(crate) async fn client(&self) -> Result<Client> {
+        Ok(Client::present(self.process().jet, self.key.as_deref()).await?)
     }
     fn endpoint(&self) -> String {
         self.process().presence.name.clone()
@@ -259,12 +278,14 @@ impl Drop for Server {
     }
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
+pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
     crate::server_jet::tests::until(what, &mut done).await
 }
 
 /// Three servers, one S3, and Flows `a` and `b` that no server with an endpoint made.
-fn with_servers<F: Future<Output = Result<()>>>(test: impl FnOnce([Server; 3]) -> F) -> Result<()> {
+pub(crate) fn with_servers<F: Future<Output = Result<()>>>(
+    test: impl FnOnce([Server; 3]) -> F,
+) -> Result<()> {
     let runtime = Runtime::new()?;
     let names = ["one", "two", "three"];
     let (fake, mut gates) = Fake::start(&runtime, &PREFIXES, &names);
@@ -676,7 +697,7 @@ fn a_follower_never_trusts_a_broken_update() -> Result<()> {
         let station = Station::<Message>::new(
             site(&two),
             settings(),
-            (),
+            Default::default(),
             watch::Sender::new(None),
             &state,
             None,
@@ -723,7 +744,7 @@ fn a_follower_never_trusts_a_broken_update() -> Result<()> {
 }
 
 /// An endpoint that is no server's, and where to reach `server`.
-async fn stranger(server: &Server) -> Result<(iroh::Endpoint, EndpointAddr)> {
+pub(crate) async fn stranger(server: &Server) -> Result<(iroh::Endpoint, EndpointAddr)> {
     let stranger = iroh::Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
         .clear_ip_transports()
@@ -860,6 +881,7 @@ fn strangers_are_refused() -> Result<()> {
                 target: target.into(),
                 content_type: None,
                 body: vec![],
+                key: None,
             })
         };
         assert!(ask(Tuple::Subscribe).await.is_err());

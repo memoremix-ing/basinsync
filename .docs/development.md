@@ -1,8 +1,10 @@
+[api-key]: <../docs/glossary/api-key.md>
 [basin]: <../docs/glossary/basin.md>
 [development]: <../docs/development.md>
 [follower]: <../docs/glossary/follower.md>
 [iroh]: <../docs/glossary/iroh.md>
 [jet]: <../docs/glossary/jet.md>
+[openfga]: <../docs/glossary/openfga.md>
 [rsocket]: <../docs/glossary/rsocket.md>
 [turso]: <../docs/glossary/turso.md>
 
@@ -67,6 +69,7 @@ BASINSYNC_SERVER=target/release/basinsync \
 
 `follower=1` measures through a second server that follows the first, and
 `takeover=1` or `2` times that server's succession after a kill or a clean stop.
+Servers keep their files in `.local/state` under the directory it is started in.
 
 *Followers*[~][follower] are in four places: `src/follower.rs` has their messages
 and endpoint objects; `src/server_role.rs` runs each Reservoir through its terms of
@@ -74,6 +77,16 @@ leading and following, over *iroh*[~][iroh]; `src/server_relay.rs` forwards the 
 API; and `server_jet.rs` forwards channels. `src/server_role/tests.rs` runs up to
 three whole servers in one process over loopback. No driver replays
 `specs/follower.qnt` yet.
+
+Authorization is in two places. `src/auth.rs` has *API keys*[~][api-key], the changes
+to them, and decisions, which the pinned `atomicfga-check` crate makes by the
+*OpenFGA*[~][openfga] model. Its `Directory` reads one version of `auth.turso` on
+disk, `Ahead` lays changes over one without writing them, and `Preview` is the
+leader's branch of it. `src/server_auth.rs` checks keys at the door, moves
+changes between the two Reservoirs, and serves both of its APIs; its tests run whole
+servers as `src/server_role/tests.rs` does. `tests/clients/auth-integration.ts` runs
+OpenFGA's own client against it. No driver replays `specs/auth.qnt` yet. The
+benchmark's `keys=1` turns authorization on, and `changes=20` times changes to it.
 
 ## The `rsocket/` crate
 

@@ -481,7 +481,7 @@ impl PipelineDriver {
         let (queue, receiver) = mpsc::channel(32);
         let worker = Worker {
             maintenance: queue.clone(),
-            context: (),
+            context: Seat::default(),
             snapshots: watch::Sender::new(None),
             lost: watch::Sender::new(None),
             updates: broadcast::Sender::new(1),
@@ -653,6 +653,7 @@ impl PipelineDriver {
         let blob = r.as_bytes().to_vec();
         let (reply, answer) = oneshot::channel();
         let message = Message::Commit(QueuedCommit {
+            key: None,
             trace: obs::Submission::new("commit"),
             request: crate::Commit {
                 proofs: Default::default(),
@@ -717,6 +718,7 @@ impl PipelineDriver {
     fn backup(&mut self, s: &str) -> Result {
         let (reply, _) = oneshot::channel();
         let status = Message::Status {
+            key: None,
             span: tracing::Span::none(),
             flow: "f0".into(),
             reply,

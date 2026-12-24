@@ -158,20 +158,34 @@ impl Store {
             if fail == Some(false) {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
-            let etag = if body.is_empty() {
-                EMPTY.to_owned()
-            } else {
-                self.fresh()
-            };
             let meta = headers
                 .iter()
                 .filter(|(name, _)| name.as_str().starts_with("x-amz-meta-"))
                 .filter_map(|(name, value)| {
                     Some((name.to_string(), value.to_str().ok()?.to_owned()))
-                })
-                .collect();
+                });
+            let meta = meta.collect();
+            let mut bytes = body.to_vec();
+            let copied = header("x-amz-copy-source");
+            if let Some(source) = copied {
+                let source = source.trim_start_matches('/');
+                let source = source.split_once('/').map_or("", |(_, key)| key);
+                let Some(source) = self.objects.get(source) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                if header("x-amz-copy-source-if-match").is_some_and(|etag| etag != source.etag) {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+                // Its metadata is the request's own, as every COPY here asks.
+                bytes = source.bytes.clone();
+            }
+            let etag = if bytes.is_empty() {
+                EMPTY.to_owned()
+            } else {
+                self.fresh()
+            };
             let object = Object {
-                bytes: body.to_vec(),
+                bytes,
                 etag: etag.clone(),
                 meta,
                 writer: bucket.to_owned(),
@@ -179,6 +193,9 @@ impl Store {
             self.objects.insert(key.to_owned(), object);
             return if fail.is_some() {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            } else if copied.is_some() {
+                let xml = format!("<CopyObjectResult><ETag>{etag}</ETag></CopyObjectResult>");
+                (StatusCode::OK, xml).into_response()
             } else {
                 (StatusCode::OK, [("etag", etag)]).into_response()
             };

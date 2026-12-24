@@ -1,6 +1,11 @@
 //! Reservoir object namespaces and durable Basin recovery anchors.
 use crate::object_read::Retrying;
-use crate::{event, lexidecimal::Viewpoint, reservoir::Site, turso};
+use crate::{
+    event,
+    lexidecimal::Viewpoint,
+    reservoir::{Reservoir, Site},
+    turso,
+};
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderValue};
 use num_bigint::BigUint;
@@ -224,18 +229,16 @@ impl Checkpoint {
                 && actual.sha384 == self.sha384,
             "backup metadata changed"
         );
-        let image = crate::envbuf::message(response.as_slice())?.to_vec();
+        let blob = crate::envbuf::message(response.as_slice())?;
         ensure!(
-            event::digest(&image) == self.sha384,
+            event::digest(blob) == self.sha384,
             "backup checksum mismatch"
         );
-        let (database, kernel_database) = if image.starts_with(b"SQLite format 3\0") {
-            (
-                tokio::task::spawn_blocking(move || turso::State::from_image(image)).await??,
-                None,
-            )
+        // Before there were nodes, the marker had the database itself.
+        let (database, kernel_database, auth_database) = if blob.starts_with(b"SQLite format 3\0") {
+            (turso::State::from_image(blob)?, None, None)
         } else {
-            let graph = crate::kernel::Graph::decode(&image)?;
+            let graph = crate::kernel::Graph::decode(blob)?;
             ensure!(
                 graph.milestone == self.milestone.to_string()
                     && graph.coordinate == self.coordinate.to_string()
@@ -243,37 +246,49 @@ impl Checkpoint {
                     && graph.parent == self.digest,
                 "backup graph prefix mismatch"
             );
-            let (primary, kernel) = tokio::try_join!(
-                crate::kernel::image(bucket, &graph.databases[turso::ID]),
-                crate::kernel::image(bucket, &graph.databases[crate::kernel::ID])
-            )?;
-            let pair = tokio::task::spawn_blocking(move || {
-                Ok::<_, anyhow::Error>((
-                    turso::State::from_image(primary)?,
-                    turso::State::from_image(kernel)?,
-                ))
-            })
-            .await??;
+            let restore = |id| crate::kernel::restore(bucket, id, &graph.databases[id]);
+            let auth = async {
+                match graph.databases.get(crate::auth::ID) {
+                    Some(_) => restore(crate::auth::ID).await.map(Some),
+                    None => Ok(None),
+                }
+            };
+            let (primary, kernel, auth) =
+                tokio::try_join!(restore(turso::ID), restore(crate::kernel::ID), auth)?;
             ensure!(
-                pair.1.milestone()? == self.milestone.to_string(),
+                kernel.milestone()? == self.milestone.to_string(),
                 "kernel backup Milestone mismatch"
             );
-            (pair.0, Some(pair.1))
+            (primary, Some(kernel), auth)
         };
         ensure!(
             database.milestone()? == self.milestone.to_string(),
             "backup database Milestone mismatch"
         );
-        for state in [Some(&database), kernel_database.as_ref()]
-            .into_iter()
-            .flatten()
+        for state in [
+            Some(&database),
+            kernel_database.as_ref(),
+            auth_database.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             ensure!(
                 state.owner()? == bucket.reservoir,
                 "backup belongs to another Reservoir"
             );
         }
+        let auth = crate::auth::Auth::load(
+            auth_database.as_ref().map(|state| state.connection()),
+            (bucket.reservoir == Reservoir::Basin).then(|| database.connection()),
+        )?;
+        ensure!(
+            auth.effect.milestone <= self.milestone,
+            "auth backup Milestone mismatch"
+        );
         Ok(crate::timeline::State {
+            auth,
+            auth_database,
             reservoir: bucket.reservoir,
             milestone: self.milestone.clone(),
             coordinate: self.coordinate.clone(),

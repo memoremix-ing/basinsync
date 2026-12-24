@@ -459,9 +459,9 @@ mod tests {
     use super::*;
     #[test]
     fn reservation_context_is_immutable_before_upload_and_after_recovery() -> Result<()> {
-        let state = crate::heap::tests::seeded(&["first", "other"])?
-            .database
-            .unwrap();
+        let seeded = crate::heap::tests::seeded(&["first", "other"])?;
+        let (native, store) = seeded.database.unwrap().branch(None)?;
+        let state = State { native, view: None };
         let mut first = request("first", b"immutable-context-token", 4);
         first.nodes[0].as_mut().unwrap().context =
             crate::heap::canonical_context(&BTreeMap::from([
@@ -480,9 +480,11 @@ mod tests {
         let command = command.unwrap();
         state.transact_heap("2", &command)?;
         state.native.checkpoint()?;
+        store.seal();
         let mut mismatch = request("other", b"immutable-context-token", 4);
         mismatch.nodes = vec![Ok(changed)];
-        for candidate in [&state, &State::from_image(state.native.image()?)?] {
+        let reopened = State::latest_in(&store)?;
+        for candidate in [&state, &reopened] {
             let (mutation, result) = candidate.plan_heap(&mismatch)?;
             assert!(mutation.is_none() && result.results.is_empty());
             assert_eq!(result.errors[&0].code, "context_collision");
@@ -512,9 +514,8 @@ mod tests {
     }
     #[test]
     fn collision_flags_retainer_uniqueness_and_edge_ordering() -> Result<()> {
-        let state = crate::heap::tests::seeded(&["f-snow", "f-rain", "g"])?
-            .database
-            .unwrap();
+        let state = crate::heap::tests::seeded(&["f-snow", "f-rain", "g"])?;
+        let state = state.database.unwrap().writable()?;
         let request = request("f-snow", b"node-access-token", 4);
         let (command, outcome) = state.plan_heap(&request)?;
         assert!(outcome.results[&0].write && outcome.results[&0].preview);

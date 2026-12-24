@@ -507,7 +507,7 @@ mod tests {
     fn task_identity_is_bound_to_index_and_source_checksum() -> Result<()> {
         let (_, events, mut task) = initial()?;
         let state = turso::State::from_image(
-            events
+            &events
                 .last()
                 .unwrap()
                 .snapshot()
@@ -515,7 +515,8 @@ mod tests {
                 .kernel_view
                 .unwrap()
                 .image()?,
-        )?;
+        )?
+        .writable()?;
         let conn = state.connection();
         valid_task(conn, &task)?;
         task.blob.insert(0, 0);
@@ -638,23 +639,27 @@ mod tests {
                     Some(base) => base.0.clone(),
                     None => {
                         if id == ID {
-                            replay.kernel_database.as_ref().unwrap().image.clone()
+                            replay.kernel_database.as_ref().unwrap().image()?
                         } else {
-                            replay.database.as_ref().unwrap().image.clone()
+                            replay.database.as_ref().unwrap().image()?
                         }
                     }
                 };
+                let before = turso::State::from_image(&before)?;
                 let logical = turso::State::ingest_logical(&before, &edit.logical)?;
                 let physical =
                     edit.physical
                         .ingest(&before, &replay.milestone, replay.head.as_deref())?;
-                assert_eq!(logical.image, physical, "{id}: promotion frames disagree");
+                assert!(
+                    logical.image()? == physical.image()?,
+                    "{id}: promotion frames disagree"
+                );
             }
             replay.apply_entry((i as u64 + 1).into(), event.bytes())?;
         }
         assert_eq!(replay.prefix(), stager.prefix());
         assert_eq!(
-            replay.kernel_database.as_ref().unwrap().image,
+            replay.kernel_database.as_ref().unwrap().image()?,
             last.kernel_view.unwrap().image()?
         );
         Ok(())

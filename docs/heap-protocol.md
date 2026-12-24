@@ -1,3 +1,4 @@
+[auth-protocol]: <auth-protocol.md>
 [conditional-read]: <glossary/conditional-read.md>
 [conditional-write]: <glossary/conditional-write.md>
 [context]: <glossary/context.md>
@@ -43,7 +44,7 @@ length, *context*[~][context], and child-id set, even when already referenced by
 their children are not checked again, and `write` repeats the same revision until
 its *etag*[~][etag] is cached. Only these child checks and commit edge checks cache *etags*[~][etag].
 
-Require an existing `flows` row. If it is absent at preparation, reject the whole
+*Authorization*[~][auth-protocol] comes first. Then require an existing `flows` row. If it is absent at preparation, reject the whole
 request with HTTP 404 (`flow_not_found`)
 without changing state or issuing actions, even at *Viewpoint*[~][viewpoint]
 zero. The first successful *commit*[~][epilogue-protocol] creates the row.

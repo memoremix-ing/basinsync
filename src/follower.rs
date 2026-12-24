@@ -1,6 +1,7 @@
 //! What leaders and followers share: each server's identity, the endpoint objects
 //! where they find each other, and the messages they exchange.
 use crate::{
+    auth::{Intent, Presented},
     envbuf, event,
     flexbuffer::{self, Extension},
     object_read::{self, Retrying, Unreachable},
@@ -175,6 +176,8 @@ pub struct Request {
     pub target: String,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    /// The credential it came with.
+    pub key: Option<Presented>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Response {
@@ -198,7 +201,11 @@ pub enum Message {
     Forward(Request),
     /// `None` if the server does not lead: the request was not applied.
     Forwarded(Option<Response>),
-    Channel,
+    Channel {
+        key: Option<Presented>,
+    },
+    /// A change for the Jet, which says nothing back.
+    Authintent(Intent),
     Deltaflow(crate::deltaflow::Request),
     /// A `DeltaflowReply`, or `None` as for `Forwarded`.
     Replied(Option<Vec<u8>>),
@@ -215,6 +222,10 @@ const REPLIED: &str = "sts/0/databasin/replied";
 
 #[derive(Serialize)]
 struct Empty {}
+#[derive(Serialize)]
+struct Channel<'a> {
+    key: Option<&'a str>,
+}
 #[derive(Serialize)]
 struct Subscribed {
     milestone: String,
@@ -233,6 +244,7 @@ struct Redirect<'a> {
 struct Forward<'a> {
     #[serde(with = "serde_bytes")]
     body: &'a [u8],
+    key: Option<&'a str>,
     method: &'a str,
     target: &'a str,
     r#type: Option<&'a str>,
@@ -276,6 +288,11 @@ fn text(reader: Reader<&[u8]>) -> Result<Option<String>> {
     }
     Ok(Some(reader.get_str()?.to_owned()))
 }
+fn digest(reader: Reader<&[u8]>) -> Result<Option<Presented>> {
+    text(reader)?
+        .map(|digest| Presented::from_digest(&digest))
+        .transpose()
+}
 fn decimal(reader: Reader<&[u8]>) -> Result<BigUint> {
     let text = reader.get_str()?;
     let value: BigUint = text.parse()?;
@@ -314,6 +331,7 @@ impl Message {
                 FORWARD,
                 Forward {
                     body: &request.body,
+                    key: request.key.as_ref().map(Presented::digest),
                     method: &request.method,
                     target: &request.target,
                     r#type: request.content_type.as_deref(),
@@ -329,7 +347,13 @@ impl Message {
                     }),
                 },
             )?,
-            Self::Channel => tuple(CHANNEL, Empty {})?,
+            Self::Channel { key } => tuple(
+                CHANNEL,
+                Channel {
+                    key: key.as_ref().map(Presented::digest),
+                },
+            )?,
+            Self::Authintent(intent) => intent.bytes().to_vec(),
             Self::Deltaflow(request) => request.bytes().to_vec(),
             Self::Replied(reply) => tuple(
                 REPLIED,
@@ -358,14 +382,19 @@ impl Message {
                 tuple.to_vec(),
             )?));
         }
+        if path == crate::auth::COMMAND {
+            return Ok(Self::Authintent(Intent::decode(tuple.to_vec())?));
+        }
         let query = root.index(3)?.get_map()?;
         Ok(match path {
-            SUBSCRIBE | CHANNEL => {
+            SUBSCRIBE => {
                 exactly(&query, &[])?;
-                if path == CHANNEL {
-                    Self::Channel
-                } else {
-                    Self::Subscribe
+                Self::Subscribe
+            }
+            CHANNEL => {
+                exactly(&query, &["key"])?;
+                Self::Channel {
+                    key: digest(query.index("key")?)?,
                 }
             }
             SUBSCRIBED => {
@@ -384,12 +413,13 @@ impl Message {
                 Self::Redirect(text(query.index("endpoint")?)?)
             }
             FORWARD => {
-                exactly(&query, &["body", "method", "target", "type"])?;
+                exactly(&query, &["body", "key", "method", "target", "type"])?;
                 Self::Forward(Request {
                     method: query.index("method")?.get_str()?.into(),
                     target: query.index("target")?.get_str()?.into(),
                     content_type: text(query.index("type")?)?,
                     body: blob(query.index("body")?)?,
+                    key: digest(query.index("key")?)?,
                 })
             }
             FORWARDED => {
@@ -456,22 +486,38 @@ mod tests {
     fn message() -> impl Strategy<Value = Message> {
         let bytes = || prop::collection::vec(any::<u8>(), 0..300);
         let kind = || prop::option::of("[a-z/; =]{0,20}");
+        let key = || prop::option::of(".*".prop_map(|key| Presented::new(&key)));
         let milestone = || prop::collection::vec(any::<u32>(), 0..4).prop_map(BigUint::new);
         prop_oneof![
             Just(Message::Subscribe),
-            Just(Message::Channel),
+            key().prop_map(|key| Message::Channel { key }),
+            (any::<u64>(), prop::collection::vec("[a-z]{1,9}", 1..4)).prop_map(
+                |(number, users)| {
+                    let deletes = users.into_iter().map(|user| crate::auth::Grant {
+                        object: "flow:x".into(),
+                        relation: "writer".into(),
+                        user,
+                    });
+                    let change = crate::auth::Change {
+                        deletes: deletes.collect(),
+                        ..Default::default()
+                    };
+                    Message::Authintent(Intent::new(number, change).unwrap())
+                }
+            ),
             milestone().prop_map(Message::Subscribed),
             kind().prop_map(Message::Redirect),
             (milestone(), bytes()).prop_map(|(milestone, event)| Message::Update {
                 milestone,
                 event: event.into(),
             }),
-            ("[A-Z]{1,8}", "/[a-z?=/]{0,40}", kind(), bytes()).prop_map(
-                |(method, target, content_type, body)| Message::Forward(Request {
+            ("[A-Z]{1,8}", "/[a-z?=/]{0,40}", kind(), bytes(), key()).prop_map(
+                |(method, target, content_type, body, key)| Message::Forward(Request {
                     method,
                     target,
                     content_type,
                     body,
+                    key,
                 })
             ),
             prop::option::of((any::<u16>(), kind(), bytes())).prop_map(|response| {

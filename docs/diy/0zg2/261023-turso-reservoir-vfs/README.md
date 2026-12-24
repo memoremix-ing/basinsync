@@ -93,7 +93,8 @@ observing `log_tx`'s serialization callback for *logical frames*[~][logical-fram
 Disable automatic checkpointing; intercept *physical WAL*[~][wal] writes before
 each explicit checkpoint truncates them.
 
-Add a file-backed copy-on-write *VFS*[~][virtual-file-system]. Pin a checkpointed
+Keep the database *on disk*[~][turso-state], beneath a copy-on-write
+*VFS*[~][virtual-file-system]. Pin a checkpointed
 generation before the next transaction; retain overwritten pages on disk and
 seal the next generation after its checkpoint. Independent SQL readers query
 the pinned views while the primary advances, without rebuilding a shadow.
@@ -147,7 +148,7 @@ admission and the queue remain bounded, with room for two full batches beyond
 the two pipeline places, and never fewer than 32 requests (64 at the default size).
 
 Recover the complete history as in *Basin Timeline race*[~][diy/0zg1/261023-basin-timeline-race], applying
-each event's edits instead of rerunning commit SQL. Check Turso versions,
+each event's edits to the database's file instead of rerunning commit SQL. Check Turso versions,
 edit framing, initial-image identity, predecessor linkage, and cursors; verify
 affected rows. Earlier image-edit entries remain readable, and
 new events link to their actual encoded predecessor.
@@ -161,8 +162,6 @@ record the procedure choices. *Weighted-row experiments*[~][0003-zset-experiment
 explore an additional reactive-query feed; *on-disk pipeline measurements*[~][0003-disk-shadow]
 compare a full shadow with a persistent row cache.
 
-At this milestone, the server uses the two-batch pipeline with its database in memory. The on-disk
-*VFS*[~][virtual-file-system] remains a prototype; runtime integration and a
-persistent snapshot catalog are pending. Compare serial and bounded preparation
+A persistent snapshot catalog is pending. Compare serial and bounded preparation
 with *added S3 latency*[~][0003-s3-latency]. Copying into *Flow*[~][flow]
 *Epilogues*[~][epilogue] is deferred.

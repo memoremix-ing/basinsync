@@ -162,16 +162,28 @@ impl Frames {
         ensure!(size >= PAGE_SIZE, "missing WAL commit");
         Ok((size, pages))
     }
+    /// The state that this edit makes of the one before it.
     pub fn ingest(
         &self,
-        before: &[u8],
+        before: &State,
         base: &num_bigint::BigUint,
         parent: Option<&str>,
-    ) -> Result<Vec<u8>> {
-        self.validate_binding(base, parent)?;
+    ) -> Result<State> {
+        self.ingest_at(before, base, &(base + 1u8), parent)
+    }
+    /// As `ingest`, for a database whose last edit, at `base`, may be older than the
+    /// event before `milestone`.
+    pub(crate) fn ingest_at(
+        &self,
+        before: &State,
+        base: &num_bigint::BigUint,
+        milestone: &num_bigint::BigUint,
+        parent: Option<&str>,
+    ) -> Result<State> {
+        self.validate_binding_at(base, milestone, parent)?;
         if let Some(checksum) = &self.base_sha384 {
             ensure!(
-                checksum == &hash(before),
+                *checksum == before.view()?.digest()?,
                 "initial database checksum mismatch"
             );
         } else {
@@ -181,28 +193,32 @@ impl Frames {
             );
         }
         let (size, pages) = self.pages()?;
+        let (size, had) = (size as u64, before.view()?.size());
         ensure!(
-            size <= before
-                .len()
-                .saturating_add(pages.len().saturating_mul(PAGE_SIZE)),
+            size <= had.saturating_add((pages.len() * PAGE_SIZE) as u64),
             "uncovered WAL growth"
         );
-        let mut image = before.to_vec();
-        image.resize(size, 0);
-        for (number, data) in pages {
-            let start = (number as usize - 1) * PAGE_SIZE;
-            ensure!(start + PAGE_SIZE <= size, "page beyond database");
-            image[start..start + PAGE_SIZE].copy_from_slice(&data);
-        }
-        Ok(image)
+        ensure!(
+            (pages.last_key_value()).is_none_or(|(last, _)| last * PAGE_SIZE as u64 <= size),
+            "page beyond database"
+        );
+        before.install(size, &pages)
     }
     pub fn validate_binding(&self, base: &num_bigint::BigUint, parent: Option<&str>) -> Result<()> {
+        self.validate_binding_at(base, &(base + 1u8), parent)
+    }
+    fn validate_binding_at(
+        &self,
+        base: &num_bigint::BigUint,
+        milestone: &num_bigint::BigUint,
+        parent: Option<&str>,
+    ) -> Result<()> {
         ensure!(
             self.format == "sqlite-wal/1",
             "unsupported physical frame format"
         );
         ensure!(
-            self.base == base.to_string() && self.milestone == (base + 1u8).to_string(),
+            self.base == base.to_string() && self.milestone == milestone.to_string(),
             "WAL Milestone gap"
         );
         ensure!(
@@ -255,80 +271,68 @@ pub struct Writer {
     recorder: Arc<Mutex<Recorder>>,
     cursor: BigUint,
     bootstrap: Option<Vec<u8>>,
-    store: Option<Arc<super::cow::Store>>,
+    store: Arc<super::cow::Store>,
 }
 impl Writer {
-    pub fn open(image: &[u8]) -> Result<Self> {
-        let recorder = Arc::new(Mutex::new(Recorder::default()));
-        let io = Arc::new(WalIO {
-            inner: Arc::new(MemoryIO::new()),
-            recorder: recorder.clone(),
-        });
-        let native = Native::open_on(io, image, None, true)?;
-        let state = State {
-            native,
-            image: vec![],
-        };
-        let cursor: BigUint = state.milestone()?.parse()?;
-        let bootstrap = if cursor == 0u8.into() {
-            Some(image.to_vec())
-        } else {
-            None
-        };
-        *recorder.lock().unwrap() = Recorder::default();
-        Ok(Self {
-            state,
-            recorder,
-            cursor,
-            bootstrap,
-            store: None,
-        })
+    /// Start a history, whose first edit has `state`, from this one's first version.
+    pub fn open(state: State) -> Result<Self> {
+        let image = state.image()?;
+        let mut writer = Self::resume(state)?;
+        writer.bootstrap = Some(image);
+        Ok(writer)
     }
-    pub fn open_disk(image: &[u8]) -> Result<Self> {
-        Self::open_disk_named(image, crate::turso::ID)
+    /// Go on from `state`, in the file that has it.
+    pub fn resume(state: State) -> Result<Self> {
+        let view = state.view()?.clone();
+        // Its connection must not see the file change.
+        drop(state);
+        match view.latest() {
+            Some(store) => Self::over(store),
+            None => Self::over(super::cow::Store::fork(view)?),
+        }
     }
-    pub(crate) fn open_disk_named(image: &[u8], name: &str) -> Result<Self> {
-        let store = super::cow::Store::temporary_named(image, name)?;
+    pub(crate) fn fork(view: Arc<super::cow::View>) -> Result<Self> {
+        Self::over(super::cow::Store::fork(view)?)
+    }
+    fn over(store: Arc<super::cow::Store>) -> Result<Self> {
         let recorder = Arc::new(Mutex::new(Recorder::default()));
         let io = Arc::new(WalIO {
             inner: store.io(),
             recorder: recorder.clone(),
         });
-        let native = Native::open_at(io, store.path().into(), image, None, true)?;
+        let native = Native::connect_at(io, store.path().into(), None, true)?;
         native.conn.pragma_update("cache_size", -2048)?;
-        native.conn.pragma_update("synchronous", "FULL")?;
-        let state = State {
-            native,
-            image: vec![],
-        };
+        let state = State { native, view: None };
         let cursor: BigUint = state.milestone()?.parse()?;
-        let bootstrap = (cursor == 0u8.into()).then(|| image.to_vec());
+        let bootstrap = match cursor == 0u8.into() {
+            true => Some(store.pin()?.image()?),
+            false => None,
+        };
         *recorder.lock().unwrap() = Recorder::default();
         Ok(Self {
             state,
             recorder,
             cursor,
             bootstrap,
-            store: Some(store),
+            store,
         })
+    }
+    /// Stop writing, and read what it wrote.
+    pub fn settle(self) -> Result<State> {
+        let store = self.store.clone();
+        drop(self);
+        State::latest_in(&store)
     }
     pub(crate) fn bootstrap_pending(&self) -> bool {
         self.bootstrap.is_some()
     }
-    pub(crate) fn bootstrap(&mut self, image: &[u8]) {
-        self.bootstrap = Some(image.to_vec());
-    }
     #[cfg(test)]
     pub(crate) fn fail_checkpoint_after(&self, writes: usize) {
-        self.store.as_ref().unwrap().fail_after(writes);
+        self.store.fail_after(writes);
     }
     pub(crate) fn savepoint(&self) -> Result<Savepoint> {
         Ok(Savepoint {
-            view: self
-                .store
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("savepoint needs disk VFS"))?
-                .pin()?,
+            view: self.store.pin()?,
             bootstrap: self.bootstrap.clone(),
         })
     }
@@ -337,34 +341,6 @@ impl Writer {
         writer.bootstrap = savepoint.bootstrap;
         Ok(writer)
     }
-    pub(crate) fn fork(view: Arc<super::cow::View>) -> Result<Self> {
-        let store = super::cow::Store::fork(view)?;
-        let recorder = Arc::new(Mutex::new(Recorder::default()));
-        let io = Arc::new(WalIO {
-            inner: store.io(),
-            recorder: recorder.clone(),
-        });
-        let native = Native::connect_at(io, store.path().into(), None, true)?;
-        native.conn.pragma_update("cache_size", -2048)?;
-        native.conn.pragma_update("synchronous", "FULL")?;
-        let state = State {
-            native,
-            image: vec![],
-        };
-        let cursor = state.milestone()?.parse()?;
-        let bootstrap = if cursor == BigUint::from(0u8) {
-            Some(store.pin()?.image()?)
-        } else {
-            None
-        };
-        Ok(Self {
-            state,
-            recorder,
-            cursor,
-            bootstrap,
-            store: Some(store),
-        })
-    }
     pub(crate) fn transaction(
         &mut self,
         base: &BigUint,
@@ -372,10 +348,19 @@ impl Writer {
         change: impl FnOnce(&Arc<Connection>) -> Result<()>,
     ) -> Result<Edit> {
         ensure!(&self.cursor == base, "unpublished database transaction");
+        self.transaction_at(base + 1u8, parent, change)
+    }
+    /// As `transaction`, for a database that not every event changes.
+    pub(crate) fn transaction_at(
+        &mut self,
+        milestone: BigUint,
+        parent: Option<&str>,
+        change: impl FnOnce(&Arc<Connection>) -> Result<()>,
+    ) -> Result<Edit> {
+        let base = &self.cursor.clone();
         let conn = &self.state.native.conn;
         conn.set_portable_logical_changes_enabled(true);
         conn.execute("BEGIN CONCURRENT")?;
-        let milestone = base + 1u8;
         let owner = super::owner(conn)?.name();
         let result = (|| {
             change(conn)?;
@@ -394,8 +379,8 @@ impl Writer {
     pub(crate) fn connection(&self) -> &Arc<Connection> {
         &self.state.native.conn
     }
-    pub fn snapshot(&self) -> Result<Option<Arc<super::cow::View>>> {
-        self.store.as_ref().map(|s| s.pin()).transpose()
+    pub fn snapshot(&self) -> Result<Arc<super::cow::View>> {
+        self.store.pin()
     }
     pub(crate) fn inspect_heap(&self, request: &mut crate::heap::Request) -> Result<()> {
         self.state.inspect_heap(request)
@@ -438,8 +423,9 @@ impl Writer {
     pub fn location(&self, flow: &str, viewpoint: &Viewpoint) -> Result<Option<super::Location>> {
         self.state.location(flow, viewpoint)
     }
+    /// All of its bytes, to compare.
     pub fn image(&self) -> Result<Vec<u8>> {
-        self.state.native.image()
+        self.store.pin()?.image()
     }
     pub fn cursor(&self) -> &BigUint {
         &self.cursor
@@ -530,7 +516,7 @@ impl Writer {
         milestone: BigUint,
     ) -> Result<Edit> {
         ensure!(
-            &self.cursor == base && milestone == base + 1u8,
+            &self.cursor == base && milestone > *base,
             "capture prefix mismatch"
         );
         let native = &self.state.native;
@@ -552,9 +538,7 @@ impl Writer {
         };
         logical.validated_bytes()?;
         native.checkpoint()?;
-        if let Some(store) = &self.store {
-            store.seal();
-        }
+        self.store.seal();
         let mut recorder = self.recorder.lock().unwrap();
         if !recorder.current.is_empty() {
             let current = std::mem::take(&mut recorder.current);
@@ -568,7 +552,7 @@ impl Writer {
             base_sha384,
             segments: std::mem::take(&mut recorder.segments),
         };
-        physical.validate_binding(base, parent)?;
+        physical.validate_binding_at(base, &milestone, parent)?;
         physical.pages()?;
         self.cursor = milestone;
         Ok(Edit {

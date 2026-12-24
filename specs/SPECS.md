@@ -21,6 +21,10 @@ and converged on 2026-12-10; change a protocol here before changing the server.
 - `follower.qnt`: servers that follow whoever beats them, redirect each other to the
   leader, forward requests, apply broadcast updates, and take over, following
   `../docs/follower-protocol.md`. It has no driver or clean room yet;
+- `auth.qnt`: changes of who may do what, journaled by the Basin, pushed to the Jet,
+  and confirmed by the Basin, following `../docs/auth-protocol.md`, with servers that
+  stop and pushes that are lost, late, or repeated. It leaves what a key may do to
+  the server's own tests, and has no driver or clean room yet;
 - `mutants.json`: the safety and trace mutants `check.py` and `compare-specs.py`
   apply.
 

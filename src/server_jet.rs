@@ -1,10 +1,12 @@
 //! The Jet: its deltaflow pipeline, and the RSocket endpoint that feeds it.
 use super::{
+    server_auth::{Door, Half},
     server_pipeline::{Answer, Batch, Preparation, Publication, Work, answer_kernel},
     server_role::{Desk, Lookup, Peers, Post, Report, Role, Route, Station, Term},
     *,
 };
 use basinsync::{
+    auth::{Gate, Intent, Presented},
     deltaflow::{Code, Draft, Outcome, Request, Row, Verdict, is_stopped},
     flow_orders,
     follower::Message as Tuple,
@@ -12,6 +14,7 @@ use basinsync::{
 use basinsync_rsocket::{
     Error as SocketError, Failure as Refusal, Payload, Setup,
     connection::Limits,
+    frame::code,
     memory::Memory,
     socket::{RSocket, Receiver, Responder, Sender},
     websocket::{self, Policy},
@@ -41,6 +44,8 @@ const LONG_MESSAGES: usize = 8;
 const SHARED_CREDIT: usize = 4096;
 /// Bytes one channel may have unanswered, judging by its largest request so far.
 const CHANNEL_BYTES: usize = 8 * MAX_BODY;
+/// Changes to keys and grants that one stream may carry.
+const INTENTS: usize = 1024;
 /// How long a client may take to open its connection, and to leave a closing one.
 const OPENING: Duration = Duration::from_secs(10);
 const CLOSING: Duration = Duration::from_secs(10);
@@ -53,6 +58,7 @@ pub(crate) mod tests;
 type Answered = (Outcome, BigUint);
 
 pub struct Queued {
+    key: Option<Presented>,
     request: Request,
     reply: oneshot::Sender<Answered>,
     trace: obs::Submission,
@@ -61,6 +67,9 @@ pub enum Message {
     Deltaflow(Queued),
     Kernel(Box<basinsync::kernel::Request>),
     Barrier(oneshot::Sender<Result<()>>),
+    Lookup(Lookup),
+    /// Changes that the Basin journaled, in order.
+    Intents(Vec<Intent>),
 }
 
 /// Where the Jet finds Flows it has not recorded.
@@ -68,6 +77,8 @@ pub enum Message {
 pub struct Basin {
     pub route: Route<super::Message>,
     pub published: watch::Receiver<Option<timeline::Snapshot>>,
+    /// How the Jet beside it decides who may append.
+    pub gate: Gate,
 }
 impl Basin {
     /// Each Flow's revision, or `None` once the Basin has caught up without it.
@@ -94,36 +105,10 @@ impl Basin {
             .map(|(flow, _)| flow.clone())
             .collect();
         if !missing.is_empty() {
-            let revisions = self.look_up(missing).await?;
+            let revisions = self.route.look_up(missing).await?;
             found.extend(revisions.into_iter().map(|(flow, id)| (flow, Some(id))));
         }
         Ok(found)
-    }
-
-    /// Ask whoever has the Basin's state, until one term lasts long enough to say.
-    async fn look_up(&self, flows: Vec<String>) -> Result<BTreeMap<String, Uuid>> {
-        loop {
-            let term = self.route.current();
-            let (reply, revisions) = oneshot::channel();
-            let flows = flows.clone();
-            // A request that is not taken drops its reply, as one left unanswered does.
-            match &term.role {
-                Role::Leading(reign) => {
-                    let lookup = super::Message::Revisions { flows, reply };
-                    drop(reign.queue.send(lookup).await);
-                }
-                Role::Following(_, lookups) | Role::Seeking(lookups) => {
-                    drop(lookups.send(Lookup { flows, reply }).await);
-                }
-                Role::Stopped => bail!("the Basin stopped"),
-            }
-            if let Ok(revisions) = revisions.await {
-                return Ok(revisions);
-            }
-            let number = term.number;
-            drop(term);
-            self.route.after(number).await;
-        }
     }
 }
 
@@ -190,6 +175,10 @@ impl Answer for Reply {
 impl Work for Message {
     type Reply = Reply;
     type Context = Basin;
+    const NAME: &str = "Jet";
+    fn lookup(lookup: Lookup) -> Self {
+        Self::Lookup(lookup)
+    }
     fn kernel(request: basinsync::kernel::Request) -> Self {
         Self::Kernel(request.into())
     }
@@ -218,6 +207,8 @@ impl Work for Message {
             Self::Barrier(reply) => {
                 let _ = reply.send(Err(anyhow::anyhow!("publication stopped")));
             }
+            // Dropping the reply says so, and the Basin pushes again.
+            Self::Lookup(_) | Self::Intents(_) => {}
         }
     }
     async fn prepare(
@@ -233,6 +224,8 @@ impl Work for Message {
             match message {
                 None => return Ok(()),
                 Some(Self::Barrier(reply)) => preparation.barrier(reply).await?,
+                Some(Self::Lookup(lookup)) => preparation.look_up(lookup).await?,
+                Some(Self::Intents(intents)) => pushed(preparation, intents).await?,
                 Some(Self::Kernel(request)) => {
                     let span = request.span.clone();
                     preparation.kernel(*request).instrument(span).await?;
@@ -265,10 +258,20 @@ enum Decision {
 /// Check each request against the Flows that everything prepared before it leaves.
 fn decide(
     stager: &mut timeline::Stager,
+    gate: &Gate,
     batch: &[Queued],
     revisions: &BTreeMap<String, Option<Uuid>>,
 ) -> Result<Decision> {
-    let flows: BTreeSet<_> = batch.iter().flat_map(|q| q.request.flows()).collect();
+    let auth = stager.auth();
+    let refusals = batch.iter().map(|queued| {
+        let flows = queued.request.flows().map(|flow| format!("flow:{flow}"));
+        let flows: Vec<_> = flows.collect();
+        let needs = flows.iter().map(|flow| ("appender", flow.as_str()));
+        gate.decide(auth, queued.key.as_ref(), needs).err()
+    });
+    let refusals: Vec<_> = refusals.collect();
+    let allowed = batch.iter().zip(&refusals).filter(|(_, r)| r.is_none());
+    let flows: BTreeSet<_> = allowed.flat_map(|(q, _)| q.request.flows()).collect();
     let mut rows = BTreeMap::new();
     let mut unrecorded = vec![];
     for flow in flows {
@@ -284,7 +287,12 @@ fn decide(
     }
     let mut draft = Draft::default();
     let mut outcomes = Vec::with_capacity(batch.len());
-    for queued in batch {
+    for (queued, refusal) in batch.iter().zip(refusals) {
+        if let Some(refusal) = refusal {
+            let message = refusal.message().into();
+            outcomes.push(Outcome::Failure(refusal.into(), message));
+            continue;
+        }
         let verdict = draft.decide(queued.request.clone(), |flow| Ok(rows.get(flow).cloned()))?;
         outcomes.push(match verdict {
             Verdict::Accepted => Outcome::Success,
@@ -296,6 +304,57 @@ fn decide(
         });
     }
     Ok(Decision::Decided(draft, outcomes))
+}
+
+/// Put in effect those of `intents` that come next.
+async fn pushed(preparation: &mut Preparation<Message>, intents: Vec<Intent>) -> Result<()> {
+    let next = |stager: &timeline::Stager, mut intents: Vec<Intent>| {
+        let mut number = stager.auth().effect.number;
+        intents.retain(|intent| {
+            let next = intent.number == number + 1;
+            number += u64::from(next);
+            next
+        });
+        intents
+    };
+    let stager = (preparation.stager.as_ref()).context("missing preparation state")?;
+    let intents = next(stager, intents);
+    if intents.is_empty() {
+        return Ok(());
+    }
+    let permit = preparation.slot().await?;
+    let mut stager = preparation.write_stager().await?;
+    let (stager, batch) = tokio::task::spawn_blocking(move || {
+        let mut trace = obs::BatchTrace::new("jet_auth");
+        let _entered = trace.span.clone().entered();
+        // Another server may have been pushed some of them.
+        let intents = next(&stager, intents);
+        let mut prepared = None;
+        if !intents.is_empty() {
+            match stager.prepare_pushed(&intents) {
+                Ok(event) => prepared = Some(event),
+                Err(error) => {
+                    trace.preparation_failed();
+                    anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
+                    tracing::error!(error = format!("{error:#}"), "authintent refused");
+                }
+            }
+        }
+        let prefix = stager.prefix();
+        trace.prepared(prefix.milestone());
+        let batch = Batch {
+            trace,
+            prepared,
+            prefix,
+            replies: vec![],
+            _permit: permit,
+        };
+        Ok::<_, anyhow::Error>((stager, batch))
+    })
+    .await
+    .context("authintent preparation panicked")??;
+    preparation.stager = Some(stager);
+    preparation.send(Publication::Batch(batch)).await
 }
 
 async fn deltaflow(
@@ -313,8 +372,9 @@ async fn deltaflow(
     let mut revisions = BTreeMap::new();
     let (draft, outcomes) = loop {
         let decision;
+        let gate = preparation.context.gate.clone();
         (stager, batch, revisions, decision) = tokio::task::spawn_blocking(move || {
-            let decision = decide(&mut stager, &batch, &revisions)?;
+            let decision = decide(&mut stager, &gate, &batch, &revisions)?;
             Ok::<_, anyhow::Error>((stager, batch, revisions, decision))
         })
         .await
@@ -390,6 +450,9 @@ pub struct Endpoint {
     pub memory: Memory,
     /// The most requests one channel may have unanswered.
     window: usize,
+    door: Arc<Door<Message>>,
+    /// What this connection's client presented.
+    key: Option<Presented>,
 }
 
 /// A request handed on, and how its answer comes back.
@@ -428,7 +491,12 @@ impl Endpoint {
     }
 
     /// Queue `request` in a term of this server's own.
-    async fn submit(&self, term: &Arc<Term<Message>>, request: Request) -> Waiting {
+    async fn submit(
+        &self,
+        term: &Arc<Term<Message>>,
+        key: Option<Presented>,
+        request: Request,
+    ) -> Waiting {
         let Role::Leading(reign) = &term.role else {
             return Waiting::Unapplied;
         };
@@ -437,11 +505,33 @@ impl Endpoint {
         };
         let (reply, answer) = oneshot::channel();
         slot.send(Message::Deltaflow(Queued {
+            key,
             request,
             reply,
             trace: obs::Submission::new("deltaflow"),
         }));
         Waiting::Worker(term.clone(), answer)
+    }
+
+    /// Take the changes that a follower's Basin pushes.
+    async fn pushed(
+        &self,
+        term: &Term<Message>,
+        first: Intent,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let mut intents = vec![first];
+        while let Some(message) = Tuple::read(&mut recv).await? {
+            let Tuple::Authintent(intent) = message else {
+                bail!("not an authintent");
+            };
+            anyhow::ensure!(intents.len() < INTENTS, "too many authintents at once");
+            intents.push(intent);
+        }
+        if let Role::Leading(reign) = &term.role {
+            let _ = reign.queue.send(Message::Intents(intents)).await;
+        }
+        Ok(())
     }
 
     /// Cancellation loses nothing.
@@ -478,13 +568,17 @@ type Forward = (Request, oneshot::Sender<Option<Vec<u8>>>);
 
 /// Carry one client channel's requests to the leader, and its replies back. A
 /// dropped reply is one whose outcome is unknown.
-async fn upstream(term: Arc<Term<Message>>, mut requests: mpsc::UnboundedReceiver<Forward>) {
+async fn upstream(
+    term: Arc<Term<Message>>,
+    key: Option<Presented>,
+    mut requests: mpsc::UnboundedReceiver<Forward>,
+) {
     let Role::Following(link, _) = &term.role else {
         return;
     };
     let opened = async {
         let (mut send, recv) = link.open().await?;
-        send.write_all(&Tuple::Channel.encode()?).await?;
+        send.write_all(&Tuple::Channel { key }.encode()?).await?;
         Ok::<_, anyhow::Error>((send, recv))
     };
     let Ok((mut send, mut recv)) = opened.await else {
@@ -594,7 +688,7 @@ impl Lane {
             self.leader = None;
             if let Role::Following(..) = &term.role {
                 let (leader, requests) = mpsc::unbounded_channel();
-                tokio::spawn(upstream(term.clone(), requests));
+                tokio::spawn(upstream(term.clone(), endpoint.key.clone(), requests));
                 self.leader = Some(leader);
             }
             self.term = Some(term.clone());
@@ -615,7 +709,11 @@ impl Lane {
                         _ => Waiting::Unknown,
                     }
                 }
-                _ => endpoint.submit(&term, request.clone()).await,
+                _ => {
+                    endpoint
+                        .submit(&term, endpoint.key.clone(), request.clone())
+                        .await
+                }
             };
         }
     }
@@ -757,7 +855,11 @@ impl Desk for Endpoint {
         mut send: SendStream,
         mut recv: RecvStream,
     ) -> Result<()> {
-        anyhow::ensure!(first == Tuple::Channel, "not a Jet channel");
+        let key = match first {
+            Tuple::Channel { key } => key,
+            Tuple::Authintent(first) => return self.pushed(&term, first, recv).await,
+            _ => bail!("not a Jet request"),
+        };
         let _channel = self
             .channels
             .try_acquire()
@@ -778,7 +880,7 @@ impl Desk for Endpoint {
                 let request = request.held_by(|bytes| self.memory.hold(bytes));
                 let size = request.bytes().len().min(CHANNEL_BYTES) as u32;
                 let room = held.clone().acquire_many_owned(size).await?;
-                let waiting = self.submit(&term, request).await;
+                let waiting = self.submit(&term, key.clone(), request).await;
                 if submitted.send((waiting, room)).await.is_err() {
                     break;
                 }
@@ -828,6 +930,16 @@ fn policy(origins: Arc<[String]>, memory: Memory) -> Policy {
     }
 }
 
+/// The MIME type and bearer type of RSocket's authentication extension.
+const AUTHENTICATION: &str = "message/x.rsocket.authentication.v0";
+const BEARER: u8 = 0x81;
+fn presented(setup: &Setup) -> Option<Presented> {
+    let metadata = setup.payload.metadata.as_ref();
+    let metadata = metadata.filter(|_| setup.metadata_mime == AUTHENTICATION)?;
+    let token = metadata.strip_prefix(&[BEARER])?;
+    Some(Presented::new(std::str::from_utf8(token).ok()?))
+}
+
 async fn connection(
     stream: TcpStream,
     policy: Policy,
@@ -835,9 +947,19 @@ async fn connection(
 ) -> Result<(), SocketError> {
     let mut stop = endpoint.stop.clone();
     let (open, opened) = oneshot::channel::<RSocket>();
-    let serving = websocket::serve_public(stream, &policy, |_: Setup, socket| async move {
+    let serving = websocket::serve_public(stream, &policy, |setup: Setup, socket| async move {
+        let key = presented(&setup);
+        let refused = |why: &str| Err(Refusal::new(code::REJECTED_SETUP, why));
+        match endpoint.door.admits(key.as_ref()).await {
+            Ok(true) => {}
+            Ok(false) => return refused(basinsync::auth::Refusal::Unauthenticated.message()),
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "API key lookup failed");
+                return refused("unable to look up the API key now");
+            }
+        }
         let _ = open.send(socket);
-        Ok(endpoint)
+        Ok(Endpoint { key, ..endpoint })
     });
     tokio::pin!(serving);
     let socket = tokio::select! {
@@ -894,6 +1016,7 @@ pub struct Jet {
     /// Ends once its connections and pipeline have.
     pub task: tokio::task::JoinHandle<()>,
     pub report: Report,
+    pub half: Half,
     pub post: Post<Message>,
     pub endpoint: Endpoint,
 }
@@ -922,8 +1045,13 @@ pub async fn start(
     let (closing, closed) = watch::channel(false);
     let (shutdown, shutdown_rx) = watch::channel(false);
     let snapshots = watch::Sender::new(None);
+    let gate = basin.gate.clone();
+    let place = site.clone();
     let station = Station::new(site, settings, basin, snapshots, &state, peers);
+    let door = Door::new(gate, place, station.route(), station.published());
     let endpoint = Endpoint {
+        door: Arc::new(door),
+        key: None,
         route: station.route(),
         published: station.published(),
         stop: closed,
@@ -933,6 +1061,10 @@ pub async fn start(
         window,
     };
     let (report, post) = (station.report(), station.post());
+    let half = Half {
+        route: station.route(),
+        published: station.published(),
+    };
     tracing::info!(address = %listener.local_addr()?, next_milestone = %next, "Jet ready");
     let mut worker = tokio::spawn(station.run(state, shutdown_rx));
     let policy = policy(origins, endpoint.memory.clone());
@@ -958,6 +1090,7 @@ pub async fn start(
     Ok(Jet {
         task,
         report,
+        half,
         post,
         endpoint,
     })

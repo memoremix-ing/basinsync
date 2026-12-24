@@ -1,3 +1,6 @@
+[api-key]: <glossary/api-key.md>
+[auth-protocol]: <auth-protocol.md>
+[authintent]: <glossary/authintent.md>
 [basin]: <glossary/basin.md>
 [basin-timeline]: <basin-timeline.md>
 [causal-consistency]: <glossary/causal-consistency.md>
@@ -130,12 +133,14 @@ type RedirectCommand = Command<"sync.memoremix.com", "sts/0/databasin/redirect",
   endpoint: string | null;  // the EndpointId that leads, if the sender knows
 }>;
 type ForwardCommand = Command<"sync.memoremix.com", "sts/0/databasin/forward", {
-  method: string; target: string; type: string | null; body: Uint8Array;
+  method: string; target: string; type: string | null; key: Hex384 | null; body: Uint8Array;
 }>;
 type ForwardedCommand = Command<"sync.memoremix.com", "sts/0/databasin/forwarded", {
   response: null | { status: number; type: string | null; body: Uint8Array };
 }>;
-type ChannelCommand = Command<"sync.memoremix.com", "sts/0/databasin/channel", {}>;
+type ChannelCommand = Command<"sync.memoremix.com", "sts/0/databasin/channel", {
+  key: Hex384 | null;
+}>;
 type RepliedCommand = Command<"sync.memoremix.com", "sts/0/databasin/replied", {
   reply: null | Uint8Array;  // a DeltaflowReply message
 }>;
@@ -153,18 +158,22 @@ redirect-command = command<"sync.memoremix.com", "sts/0/databasin/redirect", {
   endpoint: tstr / null,  ; the EndpointId that leads, if the sender knows
 }>
 forward-command = command<"sync.memoremix.com", "sts/0/databasin/forward", {
-  method: tstr, target: tstr, type: tstr / null, body: bstr,
+  method: tstr, target: tstr, type: tstr / null, key: hex384 / null, body: bstr,
 }>
 forwarded-command = command<"sync.memoremix.com", "sts/0/databasin/forwarded", {
   response: { status: uint, type: tstr / null, body: bstr } / null,
 }>
-channel-command = command<"sync.memoremix.com", "sts/0/databasin/channel", {}>
+channel-command = command<"sync.memoremix.com", "sts/0/databasin/channel", {
+  key: hex384 / null,
+}>
 replied-command = command<"sync.memoremix.com", "sts/0/databasin/replied", {
   reply: bstr / null,  ; reply: a deltaflow-reply message
 }>
 ```
 
-`type` is the `Content-Type`. A `null` answer says that the server isn't leading,
+`type` is the `Content-Type`, and `key` the *digest*[~][auth-protocol] of the
+*API key*[~][api-key] that the client presented, if any. It is as good as the key to a
+*leader*[~][leader], and isn't what the bucket stores. A `null` answer says that the server isn't leading,
 and promises that the request was not and will not be applied.
 
 ### Updates
@@ -210,6 +219,10 @@ API to *followers*[~][follower]. A *Basin*[~][basin] request takes one stream: a
 the other; after one `null`, the rest are `null` too. The *leader*[~][leader] treats
 them as its own clients', with the same limits, and the *follower*[~][follower]
 grants its clients only the credit it can hold.
+
+A *follower*[~][follower] of the *Jet*[~][jet] whose *Basin*[~][basin] leads pushes
+*authintents*[~][authintent] over a stream of its own, which carries nothing else and
+has no answer. A server that isn't leading ignores it.
 
 The *follower*[~][follower] keeps a request answered `null` for the next
 *leader*[~][leader], which may be itself. It never forwards one for another

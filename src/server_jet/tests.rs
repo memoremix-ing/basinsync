@@ -5,6 +5,7 @@
 //! drops every task.
 use super::*;
 use crate::fake_s3::{Fake, Gate, Held, Kind};
+use crate::server_auth::Seat;
 use basinsync::{
     analogue, checksum,
     deltaflow::{Append, Position, encode},
@@ -126,11 +127,12 @@ impl Server {
             let state = timeline::recover(&site).await?;
             let snapshots = watch::Sender::new(None);
             let recorded = snapshots.subscribe();
-            let station = Station::new(site, settings(), (), snapshots, &state, None);
+            let station = Station::new(site, settings(), Seat::default(), snapshots, &state, None);
             let route = station.route();
             let basin = Basin {
                 route: route.clone(),
                 published: recorded,
+                gate: basinsync::auth::Gate::default(),
             };
             tokio::spawn(station.run(state, basin_stop_rx));
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -238,9 +240,21 @@ pub(crate) struct Client {
 }
 impl Client {
     pub(crate) async fn connect(address: SocketAddr) -> Result<Self, RSocketError> {
+        Self::present(address, None).await
+    }
+    pub(crate) async fn present(
+        address: SocketAddr,
+        key: Option<&str>,
+    ) -> Result<Self, RSocketError> {
+        let mut setup = Setup::default();
+        if let Some(key) = key {
+            setup.metadata_mime = AUTHENTICATION.into();
+            let metadata = [&[BEARER], key.as_bytes()].concat();
+            setup.payload = Payload::new("").with_metadata(metadata);
+        }
         let url = format!("ws://{address}");
         let limits = Limits::default();
-        let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
+        let socket = websocket::connect(&url, &setup, limits, NoResponder).await?;
         Ok(Self {
             socket,
             channel: None,
@@ -559,7 +573,7 @@ fn a_jet_that_loses_a_race_stops_alone() -> Result<()> {
 
         let (reply, revisions) = oneshot::channel();
         let flows = vec!["a".into()];
-        let lookup = super::super::Message::Revisions { flows, reply };
+        let lookup = super::super::Message::Revisions(Lookup { flows, reply });
         assert!(
             one.process()
                 .basin

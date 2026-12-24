@@ -18,7 +18,7 @@ fn main() -> Result<()> {
             || arg == "--heap"
             || arg == "--graph"
     }) {
-        let state = basinsync::turso::State::from_image(std::fs::read(
+        let state = basinsync::turso::State::from_image(&std::fs::read(
             args.get(2)
                 .ok_or_else(|| anyhow::anyhow!("missing database path"))?,
         )?)?;
@@ -94,7 +94,7 @@ fn main() -> Result<()> {
         let path = directory.path().join("fixture.turso");
         std::fs::write(
             &path,
-            basinsync::turso::State::genesis(Reservoir::Basin)?.image,
+            basinsync::turso::State::genesis(Reservoir::Basin)?.image()?,
         )?;
         {
             let db = Database::open(
@@ -113,7 +113,7 @@ fn main() -> Result<()> {
         // A documented first event: both databases' edits, with the padded
         // image as default.turso's initial image, which readers adopt.
         let mut basin = timeline::State {
-            database: Some(basinsync::turso::State::from_image(std::fs::read(path)?)?),
+            database: Some(basinsync::turso::State::from_image(&std::fs::read(path)?)?),
             ..timeline::State::default()
         };
         let prepared = basin.prepare_wal(vec![event::FlowCommand { markers }])?;

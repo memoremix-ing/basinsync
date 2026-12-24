@@ -5,10 +5,7 @@ use sha2::{Digest, Sha384};
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use turso_core::{
     Buffer, CheckpointMode, Completion, ConnectOpts, Connection, Database, File, IO, IOExt,
@@ -32,7 +29,7 @@ use cleanup::enqueue_sweeping;
 pub const ID: &str = "default.turso";
 pub const VERSION: &str = "0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88";
 pub const PAGE_SIZE: usize = 16384;
-pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); CREATE TABLE flows (id TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>'')); CREATE TABLE marker_ranges (flow TEXT NOT NULL, downstream TEXT NOT NULL, upstream TEXT NOT NULL, blob_offset INTEGER NOT NULL CHECK(blob_offset>=0), content_length INTEGER NOT NULL CHECK(content_length>=0), sha384 TEXT NOT NULL, PRIMARY KEY(flow, downstream)); CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream); CREATE TABLE userspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL, etag TEXT NOT NULL, promoted DATETIME NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}'); CREATE INDEX userspace_nodes_promotion ON userspace_nodes(promoted,marked); CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed,id); CREATE TABLE sweeping_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX sweeping_tasks_prioritized ON sweeping_tasks(prioritized,flow,viewpoint); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE userspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node, retainer), CHECK(retainer<node)); CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node); INSERT INTO basin VALUES (1, '0');";
+pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); CREATE TABLE flows (id TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>'')); CREATE TABLE marker_ranges (flow TEXT NOT NULL, downstream TEXT NOT NULL, upstream TEXT NOT NULL, blob_offset INTEGER NOT NULL CHECK(blob_offset>=0), content_length INTEGER NOT NULL CHECK(content_length>=0), sha384 TEXT NOT NULL, PRIMARY KEY(flow, downstream)); CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream); CREATE TABLE userspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL, etag TEXT NOT NULL, promoted DATETIME NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}'); CREATE INDEX userspace_nodes_promotion ON userspace_nodes(promoted,marked); CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed,id); CREATE TABLE sweeping_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX sweeping_tasks_prioritized ON sweeping_tasks(prioritized,flow,viewpoint); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE userspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node, retainer), CHECK(retainer<node)); CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node); CREATE TABLE authintents (number INTEGER PRIMARY KEY, command BLOB NOT NULL, confirmed TEXT); INSERT INTO basin VALUES (1, '0');";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Blob(#[serde(with = "serde_bytes")] pub Vec<u8>);
@@ -237,52 +234,68 @@ pub(crate) fn revision(text: &str) -> Result<uuid::Uuid> {
     Ok(uuid)
 }
 
+/// One version of a database, on disk, or the one that a writer is making.
 pub struct State {
     native: Native,
-    pub image: Vec<u8>,
+    view: Option<Arc<cow::View>>,
 }
 
 impl State {
     pub fn genesis(reservoir: Reservoir) -> Result<Self> {
-        Self::genesis_schema(&match reservoir {
+        let schema = match reservoir {
             Reservoir::Basin => SCHEMA.into(),
             Reservoir::Jet => crate::deltaflow::schema(),
-        })
+        };
+        Self::genesis_schema(ID, &schema)
     }
     /// The Reservoir this database belongs to.
     pub fn owner(&self) -> Result<Reservoir> {
         owner(&self.native.conn)
     }
-    pub(crate) fn genesis_schema(schema: &str) -> Result<Self> {
-        let native = Native::open(&[], None)?;
+    pub(crate) fn genesis_schema(name: &str, schema: &str) -> Result<Self> {
+        let store = cow::Store::temporary_named(&[], name)?;
+        let native = Native::connect(&store, None)?;
         native.conn.pragma_update("page_size", PAGE_SIZE)?;
         native.conn.pragma_update("journal_mode", "'mvcc'")?;
         native.conn.set_portable_logical_changes_enabled(true);
         native.conn.execute(schema)?;
-        native.checkpoint()?;
-        let image = native.image()?;
-        ensure!(
-            image.len().is_multiple_of(PAGE_SIZE),
-            "invalid genesis page size"
-        );
-        Ok(Self { native, image })
+        native.settle(&store)
     }
 
-    pub fn from_image(image: Vec<u8>) -> Result<Self> {
+    pub fn from_image(image: &[u8]) -> Result<Self> {
+        Self::named(ID, image)
+    }
+    pub(crate) fn named(name: &str, image: &[u8]) -> Result<Self> {
+        Self::latest_in(&cow::Store::temporary_named(image, name)?)
+    }
+    /// What `store` has now.
+    pub(crate) fn latest_in(store: &Arc<cow::Store>) -> Result<Self> {
+        Self::at(store.pin()?)
+    }
+    pub(crate) fn at(view: Arc<cow::View>) -> Result<Self> {
         ensure!(
-            image.len() >= PAGE_SIZE && image.len().is_multiple_of(PAGE_SIZE),
+            view.size() >= PAGE_SIZE as u64 && view.size().is_multiple_of(PAGE_SIZE as u64),
             "invalid database length"
         );
-        ensure!(
-            image[16..18] == (PAGE_SIZE as u16).to_be_bytes(),
-            "expected 16 KiB pages"
-        );
-        let native = Native::open(&image, None)?;
+        ensure!(view.page_size()? == PAGE_SIZE, "expected 16 KiB pages");
+        let native = Native::read(&view)?;
         ensure!(
             native.conn.pragma_query("journal_mode")? == vec![vec![Value::build_text("mvcc")]],
             "expected MVCC"
         );
-        Ok(Self { native, image })
+        let view = Some(view);
+        Ok(Self { native, view })
+    }
+    pub(crate) fn view(&self) -> Result<&Arc<cow::View>> {
+        (self.view.as_ref()).ok_or_else(|| anyhow::anyhow!("a writer's database has no version"))
+    }
+    /// All of its bytes, to compare or to put in an event that starts a history.
+    pub fn image(&self) -> Result<Vec<u8>> {
+        self.view()?.image()
+    }
+    /// The state that these pages, once checked, make of this one.
+    pub(crate) fn install(&self, size: u64, pages: &BTreeMap<u64, Vec<u8>>) -> Result<Self> {
+        Self::at(self.view()?.install(size, pages)?)
     }
 
     pub(crate) fn connection(&self) -> &Arc<Connection> {
@@ -292,14 +305,12 @@ impl State {
         reservoir: Reservoir,
         milestone: &num_bigint::BigUint,
     ) -> Result<Self> {
-        let mut state = Self::genesis_schema(&crate::kernel::schema(reservoir))?;
-        state.native.conn.execute(format!(
-            "UPDATE {} SET milestone='{milestone}'; UPDATE kernel_state SET activity='{milestone}'",
+        let schema = format!(
+            "{} UPDATE {} SET milestone='{milestone}'; UPDATE kernel_state SET activity='{milestone}'",
+            crate::kernel::schema(reservoir),
             reservoir.name()
-        ))?;
-        state.native.checkpoint()?;
-        state.image = state.native.image()?;
-        Ok(state)
+        );
+        Self::genesis_schema(crate::kernel::ID, &schema)
     }
     /// Whether it has recorded no Flow.
     pub fn is_empty(&self) -> Result<bool> {
@@ -427,6 +438,18 @@ impl State {
         Ok(value)
     }
 
+    /// A branch that a test can change through its connection.
+    #[cfg(test)]
+    pub(crate) fn writable(&self) -> Result<Self> {
+        let (native, _) = self.branch(None)?;
+        Ok(Self { native, view: None })
+    }
+    /// A branch to change, after what `log` adds.
+    fn branch(&self, log: Option<&[u8]>) -> Result<(Native, Arc<cow::Store>)> {
+        let store = cow::Store::fork(self.view()?.clone())?;
+        Ok((Native::connect(&store, log)?, store))
+    }
+
     pub fn stage(
         &self,
         milestone: &str,
@@ -443,11 +466,11 @@ impl State {
         first: bool,
         observed: &mut impl FnMut(&str),
     ) -> Result<(Self, Edit)> {
-        let native = Native::open(&self.image, None)?;
-        observed("open_copy");
-        Self::transact(&native, milestone, markers)?;
+        let branch = self.branch(None)?;
+        observed("open_branch");
+        Self::transact(&branch.0, milestone, markers)?;
         observed("transaction");
-        self.capture_observed(native, first, observed)
+        self.capture_observed(branch, first, observed)
     }
 
     fn transact(
@@ -526,26 +549,17 @@ impl State {
     }
 
     #[cfg(test)]
-    fn capture(&self, native: Native, first: bool) -> Result<(Self, Edit)> {
-        self.capture_observed(native, first, &mut |_| {})
+    fn capture(&self, branch: (Native, Arc<cow::Store>), first: bool) -> Result<(Self, Edit)> {
+        self.capture_observed(branch, first, &mut |_| {})
     }
 
     fn capture_observed(
         &self,
-        native: Native,
+        (native, store): (Native, Arc<cow::Store>),
         first: bool,
         observed: &mut impl FnMut(&str),
     ) -> Result<(Self, Edit)> {
-        self.capture_policy(native, first, true, observed)
-    }
-
-    fn capture_policy(
-        &self,
-        native: Native,
-        first: bool,
-        verify: bool,
-        observed: &mut impl FnMut(&str),
-    ) -> Result<(Self, Edit)> {
+        let before = self.image()?;
         let log = read_file(&*native.io, &*native.storage.get_logical_log_file())?;
         let frames = std::mem::take(&mut *native.storage.frames.lock().unwrap());
         ensure!(
@@ -557,40 +571,35 @@ impl State {
             "captured logical frame differs from log"
         );
         let logical = LogicalFrames {
-            base: first.then(|| Blob(self.image.clone())),
+            base: first.then(|| Blob(before.clone())),
             header: Blob(log[..LOG_HDR_SIZE].to_vec()),
             frames,
         };
         validate_log(&native.io, native.storage.get_logical_log_file(), log.len())?;
         observed("logical_capture");
-        native.checkpoint()?;
+        let next = native.settle(&store)?;
         observed("checkpoint");
-        let image = native.image()?;
+        let image = next.image()?;
         observed("image_read");
-        let physical = PhysicalFrames::between(&self.image, &image);
+        let physical = PhysicalFrames::between(&before, &image);
         observed("page_diff_hash");
         let edit = Edit {
             version: VERSION.into(),
             logical,
             physical,
         };
-        if verify {
-            let replayed = edit.ingest_logical(&self.image)?;
-            ensure!(
-                replayed.image == image,
-                "logical replay differs from captured physical state"
-            );
-        }
+        ensure!(
+            edit.ingest_logical(self)?.image()? == image,
+            "logical replay differs from captured physical state"
+        );
         observed("logical_replay_verify");
-        Ok((Self { native, image }, edit))
+        Ok((next, edit))
     }
 
-    pub fn ingest_logical(base: &[u8], logical: &LogicalFrames) -> Result<Self> {
+    pub fn ingest_logical(before: &Self, logical: &LogicalFrames) -> Result<Self> {
         let log = logical.validated_bytes()?;
-        let native = Native::open(base, Some(&log))?;
-        native.checkpoint()?;
-        let image = native.image()?;
-        Ok(Self { native, image })
+        let (native, store) = before.branch(Some(&log))?;
+        native.settle(&store)
     }
 }
 
@@ -604,16 +613,16 @@ impl Edit {
         Ok(())
     }
 
-    pub fn ingest_logical(&self, before: &[u8]) -> Result<State> {
+    pub fn ingest_logical(&self, before: &State) -> Result<State> {
         self.validate_version()?;
         ensure!(
-            hash(before) == self.physical.before,
+            before.view()?.digest()? == self.physical.before,
             "logical edit base mismatch"
         );
         let state = State::ingest_logical(before, &self.logical)?;
         ensure!(
-            state.image.len() as u64 == self.physical.size
-                && hash(&state.image) == self.physical.after,
+            state.view()?.size() == self.physical.size
+                && state.view()?.digest()? == self.physical.after,
             "logical edit result mismatch"
         );
         Ok(state)
@@ -658,21 +667,16 @@ impl PhysicalFrames {
         }
     }
 
-    pub fn ingest(&self, before: &[u8]) -> Result<Vec<u8>> {
-        ensure!(hash(before) == self.before, "physical edit base mismatch");
-        let size = usize::try_from(self.size)?;
+    pub fn ingest(&self, before: &State) -> Result<State> {
         ensure!(
-            size >= PAGE_SIZE && size.is_multiple_of(PAGE_SIZE),
+            before.view()?.digest()? == self.before,
+            "physical edit base mismatch"
+        );
+        ensure!(
+            self.size >= PAGE_SIZE as u64 && self.size.is_multiple_of(PAGE_SIZE as u64),
             "invalid database size"
         );
-        ensure!(
-            size <= before
-                .len()
-                .saturating_add(self.pages.len().saturating_mul(PAGE_SIZE)),
-            "uncovered database growth"
-        );
-        let mut after = before.to_vec();
-        after.resize(size, 0);
+        let mut pages = BTreeMap::new();
         let mut previous = 0;
         for page in &self.pages {
             ensure!(
@@ -681,11 +685,14 @@ impl PhysicalFrames {
                     && page.data.0.len() == PAGE_SIZE,
                 "invalid page frame"
             );
-            let start = (page.number as usize - 1) * PAGE_SIZE;
-            after[start..start + PAGE_SIZE].copy_from_slice(&page.data.0);
+            pages.insert(page.number, page.data.0.clone());
             previous = page.number;
         }
-        ensure!(hash(&after) == self.after, "physical edit result mismatch");
+        let after = before.install(self.size, &pages)?;
+        ensure!(
+            after.view()?.digest()? == self.after,
+            "physical edit result mismatch"
+        );
         Ok(after)
     }
 }
@@ -694,38 +701,76 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha384::digest(bytes))
 }
 
+/// Where this server keeps files that it may lose.
+fn local_directory() -> Result<tempfile::TempDir> {
+    let root = std::env::var_os("BASINSYNC_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(".local/state"));
+    std::fs::create_dir_all(&root)?;
+    Ok(tempfile::Builder::new()
+        .prefix("basinsync-")
+        .tempdir_in(root)?)
+}
+
+/// A branch of a database that no event or backup has, so nothing captures it.
+pub(crate) struct Branch {
+    native: Native,
+    store: Arc<cow::Store>,
+}
+impl Branch {
+    pub(crate) fn of(view: Arc<cow::View>, name: &str) -> Result<Self> {
+        let store = cow::Store::fork_as(view, name)?;
+        let native = Native::connect_at(store.io(), store.path().into(), None, false)?;
+        native.conn.pragma_update("cache_size", -2048)?;
+        Ok(Self { native, store })
+    }
+    /// Make its next version. Go back to a branch of the one before if that fails.
+    pub(crate) fn transaction(
+        &self,
+        change: impl FnOnce(&Arc<Connection>) -> Result<()>,
+    ) -> Result<()> {
+        let conn = &self.native.conn;
+        conn.execute("BEGIN CONCURRENT")?;
+        change(conn)?;
+        conn.execute("COMMIT")?;
+        self.native.checkpoint()?;
+        self.store.seal();
+        Ok(())
+    }
+    pub(crate) fn snapshot(&self) -> Result<Arc<cow::View>> {
+        self.store.pin()
+    }
+}
+
 struct Native {
     conn: Arc<Connection>,
     io: Arc<dyn IO>,
     storage: Arc<CapturedStorage>,
-    path: String,
 }
 impl Native {
-    fn open(image: &[u8], log: Option<&[u8]>) -> Result<Self> {
-        Self::open_with_capture(image, log, true)
+    /// To change what `store` has, once.
+    fn connect(store: &Arc<cow::Store>, log: Option<&[u8]>) -> Result<Self> {
+        Self::connect_at(store.io(), store.path().into(), log, true)
     }
-
-    fn open_with_capture(image: &[u8], log: Option<&[u8]>, capture: bool) -> Result<Self> {
-        Self::open_on(Arc::new(MemoryIO::new()), image, log, capture)
+    fn read(view: &Arc<cow::View>) -> Result<Self> {
+        let (conn, io) = view.open()?;
+        // Never written, as the connection cannot write.
+        let log = io.open_file("unused-log", OpenFlags::default(), false)?;
+        Ok(Self {
+            conn,
+            storage: Arc::new(CapturedStorage {
+                inner: Arc::new(Storage::new(log, io.clone(), None)),
+                frames: Mutex::default(),
+            }),
+            io,
+        })
     }
-
-    fn open_on(io: Arc<dyn IO>, image: &[u8], log: Option<&[u8]>, capture: bool) -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = format!("basinsync-{}.turso", NEXT.fetch_add(1, Ordering::Relaxed));
-        Self::open_at(io, path, image, log, capture)
-    }
-
-    fn open_at(
-        io: Arc<dyn IO>,
-        path: String,
-        image: &[u8],
-        log: Option<&[u8]>,
-        capture: bool,
-    ) -> Result<Self> {
-        let file = io.open_file(&path, OpenFlags::default(), false)?;
-        write_file(&*io, &*file, image)?;
-        drop(file);
-        Self::connect_at(io, path, log, capture)
+    /// Checkpoint, close, and read what `store` then has.
+    fn settle(self, store: &Arc<cow::Store>) -> Result<State> {
+        self.checkpoint()?;
+        drop(self);
+        store.seal();
+        State::latest_in(store)
     }
     fn connect_at(
         io: Arc<dyn IO>,
@@ -752,24 +797,13 @@ impl Native {
             }),
         )?;
         let conn = db.connect(ConnectOpts::new())?;
-        Ok(Self {
-            conn,
-            io,
-            storage,
-            path,
-        })
+        Ok(Self { conn, io, storage })
     }
     fn checkpoint(&self) -> Result<()> {
         self.conn.checkpoint(CheckpointMode::Truncate {
             upper_bound_inclusive: None,
         })?;
         Ok(())
-    }
-    fn image(&self) -> Result<Vec<u8>> {
-        read_file(
-            &*self.io,
-            &*self.io.open_file(&self.path, OpenFlags::default(), false)?,
-        )
     }
 }
 pub(crate) fn rows(
@@ -852,15 +886,15 @@ mod tests {
         let b = first.flow_revision("b")?.unwrap();
         assert_eq!(a.get_version_num(), 4);
         assert_ne!(a, b);
-        assert_eq!(
-            edit.ingest_logical(&genesis.image)?.flow_revision("a")?,
-            Some(a)
-        );
+        assert_eq!(edit.ingest_logical(&genesis)?.flow_revision("a")?, Some(a));
         let (next, edit) = first.stage("2", &BTreeMap::from([("a".into(), make("1"))]), false)?;
         assert_eq!(next.flow_revision("a")?, Some(a));
         assert_eq!(next.flow_revision("b")?, Some(b));
-        assert_eq!(edit.ingest_logical(&first.image)?.image, next.image);
-        assert_eq!(State::from_image(next.image)?.flow_revision("a")?, Some(a));
+        assert_eq!(edit.ingest_logical(&first)?.image()?, next.image()?);
+        assert_eq!(
+            State::from_image(&next.image()?)?.flow_revision("a")?,
+            Some(a)
+        );
         Ok(())
     }
     #[test]
@@ -875,11 +909,10 @@ mod tests {
             blob: vec![],
         };
         let (next, edit) = state.stage("1", &BTreeMap::from([("a".into(), marker)]), true)?;
-        let physical = edit.physical.ingest(&state.image)?;
-        assert_eq!(next.image, physical);
-        let logical = edit.ingest_logical(&state.image)?;
-        assert_eq!(hash(&logical.image), hash(&physical));
-        assert_eq!(logical.image, physical);
+        let logical = edit.ingest_logical(&state)?;
+        let physical = edit.physical.ingest(&state)?.image()?;
+        assert_eq!(next.image()?, physical);
+        assert_eq!(logical.image()?, physical);
         assert_eq!(logical.flows()?["a"].decimal(), "0");
         Ok(())
     }
@@ -888,11 +921,11 @@ mod tests {
         let decoded = Edit::deserialize(flexbuffers::Reader::get_root(bytes.as_slice())?)?;
         let edit = &decoded;
         assert_eq!(edit.version, VERSION);
-        let image = edit.physical.ingest(&base.image)?;
-        let logical = edit.ingest_logical(&base.image)?;
-        assert_eq!(logical.image, image, "logical and physical images differ");
-        assert_eq!(image, next.image);
-        let reopened = State::from_image(image)?;
+        let logical = edit.ingest_logical(base)?.image()?;
+        let reopened = edit.physical.ingest(base)?;
+        let image = reopened.image()?;
+        assert_eq!(logical, image, "logical and physical images differ");
+        assert_eq!(image, next.image()?);
         assert_eq!(reopened.flows()?, next.flows()?);
         assert_eq!(reopened.milestone()?, next.milestone()?);
         let result = reopened.native.conn.pragma_query("integrity_check")?;
@@ -932,7 +965,7 @@ mod tests {
             assert_reconstruction(&state, &next, &edit)?;
             state = next;
         }
-        assert!(state.image.len() > PAGE_SIZE * 10);
+        assert!(state.image()?.len() > PAGE_SIZE * 10);
         Ok(())
     }
 
@@ -961,7 +994,7 @@ mod tests {
             "DELETE FROM flows; UPDATE basin SET milestone = '4'",
             "INSERT INTO flows VALUES ('reused', '0', '00000000-0000-4000-8000-000000000001'); UPDATE basin SET milestone = '5'",
         ] {
-            let native = Native::open(&state.image, None)?;
+            let (native, store) = state.branch(None)?;
             native.conn.set_portable_logical_changes_enabled(true);
             native.conn.execute(
                 "BEGIN CONCURRENT; INSERT INTO flows VALUES ('abandoned', '999', '00000000-0000-4000-8000-000000000001'); ROLLBACK",
@@ -969,7 +1002,7 @@ mod tests {
             native.conn.execute("BEGIN CONCURRENT")?;
             native.conn.execute(sql)?;
             native.conn.execute("COMMIT")?;
-            let (next, edit) = state.capture(native, false)?;
+            let (next, edit) = state.capture((native, store), false)?;
             assert_reconstruction(&state, &next, &edit)?;
             assert!(next.latest("abandoned")?.is_none());
             state = next;
@@ -1017,18 +1050,19 @@ mod tests {
             },
         )]);
         let (_, edit) = state.stage("1", &markers, true)?;
+        let other = State::genesis(Reservoir::Jet)?;
         for length in 0..edit.logical.frames[0].0.len() {
             let mut bad = edit.logical.clone();
             bad.frames[0].0.truncate(length);
             assert!(
-                State::ingest_logical(&state.image, &bad).is_err(),
+                State::ingest_logical(&state, &bad).is_err(),
                 "accepted logical prefix {length}"
             );
         }
         for position in [0, 10, edit.logical.frames[0].0.len() - 1] {
             let mut bad = edit.logical.clone();
             bad.frames[0].0[position] ^= 1;
-            assert!(State::ingest_logical(&state.image, &bad).is_err());
+            assert!(State::ingest_logical(&state, &bad).is_err());
         }
         for position in 0..edit.logical.header.0.len() {
             let mut bad = edit.logical.clone();
@@ -1040,19 +1074,19 @@ mod tests {
         }
         let mut bad = edit.logical.clone();
         bad.frames.push(bad.frames[0].clone());
-        assert!(State::ingest_logical(&state.image, &bad).is_err());
+        assert!(State::ingest_logical(&state, &bad).is_err());
         let mut bad = edit.physical.clone();
         bad.pages.reverse();
-        assert!(bad.ingest(&state.image).is_err());
+        assert!(bad.ingest(&state).is_err());
         let mut bad = edit.physical.clone();
         bad.pages[0].data.0[0] ^= 1;
-        assert!(bad.ingest(&state.image).is_err());
-        assert!(edit.physical.ingest(&[]).is_err());
-        assert!(edit.ingest_logical(&[]).is_err());
+        assert!(bad.ingest(&state).is_err());
+        assert!(edit.physical.ingest(&other).is_err());
+        assert!(edit.ingest_logical(&other).is_err());
         let mut bad = edit.clone();
         bad.version = "incompatible".into();
         assert!(
-            bad.ingest_logical(&state.image)
+            bad.ingest_logical(&state)
                 .err()
                 .unwrap()
                 .to_string()
@@ -1060,10 +1094,10 @@ mod tests {
         );
         let mut bad = edit.clone();
         bad.physical.after = "00".repeat(48);
-        assert!(bad.ingest_logical(&state.image).is_err());
+        assert!(bad.ingest_logical(&state).is_err());
         let mut bad = edit.physical.clone();
         bad.pages.clear();
-        assert!(bad.ingest(&state.image).is_err());
+        assert!(bad.ingest(&state).is_err());
         Ok(())
     }
 }

@@ -132,6 +132,8 @@ pub async fn http(request: Request, next: Next) -> Response {
         ("PUT", "/api/v0/epilogue") => "commit",
         ("POST", "/api/v0/userspace/heap/reserve") => "reserve",
         ("GET", "/api/v0/epilogue/status") => "status",
+        (_, path) if path.starts_with("/api/v0/keys") => "keys",
+        (_, path) if path.starts_with("/api/v0/openfga/") => "openfga",
         _ => "other",
     };
     let id = uuid::Uuid::new_v4().to_string();

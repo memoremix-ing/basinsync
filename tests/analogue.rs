@@ -65,8 +65,8 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
         expected.apply_entry(m, original)?;
     }
     assert_eq!(
-        actual.database.unwrap().image,
-        expected.database.unwrap().image
+        actual.database.unwrap().image()?,
+        expected.database.unwrap().image()?
     );
     assert_eq!(
         index.range(&2u8.into(), &4u8.into())?,
@@ -290,8 +290,8 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
     assert_eq!(range.start, logical);
     assert_ne!(physical, logical);
     assert_eq!(
-        recovered.database.unwrap().image,
-        expected.database.unwrap().image
+        recovered.database.unwrap().image()?,
+        expected.database.unwrap().image()?
     );
     Ok(())
 }

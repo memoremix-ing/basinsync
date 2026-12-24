@@ -348,12 +348,11 @@ mod tests {
         let base = state
             .database
             .as_ref()
-            .map(|s| s.image.clone())
-            .or_else(|| edit.logical.base.as_ref().map(|b| b.0.clone()))
-            .unwrap();
-        let logical = State::ingest_logical(&base, &edit.logical)?;
+            .map(State::image)
+            .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
+        let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
         state.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
-        assert_eq!(state.database.as_ref().unwrap().image, logical.image);
+        assert_eq!(state.database.as_ref().unwrap().image()?, logical.image()?);
         Ok(())
     }
     fn initialize(
@@ -467,7 +466,7 @@ mod tests {
         let old_snapshot = prepared.snapshot().unwrap();
         apply(&mut replay, prepared)?;
         let mut command = sweep(vec![task("f", "1")], 1);
-        let before = State::from_image(replay.database.as_ref().unwrap().image.clone())?;
+        let before = State::from_image(&replay.database.as_ref().unwrap().image()?)?;
         let prepared = writer.prepare_cleanup(command.clone())?.unwrap();
         apply(&mut replay, prepared)?;
         let after = replay.database.as_ref().unwrap();

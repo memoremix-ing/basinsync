@@ -37,8 +37,8 @@ an *Epilogue*[~][epilogue], *Timeline (Chronologue)*[~][timeline], and
 *Epilogue*[~][epilogue]. Revisit *Prologues*[~][prologue] and the third
 *Reservoir*[~][reservoir] type, the *Jet*[~][jet], later.
 
-Promote *Turso Reservoir VFS's*[~][diy/0zg2/261023-turso-reservoir-vfs] file-backed copy-on-write
-*VFS*[~][virtual-file-system] into the server. Pin a consistent, checkpointed
+With *Turso Reservoir VFS's*[~][diy/0zg2/261023-turso-reservoir-vfs] copy-on-write
+*VFS*[~][virtual-file-system], pin a consistent, checkpointed
 *Milestone*[~][milestone] through backup publication while request preparation
 continues. Use the entire `default.turso` database file as the raw
 *EnvBuf message*[~][envbuf] of the *Basin*[~][basin]
@@ -64,7 +64,7 @@ copied it or recovered from a backup covering it. Test URL selection and copied 
 
 To catch up before writing the *Timeline*[~][timeline], read the latest
 *Basin*[~][basin] *Viewpoint*[~][viewpoint] and corresponding
-*Milestone*[~][milestone]. Load its snapshot when needed and successfully ingest
+*Milestone*[~][milestone]. When needed, load its snapshot into a file, and successfully ingest
 all subsequent *DeltaEvents*[~][delta-event]. Use that
 *Milestone*[~][milestone] as the exponential-search seed. With no backup, recover
 from the beginning. Preserve ordered publication across the two-batch pipeline.
@@ -80,7 +80,7 @@ replies, and corrupt backups. Run the *development checks*[~][development] and
 compare *background backup overhead*[~][0004-backup-overhead].
 
 `BASINSYNC_DATA_DIR` defaults to `.local/state`; writers may share it, each
-keeping its own reconstructed on-disk cache in a private subdirectory.
+keeping its own databases in a private subdirectory.
 `BASINSYNC_BACKUP_INTERVAL_MS` defaults to 1000, and the first periodic backup
 waits one interval; zero disables background backups for comparisons. Export with bounded buffers
 and stream uploads. *Epilogue compaction*[~][epilogue-compaction],

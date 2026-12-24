@@ -113,5 +113,17 @@
     ["applies updates it already has", "if (u.milestone > applied(f)) state.setBy(", "if (true) state.setBy("],
     ["keeps followers after losing", "follows' = SERVERS.mapBy(f => if (f == s or follows.get(f) == s) \"\" else follows.get(f)),\n      updates' = SERVERS.mapBy(f => if (f == s or follows.get(f) == s) [] else updates.get(f)),\n      base' = base, client' = client,", "follows' = follows,\n      updates' = updates,\n      base' = base, client' = client,"],
     ["follows a server that only follows", "      role.get(l) == \"leading\",\n      follows' = follows.set(f, l),", "      follows' = follows.set(f, l),"]
+  ],
+  "auth": [
+    ["the Basin goes ahead of the Jet", "appendBasin(s, { intents: [], effect: inJet(s) })", "appendBasin(s, { intents: [], effect: journaled(basinOf(s)).length() })"],
+    ["the Jet skips a missing intent", "i.number == inJet(s) + 1,", "i.number > inJet(s),"],
+    ["the Jet makes a repeated intent again", "i.number == inJet(s) + 1,", "i.number <= inJet(s) + 1,"],
+    ["answers once the intent is journaled", "n <= inBasin(s),\n    answered'", "n > 0,\n    answered'"],
+    ["answers once the Jet has the intent", "n <= inBasin(s),\n    answered'", "n <= inJet(s),\n    answered'"],
+    ["ignores pending intents", "c.grant != granted(before).contains(c.key),", "c.grant != granted(through(before, inBasin(s))).contains(c.key),"],
+    ["decides without a probe", "if (r.half == \"basin\") basinCurrent(s) else jetCurrent(s),", "r.known >= 0,"],
+    ["refuses a status without a probe", "r.status and decision.allowed,", "r.status,"],
+    ["a status shows more than its grants cover", "shown: if (r.status) applied.get(s).basin else 0", "shown: if (r.status) basin.length() else 0"],
+    ["the Basin decides by pending intents", "through(journaled(basinOf(s)), number) else", "journaled(basinOf(s)) else"]
   ]
 }

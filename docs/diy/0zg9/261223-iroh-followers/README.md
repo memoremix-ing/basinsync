@@ -15,6 +15,7 @@ prerequisites:
 [observability]: <../../../observability.md>
 [publication]: <../../../glossary/publication.md>
 [timeline]: <../../../glossary/timeline.md>
+[turso-state]: <../../../turso-state.md>
 
 # iroh followers
 
@@ -33,7 +34,8 @@ Keep a *Basin*[~][basin] or *Jet*[~][jet] that loses a race serving: it follows 
 3. Turn a lost race from an exit into a change of role, for each half on its own.
    Reuse startup's recovery to rebuild. Follow only the *leader*[~][leader], and send
    *followers*[~][follower] on to whoever wins.
-4. Broadcast updates, and apply them on *followers*[~][follower].
+4. Broadcast updates, and apply them to *followers'*[~][follower] databases *on
+   disk*[~][turso-state], which they lead with once they take over.
 5. Forward requests: the *Basin's*[~][basin] first, then the *Jet's*[~][jet]
    channels.
 6. Look for a *leader*[~][leader] at startup, and take over from one that can't be

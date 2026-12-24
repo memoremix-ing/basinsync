@@ -19,6 +19,7 @@ prerequisites:
 [object-keys]: <../../../../../object-keys.md>
 [sha384]: <../../../../../glossary/sha384.md>
 [timeline]: <../../../../../glossary/timeline.md>
+[turso-state]: <../../../../../turso-state.md>
 
 # Recovering from BulkOrders
 
@@ -62,8 +63,8 @@ orders using their advertised endpoints, while still ingesting strictly in order
 `BASINSYNC_RECOVERY_BULK_CONCURRENCY` defaults to two; completed future orders
 retain their slots. `BASINSYNC_RECOVERY_BULK_BUFFER_BYTES` defaults to 32 MiB,
 covering buffered archive payloads plus in-flight reservations using listed object
-sizes, including for Range reads. Individual fallback responses, transient buffers,
-and database memory are separate. Oversized orders fall back to individual reads.
+sizes, including for Range reads. Individual fallback responses and transient buffers
+are separate; the databases are *on disk*[~][turso-state]. Oversized orders fall back to individual reads.
 
 `range-prefetch` separates footer probes from data downloads: cache/probe up to
 `BASINSYNC_RECOVERY_MANIFEST_CONCURRENCY` manifests (default eight, each fetched tail capped

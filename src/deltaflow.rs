@@ -1,6 +1,7 @@
 //! The Jet's `deltaflow` command: requests, the Flow positions they are checked
 //! against, and replies.
 use crate::{
+    auth::Refusal,
     checksum, envbuf, event,
     flexbuffer::{self, Extension},
     lexidecimal, turso,
@@ -395,15 +396,27 @@ impl Draft {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
     Malformed,
+    Unauthenticated,
+    Forbidden,
     FlowNotFound,
     Conflict,
     Internal,
     Stopped,
 }
+impl From<Refusal> for Code {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Unauthenticated => Self::Unauthenticated,
+            Refusal::Forbidden => Self::Forbidden,
+        }
+    }
+}
 impl Code {
     fn name(self) -> &'static str {
         match self {
             Self::Malformed => "malformed",
+            Self::Unauthenticated => Refusal::Unauthenticated.code(),
+            Self::Forbidden => Refusal::Forbidden.code(),
             Self::FlowNotFound => "flow_not_found",
             Self::Conflict => "conflict",
             Self::Internal => "internal",

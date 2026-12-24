@@ -136,19 +136,18 @@ impl Graph {
             "invalid backup prefix"
         );
         crate::checksum::parse(&self.crc32c)?;
+        let optional = usize::from(self.databases.contains_key(crate::auth::ID));
         ensure!(
-            self.databases.len() == 2
+            self.databases.len() == 2 + optional
                 && self.databases.contains_key(turso::ID)
                 && self.databases.contains_key(ID),
-            "backup must contain both databases"
+            "backup must contain the Reservoir's databases"
         );
         for node in self.databases.values() {
             node.validate()?;
         }
-        ensure!(
-            self.databases[turso::ID].id != self.databases[ID].id,
-            "duplicate backup node"
-        );
+        let ids: std::collections::BTreeSet<_> = self.databases.values().map(|n| &n.id).collect();
+        ensure!(ids.len() == self.databases.len(), "duplicate backup node");
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -471,26 +470,23 @@ impl std::fmt::Display for CorruptImage {
 }
 impl std::error::Error for CorruptImage {}
 
-/// The image whose bytes the root names, from whichever generation holds it.
+/// The database whose bytes the root names, from whichever generation holds it.
 /// The server reclaims objects by this state, so other bytes are never used.
-pub async fn image(bucket: &Site, node: &Node) -> Result<Vec<u8>> {
+pub async fn restore(bucket: &Site, name: &str, node: &Node) -> Result<turso::State> {
     let mut corrupt = false;
     // Old first, then young, then old again: promotion DELETEs the young object
     // only after its COPY lands, so a reader that missed both can find the old.
     for generation in [Old, Young, Old] {
-        let response = crate::object_read::if_present(bucket)?
-            .get_retrying(node.key(bucket.reservoir, generation)?)
-            .await?;
-        match response.status_code() {
-            200 => {
-                let bytes = response.as_slice();
-                if event::digest(bytes) == node.sha384 {
-                    return Ok(bytes.to_vec());
-                }
-                corrupt = true;
+        let file = turso::cow::Incoming::new(name)?;
+        let key = node.key(bucket.reservoir, generation)?;
+        match crate::object_read::download(bucket, &key, &file.path).await? {
+            (200, digest) if digest == node.sha384 => {
+                let open = move || turso::State::latest_in(&file.store()?);
+                return tokio::task::spawn_blocking(open).await?;
             }
-            404 | 412 => {}
-            status => anyhow::bail!("kernel node GET returned HTTP {status}"),
+            (200, _) => corrupt = true,
+            (404 | 412, _) => {}
+            (status, _) => anyhow::bail!("kernel node GET returned HTTP {status}"),
         }
     }
     if corrupt {

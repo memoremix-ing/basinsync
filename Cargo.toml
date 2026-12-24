@@ -12,6 +12,9 @@ rust-version = "1.92"
 [dependencies]
 basinsync-rsocket = { path = "rsocket" }
 anyhow = "1"
+# The OpenFGA evaluator and its API, without storage.
+atomicfga-check = { git = "https://github.com/memoremix-ing/atomicfga", rev = "2a93ff47a1d3e0b37e24ddaa3f17af5d0658e086" }
+getrandom = "0.4"
 hmac = "0.12"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -38,6 +41,7 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 
 [dev-dependencies]
+futures-util = "0.3"
 proptest = "1"
 cddl = "0.10.7"
 ciborium = "0.2"

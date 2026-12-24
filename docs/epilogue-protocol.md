@@ -1,3 +1,4 @@
+[auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [causal-consistency]: <glossary/causal-consistency.md>
 [commit-marker]: <glossary/commit-marker.md>
@@ -48,9 +49,11 @@ degree limit applies to the marker's distinct children) before queuing, and the 
 request is prepared, against the prefix that includes earlier prepared batches.
 After the *viewpoint*[~][viewpoint] matches, preparation rechecks each edge's live
 allocation, so a child that changed since can still return 422.
+*Authorization*[~][auth-protocol] refuses a request without a known key before all
+of these, and is decided first when the request is prepared.
 Reply only once that prefix is *published*[~][publication]. Rejected requests never enter a
 *DeltaEvent*[~][delta-event]; a batch with none accepted publishes
-nothing, and its 409s still wait for every earlier batch. It occupies one of the
+nothing, and its refusals still wait for every earlier batch. It occupies one of the
 two pipeline places until those batches are published, but does not keep the pipeline
 from being drained. Content
 failures are answered without waiting for writes in progress.
@@ -69,7 +72,8 @@ A successful commit returns HTTP 201 with its committed *Viewpoint*[~][viewpoint
 ```
 
 Other failures return `{"error": code, "message": text, "timelines": …}`: 400
-for a malformed request or multipart body, 422 for content that fails
+for a malformed request or multipart body, 401 or 403 when
+*authorization*[~][auth-protocol] refuses, 422 for content that fails
 validation (such as `digest_mismatch` or a `sha384` of the wrong length, or
 invalid *context*[~][context] or edges), 503 `stopped` when the server stops
 before the request's batch is published, including after a failed publication or

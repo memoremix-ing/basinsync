@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(cache.messages.len(), 1);
         cache.remember(vec![8; BYTE_LIMIT + 1]);
         assert_eq!(cache.bytes, BYTE_LIMIT);
-        let state = turso::State::genesis_schema(&schema(Reservoir::Basin))?;
+        let state = turso::State::genesis_schema(ID, &schema(Reservoir::Basin))?;
         let mut columns = vec![];
         turso::rows(
             state.connection(),

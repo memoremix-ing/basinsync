@@ -2,6 +2,7 @@
 use anyhow::{Result, bail, ensure};
 use axum::http::{HeaderValue, header};
 use s3::Bucket;
+use sha2::{Digest, Sha384};
 
 /// `BASINSYNC_READ_RETRY_LIMIT`: further attempts for a GET or HEAD that fails
 /// by transport error or HTTP 408, 429, or 5xx. Answers such as 404 are final.
@@ -25,10 +26,11 @@ fn transient(status: u16) -> bool {
 }
 
 /// Run `read` until it answers, backing off from 100 ms and doubling.
-async fn retrying<T, F, Fut>(mut read: F, status: impl Fn(&T) -> u16) -> Result<T>
+async fn retrying<T, E, F, Fut>(mut read: F, status: impl Fn(&T) -> u16) -> Result<T>
 where
+    E: std::fmt::Display,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, s3::error::S3Error>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
 {
     let limit = READ_RETRY_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
     let mut delay = std::time::Duration::from_millis(100);
@@ -74,6 +76,35 @@ impl Retrying for Bucket {
         let key = key.as_ref();
         retrying(|| self.head_object(key), |(_, status)| *status).await
     }
+}
+
+/// Stream an object that is present to the file at `path`, retried as reads are, and
+/// return the status and what was written's SHA-384.
+pub async fn download(bucket: &Bucket, key: &str, path: &std::path::Path) -> Result<(u16, String)> {
+    use tokio::io::AsyncWriteExt;
+    let attempt = || async {
+        let access = crate::range_get::presign_whole(bucket, key).await?;
+        let mut request = bucket.http_client().get(&access.url);
+        for (name, value) in access.headers {
+            request = request.header(name, value);
+        }
+        if let Some(timeout) = bucket.request_timeout {
+            request = request.timeout(timeout);
+        }
+        let mut response = request.send().await.map_err(|error| error.without_url())?;
+        let status = response.status().as_u16();
+        let mut digest = Sha384::new();
+        if status == 200 {
+            let mut file = tokio::fs::File::create(path).await?;
+            while let Some(bytes) = (response.chunk().await).map_err(|error| error.without_url())? {
+                digest.update(&bytes);
+                file.write_all(&bytes).await?;
+            }
+            file.flush().await?;
+        }
+        anyhow::Ok((status, format!("{:x}", digest.finalize())))
+    };
+    retrying(attempt, |(status, _)| *status).await
 }
 
 /// One page of a LIST, retried as reads are.

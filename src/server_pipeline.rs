@@ -1,6 +1,10 @@
 use super::*;
-use crate::server_role::Update;
+use crate::{
+    server_auth::{self, Seat},
+    server_role::{Lookup, Update},
+};
 use basinsync::{
+    auth::Gate,
     follower::{Lost, author},
     object_read::Retrying,
 };
@@ -119,6 +123,8 @@ pub(super) trait Work: Sized + Send + 'static {
     type Reply: Answer;
     /// What preparation needs besides the Reservoir's own state.
     type Context: Clone + Send + 'static;
+    const NAME: &str;
+    fn lookup(lookup: Lookup) -> Self;
     fn kernel(request: basinsync::kernel::Request) -> Self;
     fn barrier(reply: oneshot::Sender<Result<()>>) -> Self;
     /// Its size, if it can share a batch.
@@ -131,17 +137,22 @@ pub(super) trait Work: Sized + Send + 'static {
         queue: &mut mpsc::Receiver<Self>,
     ) -> impl Future<Output = Result<()>> + Send;
     /// Start the Reservoir's own background work, if it has any.
-    fn upkeep(
-        bucket: Site,
-        snapshots: watch::Receiver<Option<timeline::Snapshot>>,
-        queue: mpsc::Sender<Self>,
-        config: CleanupConfig,
-        halted: watch::Receiver<bool>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        let _ = (bucket, snapshots, queue, config, halted, shutdown);
+    fn upkeep(upkeep: Upkeep<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        let _ = upkeep;
         None
     }
+}
+
+/// What a Reservoir's own background work may use while its server leads.
+pub(super) struct Upkeep<W: Work> {
+    bucket: Site,
+    context: W::Context,
+    published: watch::Receiver<timeline::Prefix>,
+    snapshots: watch::Receiver<Option<timeline::Snapshot>>,
+    queue: mpsc::Sender<W>,
+    config: CleanupConfig,
+    halted: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// A reply that waits for its batch's publication.
@@ -184,6 +195,11 @@ pub(super) enum Reply {
         channel: oneshot::Sender<ApiReply<heap::Outcome>>,
         result: Result<heap::Outcome, Failure>,
         _admission: OwnedSemaphorePermit,
+    },
+    Auth {
+        trace: obs::Submission,
+        channel: oneshot::Sender<ApiReply<server_auth::Acted>>,
+        result: Result<server_auth::Acted, Failure>,
     },
 }
 impl Answer for Reply {
@@ -228,6 +244,19 @@ impl Answer for Reply {
                 channel,
                 result,
                 _admission,
+            } => {
+                let result = if published { result } else { Err(stopped()) };
+                trace.finish(
+                    submission_outcome(&result, published),
+                    prefix.milestone(),
+                    !channel.is_closed(),
+                );
+                let _ = channel.send(observed(result, prefix));
+            }
+            Reply::Auth {
+                trace,
+                channel,
+                result,
             } => {
                 let result = if published { result } else { Err(stopped()) };
                 trace.finish(
@@ -552,6 +581,19 @@ impl<W: Work> Preparation<W> {
         let stager = self.stager.as_ref().context("missing preparation state")?;
         Ok(stager.prefix() == *self.published.borrow())
     }
+    /// Catch up, then say which of the Flows exist.
+    pub async fn look_up(&mut self, lookup: Lookup) -> Result<()> {
+        let state = self.refreshed(true).await?;
+        let mut revisions = BTreeMap::new();
+        for flow in lookup.flows {
+            if let Some(revision) = state.flow_revision(&flow)? {
+                revisions.insert(flow, revision);
+            }
+        }
+        self.stager = Some(state.into_stager());
+        let _ = lookup.reply.send(revisions);
+        Ok(())
+    }
     pub async fn write_stager(&mut self) -> Result<timeline::Stager> {
         if self.settled()? {
             let basin = self.refreshed(true).await?;
@@ -635,6 +677,77 @@ impl<W: Work> Preparation<W> {
     }
 }
 impl Preparation<Message> {
+    async fn auth(&mut self, request: server_auth::Queued) -> Result<()> {
+        let permit = self.slot().await?;
+        let beside = self.context.beside(&self.bucket).await?;
+        let mut stager = self.write_stager().await?;
+        let gate = self.context.gate.clone();
+        let (stager, batch) = tokio::task::spawn_blocking(move || {
+            let mut trace = obs::BatchTrace::new("auth");
+            let _entered = trace.span.clone().entered();
+            let server_auth::Queued {
+                key,
+                act,
+                reply,
+                trace: mut submission,
+            } = request;
+            submission.assigned(&trace);
+            let (prepared, result) = server_auth::prepare(&mut stager, &gate, beside, (key, act));
+            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
+            trace.prepared(stager.prefix().milestone());
+            let batch = Batch {
+                trace,
+                prefix: stager.prefix(),
+                prepared,
+                replies: vec![Reply::Auth {
+                    trace: submission,
+                    channel: reply,
+                    result,
+                }],
+                _permit: permit,
+            };
+            Ok((stager, batch))
+        })
+        .await
+        .context("auth preparation panicked")??;
+        self.stager = Some(stager);
+        self.send(Publication::Batch(batch)).await
+    }
+    /// Put in effect the changes through `through`, which the Jet has.
+    async fn confirm(&mut self, through: u64, milestone: String) -> Result<()> {
+        let auth = |stager: &timeline::Stager| stager.auth().effect.number;
+        if through <= auth(self.stager.as_ref().context("missing preparation state")?) {
+            return Ok(());
+        }
+        let permit = self.slot().await?;
+        let mut stager = self.write_stager().await?;
+        let (stager, batch) = tokio::task::spawn_blocking(move || {
+            let mut trace = obs::BatchTrace::new("auth");
+            let _entered = trace.span.clone().entered();
+            let prepared = (through > auth(&stager))
+                .then(|| stager.prepare_intents(&[], Some((through, &milestone))))
+                .transpose();
+            let prepared = prepared.unwrap_or_else(|error| {
+                trace.preparation_failed();
+                tracing::error!(error = format!("{error:#}"), "confirmation failed");
+                None
+            });
+            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
+            trace.prepared(stager.prefix().milestone());
+            let batch = Batch {
+                trace,
+                prefix: stager.prefix(),
+                prepared,
+                replies: vec![],
+                _permit: permit,
+            };
+            Ok((stager, batch))
+        })
+        .await
+        .context("confirmation panicked")??;
+        self.stager = Some(stager);
+        self.send(Publication::Batch(batch)).await
+    }
     async fn run(&mut self, queue: &mut mpsc::Receiver<Message>) -> Result<()> {
         let mut pending = None;
         loop {
@@ -663,22 +776,17 @@ impl Preparation<Message> {
                 Message::Reserve(r) => r.trace.span.clone(),
                 Message::Status { span, .. } => span.clone(),
                 Message::Kernel(request) => request.span.clone(),
+                Message::Auth(request) => request.trace.span.clone(),
                 _ => tracing::Span::none(),
             };
             async {
                 match message {
                     Message::BackupBarrier(reply) => self.barrier(reply).await?,
                     Message::Kernel(request) => self.kernel(request).await?,
-                    Message::Revisions { flows, reply } => {
-                        let basin = self.refreshed(true).await?;
-                        let mut revisions = BTreeMap::new();
-                        for flow in flows {
-                            if let Some(revision) = basin.flow_revision(&flow)? {
-                                revisions.insert(flow, revision);
-                            }
-                        }
-                        self.stager = Some(basin.into_stager());
-                        let _ = reply.send(revisions);
+                    Message::Revisions(lookup) => self.look_up(lookup).await?,
+                    Message::Auth(request) => self.auth(request).await?,
+                    Message::Confirm { through, milestone } => {
+                        self.confirm(through, milestone).await?;
                     }
                     Message::InspectCommit { mut request, reply } => {
                         let mut stager = self.write_stager().await?;
@@ -739,8 +847,9 @@ impl Preparation<Message> {
                     Message::Reserve(reservation) => {
                         let permit = self.slot().await?;
                         let stager = self.write_stager().await?;
+                        let gate = self.context.gate.clone();
                         let (stager, batch) = tokio::task::spawn_blocking(move || {
-                            prepare_reservation(stager, reservation, permit)
+                            prepare_reservation(stager, &gate, reservation, permit)
                         })
                         .await
                         .context("reservation preparation panicked")??;
@@ -751,8 +860,26 @@ impl Preparation<Message> {
                             .await
                             .map_err(|_| anyhow::anyhow!("publication stopped"))?;
                     }
-                    Message::Status { flow, reply, .. } => {
-                        let basin = self.refreshed(false).await?;
+                    Message::Status {
+                        key, flow, reply, ..
+                    } => {
+                        let object = format!("flow:{flow}");
+                        let gate = self.context.gate.clone();
+                        let decide = |basin: &timeline::State| {
+                            gate.decide(&basin.auth, key.as_ref(), [("reader", object.as_str())])
+                        };
+                        let mut basin = self.refreshed(false).await?;
+                        if decide(&basin).is_err() {
+                            // Refuse only by what no other server is past.
+                            self.stager = Some(basin.into_stager());
+                            basin = self.refreshed(true).await?;
+                        }
+                        if let Err(refusal) = decide(&basin) {
+                            let response = observed(Err(refusal.into()), &basin.prefix());
+                            self.stager = Some(basin.into_stager());
+                            let _ = reply.send(response);
+                            return Ok(());
+                        }
                         let latest = if let Some(viewpoint) = basin.latest(&flow)? {
                             let revision = basin
                                 .flow_revision(&flow)?
@@ -859,10 +986,12 @@ impl Preparation<Message> {
                                 .collect()
                         )));
                         let stager = self.write_stager().await?;
-                        let (stager, batch) =
-                            tokio::task::spawn_blocking(move || prepare(stager, batch, permit))
-                                .await
-                                .context("preparation task panicked")??;
+                        let gate = self.context.gate.clone();
+                        let (stager, batch) = tokio::task::spawn_blocking(move || {
+                            prepare(stager, &gate, batch, permit)
+                        })
+                        .await
+                        .context("preparation task panicked")??;
                         self.stager = Some(stager);
                         anyhow::ensure!(!*self.halted.borrow(), "publication stopped");
                         self.output
@@ -911,6 +1040,7 @@ fn maintenance_batch(
 
 fn prepare(
     mut stager: timeline::Stager,
+    gate: &Gate,
     mut requests: Vec<QueuedCommit>,
     permit: OwnedSemaphorePermit,
 ) -> Result<(timeline::Stager, Batch<Reply>)> {
@@ -929,11 +1059,16 @@ fn prepare(
             viewpoint,
             proofs,
         } = queued.request;
+        let object = format!("flow:{flow}");
+        let needs = [("writer", object.as_str())];
+        let refusal = gate.decide(stager.auth(), queued.key.as_ref(), needs);
         let next = match expected.get(&flow) {
             Some(next) => next.clone(),
             None => stager.expected(&flow)?,
         };
-        let result = if viewpoint != next {
+        let result = if let Err(refusal) = refusal {
+            Err(refusal.into())
+        } else if viewpoint != next {
             Err(Failure::Mismatch(ViewpointMismatch {
                 next: Position { viewpoint: next },
             }))
@@ -1005,6 +1140,7 @@ fn prepare(
 
 fn prepare_reservation(
     mut stager: timeline::Stager,
+    gate: &Gate,
     mut reservation: QueuedReservation,
     permit: OwnedSemaphorePermit,
 ) -> Result<(timeline::Stager, Batch<Reply>)> {
@@ -1012,8 +1148,13 @@ fn prepare_reservation(
     let _entered = trace.span.clone().entered();
     reservation.trace.assigned(&trace);
     let expected = stager.expected(&reservation.request.flow)?;
+    let object = format!("flow:{}", reservation.request.flow);
+    let needs = [("writer", object.as_str())];
+    let refusal = gate.decide(stager.auth(), reservation.key.as_ref(), needs);
     // Only a Flow without a committed marker expects Viewpoint zero.
-    let (prepared, result) = if expected == Viewpoint::zero() {
+    let (prepared, result) = if let Err(refusal) = refusal {
+        (None, Err(refusal.into()))
+    } else if expected == Viewpoint::zero() {
         (
             None,
             Err(Failure::new(
@@ -1069,7 +1210,11 @@ fn prepare_reservation(
 
 impl Work for Message {
     type Reply = Reply;
-    type Context = ();
+    type Context = Seat;
+    const NAME: &str = "Basin";
+    fn lookup(lookup: Lookup) -> Self {
+        Self::Revisions(lookup)
+    }
     fn kernel(request: basinsync::kernel::Request) -> Self {
         Self::Kernel(request)
     }
@@ -1091,19 +1236,40 @@ impl Work for Message {
     ) -> Result<()> {
         preparation.run(queue).await
     }
-    fn upkeep(
-        bucket: Site,
-        snapshots: watch::Receiver<Option<timeline::Snapshot>>,
-        queue: mpsc::Sender<Self>,
-        config: CleanupConfig,
-        halted: watch::Receiver<bool>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        (!config.interval.is_zero()).then(|| {
-            tokio::spawn(cleanup_loop(
-                bucket, snapshots, queue, config, halted, shutdown,
-            ))
-        })
+    fn upkeep(upkeep: Upkeep<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        let Upkeep {
+            bucket,
+            context,
+            published,
+            snapshots,
+            queue,
+            config,
+            halted,
+            shutdown,
+        } = upkeep;
+        let (mut failed, mut leaving) = (halted.clone(), shutdown.clone());
+        let changes = server_auth::see_through(
+            context,
+            bucket.clone(),
+            published,
+            snapshots.clone(),
+            queue.clone(),
+        );
+        Some(tokio::spawn(async move {
+            let changes = async {
+                tokio::select! {
+                    () = changes => {}
+                    _ = failed.wait_for(|failed| *failed) => {}
+                    _ = leaving.wait_for(|leaving| *leaving) => {}
+                }
+            };
+            let cleanup = async {
+                if !config.interval.is_zero() {
+                    cleanup_loop(bucket, snapshots, queue, config, halted, shutdown).await;
+                }
+            };
+            tokio::join!(changes, cleanup);
+        }))
     }
 }
 
@@ -1114,7 +1280,7 @@ impl<W: Work> Worker<W> {
         published: watch::Sender<timeline::Prefix>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        self.state.enable_vfs()?;
+        self.state.open_writers()?;
         let (orders, events) = mpsc::channel(2);
         let analogue_enabled = !self.settings.analogue.max_age.is_zero();
         let coverage = basinsync::analogue::Coverage::default();
@@ -1210,14 +1376,16 @@ impl<W: Work> Worker<W> {
             },
         ));
         let coordination_queue = self.maintenance.clone();
-        let cleanup_job = W::upkeep(
-            self.bucket.clone(),
+        let cleanup_job = W::upkeep(Upkeep {
+            bucket: self.bucket.clone(),
+            context: self.context.clone(),
+            published: published_rx.clone(),
             snapshots,
-            self.maintenance,
-            self.settings.cleanup,
-            halted.clone(),
-            shutdown.clone(),
-        );
+            queue: self.maintenance,
+            config: self.settings.cleanup,
+            halted: halted.clone(),
+            shutdown: shutdown.clone(),
+        });
         let (drain, preparation_shutdown) = watch::channel(false);
         let mut external_shutdown = shutdown.clone();
         let mut failed = halted.clone();

@@ -129,7 +129,7 @@ fn legacy_history_can_be_extended_with_wal_batches() -> Result<()> {
 
 #[test]
 fn corrupt_frames_lineage_order_and_versions_fail_atomically() -> Result<()> {
-    let mut writer = Writer::open(&State::genesis(Reservoir::Basin)?.image)?;
+    let mut writer = Writer::open(State::genesis(Reservoir::Basin)?)?;
     let commands = vec![command("f", "0")];
     let edit = writer.prepare(&0u8.into(), None, &commands)?;
     let first = event::encode_wal(commands, edit)?;
@@ -174,14 +174,11 @@ fn wal_preserves_counters_above_machine_precision() -> Result<()> {
         &command("f", &huge.to_string()).markers,
         true,
     )?;
-    let mut writer = Writer::open(&base.image)?;
+    let mut writer = Writer::resume(State::from_image(&base.image()?)?)?;
     let next = (&huge + 1u8).to_string();
     let inputs = vec![command("f", &next)];
     let edit = writer.prepare(&huge, Some("prior-record"), &inputs)?;
-    let image = edit
-        .physical
-        .ingest(&base.image, &huge, Some("prior-record"))?;
-    let recovered = State::from_image(image)?;
+    let recovered = edit.physical.ingest(&base, &huge, Some("prior-record"))?;
     assert_eq!(recovered.milestone()?, next);
     assert_eq!(recovered.latest("f")?.unwrap().decimal(), next);
     let location = recovered.location("f", &Viewpoint::parse(&next)?)?.unwrap();
@@ -199,8 +196,8 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(32)))]
     #[test]
     fn persistent_wal_batches_reconstruct_at_every_prefix(batches in proptest::collection::vec(proptest::collection::vec(0u16..64,1..20),2..30)){
-        let mut before=State::genesis(Reservoir::Basin).unwrap().image;
-        let mut writer=Writer::open(&before).unwrap();let mut reader=timeline::State::default();
+        let mut before=State::genesis(Reservoir::Basin).unwrap();
+        let mut writer=Writer::open(State::from_image(&before.image().unwrap()).unwrap()).unwrap();let mut reader=timeline::State::default();
         let mut latest:BTreeMap<String,Viewpoint>=BTreeMap::new();
         for (index,batch) in batches.into_iter().enumerate(){
             let mut commands=Vec::new();
@@ -208,11 +205,11 @@ proptest::proptest! {
             let edit=writer.prepare(&reader.milestone,reader.head.as_deref(),&commands).unwrap();
             let bytes=event::encode_wal(commands,edit.clone()).unwrap();
             reader.apply_entry((index+1).into(),&bytes).unwrap();
-            let image=&reader.database.as_ref().unwrap().image;
+            let image=reader.database.as_ref().unwrap().image().unwrap();
             let logical=State::ingest_logical(&before,&edit.logical).unwrap();
-            proptest::prop_assert_eq!(image,&writer.image().unwrap());proptest::prop_assert_eq!(image,&logical.image);
+            proptest::prop_assert_eq!(&image,&writer.image().unwrap());proptest::prop_assert_eq!(&image,&logical.image().unwrap());
             proptest::prop_assert_eq!(reader.database.as_ref().unwrap().flows().unwrap(),latest.clone());
-            before=image.clone();
+            before=State::from_image(&image).unwrap();
         }
     }
 }

@@ -5,6 +5,7 @@
 [measurements]: <measurements.json>
 [milestone]: <../../../../glossary/milestone.md>
 [timeline]: <../../../../glossary/timeline.md>
+[turso-state]: <../../../../turso-state.md>
 
 # Deltaflow measurements
 
@@ -12,6 +13,10 @@ AMD Ryzen 7 4800U, Linux, release build, 2026-12-23. An in-process S3 adds 30 ms
 every request, unless noted. Each client pipelines on one channel to a *Flow*[~][flow] of
 its own, one 256-byte event per request. Runs last 3 seconds after a 1-second warm-up,
 once each: read differences of a few percent as noise.
+
+The servers' own files were in memory. Since servers *sync none of them*[~][turso-state], an
+encrypted SSD serves as well: 64 clients with 16 unanswered requests got about 6,500 requests/s
+there, and 17,500 with no added S3 latency. With syncs those were 6,000 and 6,400.
 
 ## Batches
 
