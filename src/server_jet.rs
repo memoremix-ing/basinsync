@@ -301,7 +301,7 @@ fn decide(
             Verdict::Accepted => Outcome::Success,
             Verdict::Missing(flow) => Outcome::Failure(
                 Code::FlowNotFound,
-                format!("commit Flow {flow:?} before appending to it"),
+                format!("commit to Flow {flow:?}, or reserve nodes for it, before appending to it"),
             ),
             Verdict::Conflict(latest) => Outcome::Conflict(latest),
         });

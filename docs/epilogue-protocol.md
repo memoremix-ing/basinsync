@@ -23,7 +23,7 @@
 
 *CommitMarkers*[~][commit-marker] use complemented positions within each
 *Reservoir*[~][reservoir] namespace; see the *object-key patterns*[~][object-keys].
-*Viewpoints*[~][viewpoint] increase from zero; their
+*Viewpoints*[~][viewpoint] increase from one; their
 *encoded keys*[~][lexidecimal] decrease lexicographically.
 
 `PUT /api/v0/epilogue` accepts multipart `details` (*JSON0*[~][json0]) and
@@ -35,9 +35,8 @@ and a required `edges` array (`[]` for an empty graph), using the
 Accept request bodies up to 8 MiB, answering larger ones with 413 and the usual failure body, with the two parts in either order; a missing,
 repeated, unnamed, or unknown part is malformed, and part content types are ignored.
 
-The first commit creates the *Flow*[~][flow] at *Viewpoint*[~][viewpoint] zero.
-Use `edges: []` or reference only existing *nodes*[~][node] since the
-*Flow*[~][flow] cannot stage new ones until this commit succeeds.
+The first commit, at *Viewpoint*[~][viewpoint] one, creates the *Flow*[~][flow] unless a
+*reservation*[~][heap-protocol] already has.
 
 Store *context*[~][context] entries as `x-amz-meta-ctx-${key}` object metadata.
 Verify each referenced *node*[~][node] before accepting its edge. Require the expected
@@ -68,7 +67,7 @@ reveals a *causal reverse*[~][causal-consistency] across server instances.
 A successful commit returns HTTP 201 with its committed *Viewpoint*[~][viewpoint]:
 
 ```json
-{"viewpoint":"0x0","timelines":{"basin":{"milestone":"0x1"}}}
+{"viewpoint":"0x1","timelines":{"basin":{"milestone":"0x1"}}}
 ```
 
 Other failures return `{"error": code, "message": text, "timelines": …}`: 400
@@ -82,12 +81,11 @@ retry's 409 may report the client's own commit; read the marker back and compare
 putting an identity in its blob or *context*[~][context] if bytes may repeat), and 500 when a transaction fails to prepare. An invalid *Flow*[~][flow] id is a malformed request (400)
 on every endpoint. Clients act on the status; `error` codes beyond those named
 in these pages are informative and may change. Successful status and *reservation*[~][heap-protocol]
-requests return 200. A *reservation*[~][heap-protocol] for a missing
-*Flow*[~][flow] returns 404 (`flow_not_found`).
+requests return 200.
 A *viewpoint*[~][viewpoint] mismatch returns HTTP 409:
 
 ```json
-{"next":{"viewpoint":"0x1"},"timelines":{"basin":{"milestone":"0x2"}}}
+{"next":{"viewpoint":"0x2"},"timelines":{"basin":{"milestone":"0x2"}}}
 ```
 
 `GET /api/v0/epilogue/status` reports the latest committed
@@ -105,5 +103,6 @@ For `latest`, send the returned `headers` with its URL, including the signed
 and selects only the raw *EnvBuf message*[~][envbuf]. For zero length,
 omit `url` and `headers` and use empty bytes without fetching.
 
-With no committed *marker*[~][commit-marker], `latest` is `null`. A missing or
+With no committed *marker*[~][commit-marker], `latest` is `null`, whether or not the
+*Flow*[~][flow] exists. A missing or
 invalid `flow` returns 400.

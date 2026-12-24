@@ -17,6 +17,7 @@
 [flow]: <glossary/flow.md>
 [flow-reads]: <flow-reads.md>
 [follower-protocol]: <follower-protocol.md>
+[heap-reservation]: <glossary/heap-reservation.md>
 [jet]: <glossary/jet.md>
 [kernelspace]: <glossary/kernelspace.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -93,8 +94,8 @@ its framing, but keep its message opaque and its bytes unchanged. A request
 follows the *Basin's*[~][basin] 8 MiB limit; a larger one ends its channel
 unanswered.
 
-The *Flow*[~][flow] must exist in the *Basin*[~][basin], whose first commit
-assigns the *revision*[~][revision] that both *Reservoirs*[~][reservoir] use in its
+The *Flow*[~][flow] must exist in the *Basin*[~][basin], where its first commit or
+*reservation*[~][heap-reservation] assigns the *revision*[~][revision] that both *Reservoirs*[~][reservoir] use in its
 *object keys*[~][object-keys]. Look it up in the *Basin's*[~][basin]
 *published*[~][publication] state, catching up before calling it missing, and
 record it with the *Flow's*[~][flow] first event. A deltaflow may name a *Flow*[~][flow]

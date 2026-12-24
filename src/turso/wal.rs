@@ -492,7 +492,7 @@ impl Writer {
                 };
                 let viewpoint = marker.validate()?;
                 ensure!(
-                    viewpoint == previous.map_or_else(Viewpoint::zero, |v| v.next()),
+                    viewpoint == previous.map_or_else(Viewpoint::first, |v| v.next()),
                     "Flow {flow:?} Viewpoint gap"
                 );
                 positions.insert(flow, viewpoint);

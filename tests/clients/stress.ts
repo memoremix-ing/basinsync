@@ -18,7 +18,7 @@ export async function stress(url: string, flow: string, count = 1025, workers = 
       for (let attempt = 0; ; attempt++) {
         assert(attempt < 10_000, "contention retry budget exhausted");
         const { latest: before } = await epilogueStatus(url, flow);
-        const viewpoint = before ? before.viewpoint + 1n : 0n;
+        const viewpoint = before ? before.viewpoint + 1n : 1n;
         const response = await commit(url, flow, blob, viewpoint);
         if (response.status === 409) { await response.arrayBuffer(); conflicts++; continue; }
         const body = await response.text();

@@ -108,7 +108,7 @@ try{
   });
   await scenario(tag,"no key is stored or logged",async()=>{
     const {secret}=await create({grants:[{relation:"writer",object:EVERY}]});
-    const body=form("kept",new TextEncoder().encode("blob"),0n);
+    const body=form("kept",new TextEncoder().encode("blob"),1n);
     assert.equal((await fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body,headers:{authorization:`Bearer ${secret}`}})).status,201);
     await f.stop(app.process);
     const stored=await Promise.all((await committedObjects(f.s3,bucket,"")).map(async({Key})=>Buffer.from(await (await f.s3.send(new GetObjectCommand({Bucket:bucket,Key}))).Body!.transformToByteArray())));

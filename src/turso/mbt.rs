@@ -129,7 +129,7 @@ impl HeapDriver {
         Ok(
             match self.db().map(|db| db.latest(FLOW)).transpose()?.flatten() {
                 Some(v) => v.next(),
-                None => Viewpoint::zero(),
+                None => Viewpoint::first(),
             },
         )
     }
@@ -402,7 +402,7 @@ impl SpecState<HeapDriver> for HeapState {
                 .iter()
                 .map(|n| (driver.id(n), n.to_string()))
                 .collect();
-            for vp in 0..3u8 {
+            for vp in 1..=3u8 {
                 let viewpoint = Viewpoint::parse(&vp.to_string())?;
                 retainers.push((heap::retainer(FLOW, &viewpoint), format!("_a_{vp}")));
                 retainers.push((heap::marker_retainer(FLOW, &viewpoint), format!("_m_{vp}")));
@@ -412,6 +412,13 @@ impl SpecState<HeapDriver> for HeapState {
                     edges.insert((driver.name(&child)?, label.clone()));
                 }
             }
+            let next = driver.next_viewpoint()?;
+            let staged = !db.heap_children(&heap::retainer(FLOW, &next))?.is_empty();
+            let area = db.staging_area(FLOW)?.map(|area| area.viewpoint);
+            ensure!(
+                area == staged.then(|| next.decimal()),
+                "the staging area is for {area:?}, not {next:?}"
+            );
             let total = db.heap_counts()?["userspace_edges"];
             ensure!(
                 total == edges.len() as u64,

@@ -470,7 +470,7 @@ async fn epilogue_status(
         let Query(query) =
             query.map_err(|error| Failure::new(error.status(), "invalid_query", error))?;
         let flow = event::normalize_flow(&query.flow).map_err(Failure::bad)?;
-        basinsync::epilogue::check_flow_key(&flow, &Viewpoint::zero()).map_err(Failure::bad)?;
+        basinsync::epilogue::check_flow_key(&flow, &Viewpoint::first()).map_err(Failure::bad)?;
         tracing::Span::current().record("flow", &flow);
         let (reply, result) = oneshot::channel();
         term.queue()?

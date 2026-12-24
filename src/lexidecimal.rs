@@ -94,8 +94,12 @@ pub fn decode(encoded: &str) -> Result<BigInt> {
 pub struct Viewpoint(BigUint);
 
 impl Viewpoint {
-    pub fn zero() -> Self {
-        Self(BigUint::from(0u8))
+    /// The first that an Epilogue has. Zero stands for having none yet.
+    pub fn first() -> Self {
+        Self(BigUint::from(1u8))
+    }
+    pub fn is_none(&self) -> bool {
+        self.0 == BigUint::ZERO
     }
 
     pub fn parse(decimal: &str) -> Result<Self> {

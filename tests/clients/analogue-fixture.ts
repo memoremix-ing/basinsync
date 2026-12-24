@@ -69,7 +69,7 @@ export async function fixture(label="analogue"){
     }
     assert.deepEqual(Object.keys(databases).sort(),["default.turso","kernel.turso"]);
     const graph={version:editsAt(events.at(-1)!).turso["default.turso"].version,milestone:String(events.length),coordinate:String(coordinate),crc32c:crcHex(crc32c),parent:entryDigest(events.at(-1)!),databases};
-    const blob=new Uint8Array(flexEncode(graph)),Key=`${objectKeys.basinEpilogue}${lex(-1n)}`;
+    const blob=new Uint8Array(flexEncode(graph)),Key=`${objectKeys.basinEpilogue}${lex(~1n)}`;
     await s3.send(new PutObjectCommand({Bucket,Key,Body:wrap(blob,0),Metadata:{milestone:graph.milestone,coordinate:graph.coordinate,crc32c:graph.crc32c,"event-sha384":graph.parent,sha384:sha384(blob),"turso-version":graph.version}}));
     return s3.send(new HeadObjectCommand({Bucket,Key}));
   }

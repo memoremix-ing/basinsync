@@ -121,7 +121,7 @@ async fn create_flows(bucket: &s3::Bucket, names: Vec<String>) -> Result<()> {
         context: Default::default(),
         edges: Default::default(),
         verified: Default::default(),
-        viewpoint: "0".into(),
+        viewpoint: "1".into(),
         sha384: format!("{:x}", sha2::Sha384::digest([])),
         blob: vec![],
     };

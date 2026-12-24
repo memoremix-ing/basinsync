@@ -9,21 +9,21 @@
  * One Flow and a fixed graph. Each database transaction is one action, and so
  * is each object operation, so every interleaving is explored. An S3 DELETE is
  * issued, lands (perhaps late, after its id is reused), and is acknowledged
- * separately. The Flow prerequisite applies only to UserSpace.
+ * separately. The first reservation or commit creates the Flow.
  * Old-generation reclamation, dusting and compaction are deferred by the docs.
  */
 module heap {
   pure val NODES = Set("a", "b", "c", "d")
   pure val HEIGHT = Map("a" -> 0, "b" -> 0, "c" -> 1, "d" -> 2)
   pure val CHILDREN = Map("a" -> Set(), "b" -> Set(), "c" -> Set("a", "b"), "d" -> Set("b", "c"))
-  pure val VIEWPOINTS = 0.to(2)
-  pure val END = 3
+  pure val VIEWPOINTS = 1.to(3)
+  pure val END = 4
   pure val REVISIONS = 1.to(7)
   // Retainers: staging `_a_` and CommitMarker `_m_` edges per Viewpoint; a
   // node retains its children by its own id.
-  pure val STAGING = Map(0 -> "_a_0", 1 -> "_a_1", 2 -> "_a_2")
-  pure val MARKER = Map(0 -> "_m_0", 1 -> "_m_1", 2 -> "_m_2")
-  pure val ROOTS: Set[str] = Set("_a_0", "_a_1", "_a_2", "_m_0", "_m_1", "_m_2")
+  pure val STAGING = Map(1 -> "_a_1", 2 -> "_a_2", 3 -> "_a_3")
+  pure val MARKER = Map(1 -> "_m_1", 2 -> "_m_2", 3 -> "_m_3")
+  pure val ROOTS: Set[str] = Set("_a_1", "_a_2", "_a_3", "_m_1", "_m_2", "_m_3")
 
   type Row = { rev: int, verified: bool, freed: bool, marked: bool, promoted: bool }
 
@@ -65,7 +65,7 @@ module heap {
     CHILDREN.get(n).forall(c => live(c) and rows.get(c).promoted)
 
   action init = all {
-    rows' = Map(), edges' = Set(), young' = Set(), old' = Set(), viewpoint' = 0,
+    rows' = Map(), edges' = Set(), young' = Set(), old' = Set(), viewpoint' = 1,
     sweeping' = Set(), marking' = Set(), signs' = Set(), committed' = Map(), issued' = Set(),
     deletes' = Set(), deleted' = Set(), retired' = Set(), revisions' = 1, happened' = Set(),
   }
@@ -74,7 +74,6 @@ module heap {
   // Stage a node at the next Viewpoint. A new node needs usable children and
   // retains them; an existing one must not be freed.
   action reserve(n: str): bool = all {
-    viewpoint > 0, // The first commit creates the Flow.
     viewpoint < END,
     if (live(n)) all {
       not(rows.get(n).freed),
@@ -332,10 +331,11 @@ module heap {
   val safety = and {
     retainedStored, freedIffUnretained, reachableLive, committedLive, parentsRetain, edgesWellFormed,
     deletesFreed, promotedStored, markedAfterChildren, promotedAfterChildren, oldOnlyMarked,
-    signsPromoted, tasksUntilSigned, stagingSwept, not(holds(STAGING.get(0))),
+    signsPromoted, tasksUntilSigned, stagingSwept,
   }
 
   // ------------------------------------------- witnesses, each reachable
+  val witness_stagedFirst = not(committed.keys().contains(1) and committed.get(1) != Set())
   val witness_recursiveFree = not(happened.contains("recursiveFree"))
   val witness_reclaimed = not(happened.contains("reclaimed"))
   val witness_idReused = not(happened.contains("idReused"))

@@ -18,7 +18,7 @@ module timeline {
   pure val REQUESTS = Set("r1", "r2", "r3", "r4")
   // r4 wants the same Viewpoint as r1.
   pure val FLOW = Map("r1" -> "f1", "r2" -> "f1", "r3" -> "f2", "r4" -> "f1")
-  pure val VIEWPOINT = Map("r1" -> 0, "r2" -> 1, "r3" -> 0, "r4" -> 0)
+  pure val VIEWPOINT = Map("r1" -> 1, "r2" -> 2, "r3" -> 1, "r4" -> 1)
   pure val BATCH_MAX = 2
   pure val PIPELINE = 2
   pure val MILESTONES = 1.to(4)
@@ -35,7 +35,7 @@ module timeline {
   type Batch = { id: int, parent: int, follows: Set[Commit], milestone: int, commits: Set[Commit],
                  accepted: Set[str], rejected: Set[str], durable: bool, backup: int, image: View }
 
-  pure val GENESIS: View = { milestone: 0, digest: 0, commits: Set(), flows: FLOWS.mapBy(_ => 0), covered: 0 }
+  pure val GENESIS: View = { milestone: 0, digest: 0, commits: Set(), flows: FLOWS.mapBy(_ => 1), covered: 0 }
   // The view after an event or batch, given its commits and any backup's coverage.
   pure def after(v: View, m: int, digest: int, cs: Set[Commit], backup: int): View =
     { milestone: m, digest: digest, commits: cs, flows: commitsOn(v.flows, cs),
@@ -386,10 +386,10 @@ module timeline {
   // Each event names its predecessor's digest; the first has none.
   val parentChain = MILESTONES.forall(m => isEvent(timeline, m) implies
     links.get(m).parent == if (m == 1) 0 else links.get(m - 1).id)
-  // Per Flow, Viewpoints are 0..n-1 and grow with the Milestone.
+  // Per Flow, Viewpoints are 1..n and grow with the Milestone.
   val flowsGapless = FLOWS.forall(f => {
     val cs = published.filter(c => c.flow == f)
-    cs.forall(c => c.viewpoint < cs.size() and cs.forall(d => c.viewpoint == d.viewpoint implies c == d))
+    cs.forall(c => c.viewpoint <= cs.size() and cs.forall(d => c.viewpoint == d.viewpoint implies c == d))
   })
   val flowsOrdered = MILESTONES.forall(m => MILESTONES.forall(n =>
     (m < n and isEvent(timeline, m) and isEvent(timeline, n)) implies

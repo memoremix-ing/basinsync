@@ -314,7 +314,7 @@ impl Read<'_> {
                     match known.map(|known| known.into_values().any(|id| id.is_some())) {
                         Ok(true) => Position::default(),
                         Ok(false) => {
-                            let why = "commit this Flow before reading it";
+                            let why = "nothing has created this Flow";
                             return self.fail(Code::FlowNotFound, why).await;
                         }
                         Err(error) => {

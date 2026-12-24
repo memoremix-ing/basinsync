@@ -32,13 +32,13 @@ const f = await fixture("commit-benchmark");
 try {
   const bucket = await f.bucket();
   const app = await f.server(bucket, { BASINSYNC_BATCH_MAX: "32", BASINSYNC_BATCH_WAIT_MS: "2" });
-  for (let v = 0n; v < 10n; v++) await timed(app.url, "warmup", v);
+  for (let v = 1n; v <= 10n; v++) await timed(app.url, "warmup", v);
   const serial: number[] = [];
-  for (let v = 0n; v < BigInt(sequential); v++) serial.push(await timed(app.url, "serial", v));
+  for (let v = 1n; v <= BigInt(sequential); v++) serial.push(await timed(app.url, "serial", v));
   const concurrent: number[] = [];
   const started = performance.now();
   await Promise.all(Array.from({ length: flows }, async (_, i) => {
-    for (let v = 0n; v < BigInt(perFlow); v++) concurrent.push(await timed(app.url, `flow-${i}`, v));
+    for (let v = 1n; v <= BigInt(perFlow); v++) concurrent.push(await timed(app.url, `flow-${i}`, v));
   }));
   const seconds = (performance.now() - started) / 1000;
   console.log(JSON.stringify({

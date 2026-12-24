@@ -27,7 +27,7 @@ fn events() -> Result<Vec<Vec<u8>>> {
                     markers: BTreeMap::from([(
                         "f".into(),
                         Marker {
-                            viewpoint: n.to_string(),
+                            viewpoint: (n + 1).to_string(),
                             sha384: event::digest(&blob),
                             blob,
                             edges: Default::default(),

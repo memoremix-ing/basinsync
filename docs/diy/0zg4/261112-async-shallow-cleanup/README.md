@@ -46,8 +46,6 @@ CREATE INDEX sweeping_tasks_prioritized
 Flow task `viewpoint` values are decimal, like `flows.viewpoint`.
 Every commit transaction inserts a *sweeping task*[~][sweeping-task] alongside
 its *Viewpoint*[~][viewpoint] advancement, including intermediate commits in a batch.
-The first task has no staging edges because *reservations*[~][heap-reservation]
-require an existing *Flow*[~][flow].
 
 A separate worker reads consistent *VFS snapshots*[~][virtual-file-system] while requests continue.
 For a bounded task batch, transactionally remove the tasks and their `_a_` staging

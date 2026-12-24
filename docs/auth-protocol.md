@@ -97,7 +97,7 @@ type flow
 
 A user is `key:${id}`, and must exist. The objects are `datashed:default`, the
 *Datashed*[~][datashed] that the bucket holds, and `flow:${flow}` for any lowercase
-*Flow id*[~][object-keys], before or after that *Flow's*[~][flow] first commit. Every
+*Flow id*[~][object-keys], whether or not that *Flow*[~][flow] exists yet. Every
 *Flow*[~][flow] is in `datashed:default`: answer as if its `datashed` tuple were stored,
 and refuse to write one.
 

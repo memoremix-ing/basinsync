@@ -153,7 +153,7 @@ mod tests {
             context: Default::default(),
             edges: Default::default(),
             verified: Default::default(),
-            viewpoint: "0".into(),
+            viewpoint: "1".into(),
             sha384: format!("{:x}", Sha384::digest(&blob)),
             blob: blob.clone(),
         };
@@ -883,7 +883,7 @@ mod envelope_tests {
                             context: Default::default(),
                             edges: Default::default(),
                             verified: Default::default(),
-                            viewpoint: "0".into(),
+                            viewpoint: "1".into(),
                             sha384: digest(&blob),
                             blob,
                         },

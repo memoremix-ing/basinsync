@@ -152,7 +152,7 @@ async function status(r: Response, expected: number) {
   }
 }
 async function createFlows(url:string,...flows:string[]){
-  for(const flow of flows)await status(await commit(url,flow,new Uint8Array(),0n),201);
+  for(const flow of flows)await status(await commit(url,flow,new Uint8Array(),1n),201);
 }
 async function seedFlows(bucket:string,...flows:string[]){
   const app=await server(bucket);
@@ -179,7 +179,7 @@ async function assertManifestRange(bucket:string,milestone:bigint,stored?:Uint8A
   assert.equal(selected.$metadata.httpStatusCode,206);
   assert.deepEqual(await selected.Body!.transformToByteArray(),stored.slice(frame.start,frame.end));
 }
-const marker = (blob: Uint8Array, viewpoint="0"): Marker => ({blob,viewpoint,sha384:sha384(blob),edges:[],context:{}});
+const marker = (blob: Uint8Array, viewpoint="1"): Marker => ({blob,viewpoint,sha384:sha384(blob),edges:[],context:{}});
 async function seed(bucket: string, milestone: bigint, payload: Uint8Array) {
   await s3.send(new PutObjectCommand({Bucket:bucket,Key:key(milestone),Body:payload}));
 }
@@ -301,30 +301,30 @@ try {
       }
     });
     let app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_BACKUP_INTERVAL_MS:"10"});
-    await status(await commit(app.url,"signed",a,0n),201);
+    await status(await commit(app.url,"signed",a,1n),201);
     // A PromotionSign is one empty margin, so a LIST tells it from a tombstone by length.
-    const sign=await signKey(b,"signed",0n);await eventually(()=>s3.send(new HeadObjectCommand({Bucket:b,Key:sign})),head=>head.ContentLength===16);
+    const sign=await signKey(b,"signed",1n);await eventually(()=>s3.send(new HeadObjectCommand({Bucket:b,Key:sign})),head=>head.ContentLength===16);
     const signFrames=envelopes(await (await s3.send(new GetObjectCommand({Bucket:b,Key:sign}))).Body!.transformToByteArray());
     assert.equal(signFrames.length,1);assert.equal(signFrames[0]!.format,6);assert.equal(signFrames[0]!.content.length,0);
     await eventually(()=>basinBackup(b),Boolean);await stop(app.process);
     // A tombstone past the latest checkpoint is not a checkpoint.
     const cp=await basinBackup(b);assert(cp);const vp=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));
     await s3.send(new PutObjectCommand({Bucket:b,Key:epilogueKey(vp+1n),Body:new Uint8Array([0xde,0xad])}));
-    app=await server(b,proxy.url);assert.equal((await fullStatus(app.url,"signed")).latest?.viewpoint,0n);await stop(app.process);
+    app=await server(b,proxy.url);assert.equal((await fullStatus(app.url,"signed")).latest?.viewpoint,1n);await stop(app.process);
   });
   await scenario("0zg1 timeline race", "conditional creates without validator checks, empty-margin signs, two-byte tombstones, immutable tombstones, and halting at zero-byte invalid entries (2/3)", async () => {
     const b=await bucket();let armed=false;
     const proxy=relay((_,response)=>response,async request=>{
       if(armed&&request.method==="PUT"&&new URL(request.url).pathname.endsWith(`/${key(1n)}`)){armed=false;await s3.send(new PutObjectCommand({Bucket:b,Key:key(1n),Body:new Uint8Array([0xde,0xad])}));}
     });
-    const app=await server(b,proxy.url);armed=true;await status(await commit(app.url,"tombstone",a,0n),503);assert.equal(await timeout(app.process.exited),1);
+    const app=await server(b,proxy.url);armed=true;await status(await commit(app.url,"tombstone",a,1n),503);assert.equal(await timeout(app.process.exited),1);
     assert.deepEqual(await get(b,1n),new Uint8Array([0xde,0xad]),"a competing tombstone can never be replaced");await badStartup(b);
   });
   // A zero-byte object at a sequence key is an invalid entry, perhaps an operator's poison pill; a server that reads one halts.
   for(const at of ["timeline","basin epilogue"]){
     await scenario("0zg1 timeline race", `conditional creates without validator checks, empty-margin signs, two-byte tombstones, immutable tombstones, and halting at zero-byte invalid entries (3/3, at=${at})`, async () => {
       const b=await bucket();let app=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
-      await status(await commit(app.url,"poisoned",a,0n),201);await eventually(()=>basinBackup(b),Boolean);await stop(app.process);
+      await status(await commit(app.url,"poisoned",a,1n),201);await eventually(()=>basinBackup(b),Boolean);await stop(app.process);
       const cp=await basinBackup(b);assert(cp);const vp=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));
       const tail=(await committedKeys(s3,b,objectKeys.timeline)).map(fromKey).reduce((x,y)=>x>y?x:y),Key=at==="timeline"?key(tail+1n):epilogueKey(vp+1n),poison={Bucket:b,Key,Body:new Uint8Array(),Metadata:{control:"plane"}};
       await s3.send(new PutObjectCommand(poison));await badStartup(b);
@@ -339,8 +339,8 @@ try {
       return response;
     });
     const app=await server(b,proxy.url,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1",BASINSYNC_BATCH_MAX:"1",BASINSYNC_BATCH_WAIT_MS:"0"});let done=0;
-    const first=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",a,0n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await timeout(entered.promise);
-    const next=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",bytes("second"),1n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await reach(app,"batches",2);assert.equal(done,0);
+    const first=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",a,1n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await timeout(entered.promise);
+    const next=fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("pipelined",bytes("second"),2n),signal:AbortSignal.timeout(120000)}).then(r=>{done++;return r});await reach(app,"batches",2);assert.equal(done,0);
     release.resolve();await status(await first,201);await status(await next,201);
     const payload=await get(b,1n);assert.equal(envelopes(payload).at(-1)!.format===6,false,"servers append no margins");
     // Each event makes a BulkOrder of its own, and the first event's key sorts last.
@@ -349,23 +349,23 @@ try {
     assert.deepEqual(order.events[0],payload,"archive handoff keeps the accepted event's bytes");
     assert.equal(archived.Metadata!["bulkmanifest-range"],`bytes=${order.range.start}-${order.range.end-1}`);
     assert.equal((editsAt(await get(b,2n)).turso["default.turso"] as WalEdit).physical.parent,entryDigest(payload));await assertManifestRange(b,1n,payload);await stop(app.process);
-    const replayed=await server(b);assert.equal((await fullStatus(replayed.url,"pipelined")).latest?.viewpoint,1n);await stop(replayed.process);
+    const replayed=await server(b);assert.equal((await fullStatus(replayed.url,"pipelined")).latest?.viewpoint,2n);await stop(replayed.process);
     const backed=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});await eventually(()=>basinBackup(b),cp=>cp?.milestone===2n);await stop(backed.process);
     const restored=await server(b);assert.deepEqual(await latestBlob((await fullStatus(restored.url,"pipelined")).latest!),bytes("second"));await stop(restored.process);
   });
   // Without a recovery anchor, LIST is the documented way to find the tail.
   await scenario("0zg1 timeline race", "unanchored recovery finds the Timeline tail with one ordered LIST", async () => {
     const b=await bucket(),unanchored={BASINSYNC_BACKUP_INTERVAL_MS:"0"},writer=await server(b,endpoint,unanchored);
-    for(let n=0;n<3;n++)await status(await commit(writer.url,"bounds",bytes(`marker-${n}`),BigInt(n)),201);
+    for(let n=0;n<3;n++)await status(await commit(writer.url,"bounds",bytes(`marker-${n}`),BigInt(n+1)),201);
     await stop(writer.process);
     const reads:{method:string;url:URL}[]=[];
     const proxy=relay((request,response)=>{reads.push({method:request.method,url:new URL(request.url)});return response;});
     const restored=await server(b,proxy.url,unanchored);
     assert(reads.some(r=>r.method==="GET"&&r.url.searchParams.get("prefix")===objectKeys.timeline),"find the tail with an ordered LIST");
     assert(!reads.some(r=>r.method==="HEAD"&&r.url.pathname.includes(`/${objectKeys.timeline}`)&&![key(3n),key(4n)].some(k=>r.url.pathname.endsWith(`/${k}`))),"LIST gives the tail without exponential probes; only the tail and the position past it may be checked");
-    assert.equal((await fullStatus(restored.url,"bounds")).latest?.viewpoint,2n);
-    await status(await commit(restored.url,"bounds",bytes("marker-3"),3n),201);
-    assert.equal(markerAt(await get(b,4n),"bounds").viewpoint,"3");await stop(restored.process);
+    assert.equal((await fullStatus(restored.url,"bounds")).latest?.viewpoint,3n);
+    await status(await commit(restored.url,"bounds",bytes("marker-3"),4n),201);
+    assert.equal(markerAt(await get(b,4n),"bounds").viewpoint,"4");await stop(restored.process);
   });
   // Compaction replaces a marker with a tombstone by If-Match on the marker's ETag; replacement must have one winner.
   await scenario("0zg1 timeline race", "conditional replacement by If-Match chooses one winner and rejects stale validators", async () => {
@@ -390,19 +390,19 @@ try {
     const node:HeapNode={auth:[0,0,bytes("flow-id-case-test")],length:1,edges:[]};
     const flowIds=vectors<{normalized:[string,string][];maxLength:number;invalid:string[]}>("flow-ids");
     const [mixed,canonical]=flowIds.normalized[0]!;
-    await status(await commit(app.url,canonical,a,0n),201);
-    const staged=await reserveHeap(app.url,mixed,1n,[node]);await status(staged.clone(),200);
+    await status(await commit(app.url,canonical,a,1n),201);
+    const staged=await reserveHeap(app.url,mixed,2n,[node]);await status(staged.clone(),200);
     await assertManifestRange(name,parse<HeapResponse>(await staged.text()).timelines.basin.milestone);
-    assert.equal((await fullStatus(app.url,mixed)).latest?.viewpoint,0n);
-    await mismatch(await commit(app.url,mixed,a,0n),1n);
-    await status(await reserveHeap(app.url,mixed,0n,[node]),409);
+    assert.equal((await fullStatus(app.url,mixed)).latest?.viewpoint,1n);
+    await mismatch(await commit(app.url,mixed,a,1n),2n);
+    await status(await reserveHeap(app.url,mixed,1n,[node]),409);
     const longest="A".repeat(flowIds.maxLength);
-    const longestResponse=await commit(app.url,longest,a,0n);await status(longestResponse.clone(),201);
+    const longestResponse=await commit(app.url,longest,a,1n);await status(longestResponse.clone(),201);
     const portableTip=parse<CommitResponse>(await longestResponse.text()).timelines.basin.milestone;
-    assert.equal((await fullStatus(app.url,longest.toLowerCase())).latest?.viewpoint,0n);
+    assert.equal((await fullStatus(app.url,longest.toLowerCase())).latest?.viewpoint,1n);
     for(const invalid of [...flowIds.invalid,"a".repeat(flowIds.maxLength+1)]){
-      await status(await commit(app.url,invalid,a,0n),400);
-      await status(await reserveHeap(app.url,invalid,0n,[node]),400);
+      await status(await commit(app.url,invalid,a,1n),400);
+      await status(await reserveHeap(app.url,invalid,1n,[node]),400);
       await status(await fetch(`${app.url}/api/v0/epilogue/status?${new URLSearchParams({flow:invalid})}`),400);
     }
     await eventually(()=>basinBackup(name),v=>!!v&&v.milestone>=portableTip);
@@ -411,20 +411,20 @@ try {
     assert(objects.some(o=>o.Key!.startsWith(`${objectKeys.userFlows}${longest.toLowerCase()}/`)));
     assert.deepEqual(Object.keys(await eventually(()=>flowRevisions(name),r=>Object.keys(r).length>=2)).sort(),[canonical,longest.toLowerCase()].sort());
     await stop(app.process);
-    const restored=await server(name);assert.equal((await fullStatus(restored.url,mixed)).latest?.viewpoint,0n);await stop(restored.process);
+    const restored=await server(name);assert.equal((await fullStatus(restored.url,mixed)).latest?.viewpoint,1n);await stop(restored.process);
     console.log("put of success: portable Flow IDs normalize across APIs and recovery, reject unsafe characters, and fit direct object keys at 160 characters");
   });
   assert.deepEqual(await epilogueStatus(writer.url,flowA),{latest:null});
-  await mismatch(await commit(writer.url,flowA,a,1n),0n);
+  await mismatch(await commit(writer.url,flowA,a,2n),1n);
   for (const kind of ["missing-details","duplicate-details","missing-flow","nul-flow","long-flow","missing-blob","duplicate-blob","unknown-part","legacy-part","unknown-details","decimal","number","negative","missing-viewpoint","missing-digest","missing-edges","hex-digest","array-digest","wrong-digest","short-digest","long-digest","malformed-json","duplicate-property","unescaped-flow","invalid-base64"]) {
-    const data = form(flowA,a,0n);
-    const details: Record<string,unknown> = {flow:flowA,viewpoint:0n,sha384:sha384Bytes(a),edges:[]};
+    const data = form(flowA,a,1n);
+    const details: Record<string,unknown> = {flow:flowA,viewpoint:1n,sha384:sha384Bytes(a),edges:[]};
     if(kind==="missing-flow")delete details.flow;
     if(kind==="nul-flow")details.flow="x\0y";
     if(kind==="long-flow")details.flow="x".repeat(600);
     if(kind==="unknown-details")details.surprise=true;
-    if(kind==="decimal")details.viewpoint="0";
-    if(kind==="number")details.viewpoint=0;
+    if(kind==="decimal")details.viewpoint="1";
+    if(kind==="number")details.viewpoint=1;
     if(kind==="negative")details.viewpoint=-1n;
     if(kind==="missing-viewpoint")delete details.viewpoint;
     if(kind==="missing-digest")delete details.sha384;
@@ -452,18 +452,18 @@ try {
   // JSON0 accepts standard base64 too; multipart part ordering is immaterial.
   const alternate = new FormData();
   alternate.set("blob",new Blob([a]));
-  const wire = JSON.parse(stringify({flow:flowA,viewpoint:1n,sha384:sha384Bytes(a),edges:[]}));
+  const wire = JSON.parse(stringify({flow:flowA,viewpoint:2n,sha384:sha384Bytes(a),edges:[]}));
   wire.sha384=`0%${Buffer.from(sha384Bytes(a)).toString("base64")}`;
   alternate.set("details",JSON.stringify(wire));
-  await mismatch(await fetch(`${writer.url}/api/v0/epilogue`,{method:"PUT",body:alternate}),0n);
-  await status(await fetch(`${writer.url}/epilogue`,{method:"PUT",body:form(flowA,a,0n)}),404);
+  await mismatch(await fetch(`${writer.url}/api/v0/epilogue`,{method:"PUT",body:alternate}),1n);
+  await status(await fetch(`${writer.url}/epilogue`,{method:"PUT",body:form(flowA,a,1n)}),404);
   await status(await fetch(`${writer.url}/epilogue/status?flow=unversioned`),404);
   await status(await fetch(`${writer.url}/api/v0/epilogue/status`),400);
   await status(await fetch(`${writer.url}/api/v0/epilogue/status?flow=${"x".repeat(600)}`),400);
   await status(await fetch(`${writer.url}/api/v0/epilogue`,{method:"PUT"}),400);
   await status(await fetch(`${writer.url}/api/v0/epilogue`,{method:"POST"}),405);
   await status(await fetch(`${writer.url}/api/v0/epilogue/latest?flow=retired`),404);
-  await status(await commit(writer.url,flowA,new Uint8Array(8*1024*1024),0n),413);
+  await status(await commit(writer.url,flowA,new Uint8Array(8*1024*1024),1n),413);
   const receipts = new Map<string,Map<bigint,Uint8Array>>();
   async function accepted(url: string, flow: string, blob: Uint8Array, v: bigint) {
     const r = await commit(url,flow,blob,v);
@@ -472,14 +472,14 @@ try {
     assert.deepEqual(payload(parse<CommitResponse>(body)),{viewpoint:v});
     if(!receipts.has(flow))receipts.set(flow,new Map()); receipts.get(flow)!.set(v,blob);
   }
-  await accepted(writer.url,flowA,a,0n);
-  await mismatch(await commit(writer.url,flowA,bytes("replacement"),0n),1n);
-  assert.deepEqual(await epilogueStatus(observer.url,flowA),{latest:{viewpoint:0n}},"running observer replays Timeline");
+  await accepted(writer.url,flowA,a,1n);
+  await mismatch(await commit(writer.url,flowA,bytes("replacement"),1n),2n);
+  assert.deepEqual(await epilogueStatus(observer.url,flowA),{latest:{viewpoint:1n}},"running observer replays Timeline");
   assert.deepEqual(await epilogueStatus(observer.url,flowB),{latest:null});
-  await accepted(writer.url,flowB,new Uint8Array([0,255,128]),0n);
-  await accepted(observer.url,flowB,new Uint8Array(),1n);
-  await accepted(writer.url,flowA,bytes("independent Flow"),1n);
-  assert.deepEqual(await epilogueStatus(writer.url,flowB),{latest:{viewpoint:1n}});
+  await accepted(writer.url,flowB,new Uint8Array([0,255,128]),1n);
+  await accepted(observer.url,flowB,new Uint8Array(),2n);
+  await accepted(writer.url,flowA,bytes("independent Flow"),2n);
+  assert.deepEqual(await epilogueStatus(writer.url,flowB),{latest:{viewpoint:2n}});
 
   const flows = ["red","blue","0","constructor"];
   const count = Number(process.env.STRESS_COMMITS ?? 1025);
@@ -517,7 +517,7 @@ try {
     if(m===1){assert(edit.logical.base instanceof Uint8Array);image=new Uint8Array(edit.logical.base);assert.equal(edit.physical.base_sha384,sha384(image));}
     else assert.equal(edit.physical.base_sha384,null);
     image=ingestWal(image,edit.physical.segments);
-    for(const {flow,marker} of entries){const vp=BigInt(marker.viewpoint);assert.equal(vp,(replayed.get(flow)??-1n)+1n);replayed.set(flow,vp);seen++;}
+    for(const {flow,marker} of entries){const vp=BigInt(marker.viewpoint);assert.equal(vp,(replayed.get(flow)??0n)+1n);replayed.set(flow,vp);seen++;}
     parent=entryDigest(payload);
   }
   assert.equal(seen,total);
@@ -536,7 +536,7 @@ try {
   assert.equal(startup.filter(r=>r.method==="GET"&&r.url.pathname.includes(`/${objectKeys.timeline}`)).length,eventCount,"replay the entire Timeline");
   for(const [flow,v] of replayed) assert.deepEqual(await epilogueStatus(writer.url,flow),{latest:{viewpoint:v}});
   assert(trace.some(r=>r.url.searchParams.get("prefix")===objectKeys.basinEpilogue),"read the Basin recovery anchor before writing");
-  await accepted(writer.url,flowA,bytes("after recovery"),2n);
+  await accepted(writer.url,flowA,bytes("after recovery"),3n);
   await stop(writer.process);await stop(observer.process);
   passed("0zg2 turso reservoir", "N markers across N gapless Milestones; independent TS WAL ingestion, full replay, and minimum-key latest discovery");
   });
@@ -555,14 +555,14 @@ try {
     const racers=await Promise.all(Array.from({length:3},()=>server(raceBucket,proxy.url)));
     armed=true;
     const payloads=racers.map((_,i)=>bytes(`round ${round}, server ${i}`));
-    const responses=await Promise.all(racers.map((r,i)=>commit(r.url,"race",payloads[i],0n)));
+    const responses=await Promise.all(racers.map((r,i)=>commit(r.url,"race",payloads[i],1n)));
     armed=false;
     assert.equal(responses.filter(r=>r.status===201).length,1);
     assert.equal(responses.filter(r=>r.status===503).length,2);
     const winner=responses.findIndex(r=>r.status===201);
     for(let i=0;i<racers.length;i++)if(i!==winner)assert.equal(await timeout(racers[i].process.exited),1);
     assert.deepEqual(markerAt(await get(raceBucket,1n),"race").blob,payloads[winner]);
-    await status(await commit(racers[winner].url,"race",a,1n),201);
+    await status(await commit(racers[winner].url,"race",a,2n),201);
     await stop(racers[winner].process);await proxy.service.stop(true);
     });
   }
@@ -578,8 +578,8 @@ try {
     const rootBucket=await bucket();
     const app=await server(rootBucket,undefined,{BASINSYNC_BATCH_MAX:"4",BASINSYNC_BATCH_WAIT_MS:"1000",RUST_LOG:"basinsync=debug"});
     const requests:Promise<Response>[]=[];
-    for(let viewpoint=0;viewpoint<4;viewpoint++){
-      const [pending]=await admit(app,()=>commit(app.url,"ordered-ok",bytes(`marker-${viewpoint}`),BigInt(viewpoint)));
+    for(let n=0;n<4;n++){
+      const [pending]=await admit(app,()=>commit(app.url,"ordered-ok",bytes(`marker-${n}`),BigInt(n+1)));
       requests.push(pending);
     }
     for(const response of await Promise.all(requests))await status(response,201);
@@ -599,14 +599,14 @@ try {
     const app=await server(batchBucket,proxy.url,{BASINSYNC_BATCH_MAX:"4",BASINSYNC_BATCH_WAIT_MS:"1000",RUST_LOG:"basinsync=debug"});
     const flow=`ordered-${fail?"lost":"ok"}`;let completed=0;
     const requests:Promise<Response>[]=[];
-    for(let viewpoint=0;viewpoint<4;viewpoint++){
-      const [pending]=await admit(app,()=>commit(app.url,flow,bytes(`marker-${viewpoint}`),BigInt(viewpoint)).then(r=>{completed++;return r}));
+    for(let n=0;n<4;n++){
+      const [pending]=await admit(app,()=>commit(app.url,flow,bytes(`marker-${n}`),BigInt(n+1)).then(r=>{completed++;return r}));
       requests.push(pending);
     }
     await timeout(entered.promise);
     assert.equal(completed,0);
     await assert.rejects(()=>get(batchBucket,1n),"batch is not stored yet");
-    const [fifth]=await admit(app,()=>commit(app.url,flow,bytes("marker-4"),4n).then(r=>{completed++;return r}));
+    const [fifth]=await admit(app,()=>commit(app.url,flow,bytes("marker-4"),5n).then(r=>{completed++;return r}));
     requests.push(fifth);
     let statusFinished=false;
     const statusRequest=fetch(`${app.url}/api/v0/epilogue/status?flow=${flow}`).then(r=>{statusFinished=true;return r});
@@ -620,21 +620,21 @@ try {
     }
     assert.equal(peak,1,"Timeline uploads remain ordered");
     const stored=await get(batchBucket,1n),entries=entriesAt(stored);
-    assert.deepEqual(entries.map(e=>e.marker.viewpoint),["0","1","2","3"]);
+    assert.deepEqual(entries.map(e=>e.marker.viewpoint),["1","2","3","4"]);
     assert.deepEqual(entries.map(e=>new TextDecoder().decode(e.marker.blob)),["marker-0","marker-1","marker-2","marker-3"]);
     if(fail){
       await status(await statusRequest,503);
       assert.equal(await timeout(app.process.exited),1);assert.equal(puts,1,"queued batch never uploads after failure");
       const restored=await server(batchBucket);
-      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:3n}});
-      await status(await commit(restored.url,flow,a,4n),201);await stop(restored.process);
+      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:4n}});
+      await status(await commit(restored.url,flow,a,5n),201);await stop(restored.process);
     }else{
       assert.equal((await statusRequest).status,200);
       assert.equal(puts,2,"batch count limit splits the fifth request");
-      assert.deepEqual(entriesAt(await get(batchBucket,2n)).map(e=>e.marker.viewpoint),["4"]);
+      assert.deepEqual(entriesAt(await get(batchBucket,2n)).map(e=>e.marker.viewpoint),["5"]);
       modernRoot=stored;await stop(app.process);
       const restored=await server(batchBucket);
-      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:4n}});await stop(restored.process);
+      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:5n}});await stop(restored.process);
     }
     await proxy.service.stop(true);
     });
@@ -656,10 +656,10 @@ try {
     }});
     const app=await server(pipelineBucket,proxy.url,{BASINSYNC_BATCH_MAX:"1",BASINSYNC_BATCH_WAIT_MS:"0",RUST_LOG:"basinsync=debug"});
     const flow=`pipeline-${fault}`;
-    const requests=[commit(app.url,flow,a,0n).then(r=>{completed++;return r})];
+    const requests=[commit(app.url,flow,a,1n).then(r=>{completed++;return r})];
     await timeout(entered.promise);
-    requests.push(commit(app.url,flow,a,1n).then(r=>{completed++;return r}));await reach(app,"batches",2);
-    const [third]=await admit(app,()=>commit(app.url,flow,a,2n).then(r=>{completed++;return r}));requests.push(third);
+    requests.push(commit(app.url,flow,a,2n).then(r=>{completed++;return r}));await reach(app,"batches",2);
+    const [third]=await admit(app,()=>commit(app.url,flow,a,3n).then(r=>{completed++;return r}));requests.push(third);
     let statusDone=false;const latest=fetch(`${app.url}/api/v0/epilogue/status?flow=${flow}`).then(value=>{statusDone=true;return value;});
     await Bun.sleep(30);
     assert.equal(puts,1);assert.equal(completed,0);assert.equal(statusDone,false);
@@ -674,14 +674,14 @@ try {
     }
     assert.equal(peak,1,"only one conditional publication may be active");
     if(fault==="none"){
-      assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:2n}});assert.equal(puts,3);
-      for(let n=1;n<=3;n++)assert.equal(markerAt(await get(pipelineBucket,BigInt(n)),flow).viewpoint,String(n-1));
+      assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:3n}});assert.equal(puts,3);
+      for(let n=1;n<=3;n++)assert.equal(markerAt(await get(pipelineBucket,BigInt(n)),flow).viewpoint,String(n));
       await stop(app.process);
     }else{
       await status(await latest,503);assert.equal(puts,1);assert.equal(await timeout(app.process.exited),1);
       const restored=await server(pipelineBucket);
-      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:fault==="after"?{viewpoint:0n}:null});
-      await status(await commit(restored.url,flow,a,fault==="after"?1n:0n),201);await stop(restored.process);
+      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:fault==="after"?{viewpoint:1n}:null});
+      await status(await commit(restored.url,flow,a,fault==="after"?2n:1n),201);await stop(restored.process);
     }
     await proxy.service.stop(true);
     });
@@ -695,15 +695,15 @@ try {
       return response;
     },async request=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.timeline}`)&&++puts===2){entered.resolve();await second.promise;}});
     const app=await server(mismatchBucket,proxy.url,{BASINSYNC_BATCH_MAX:"1",BASINSYNC_BATCH_WAIT_MS:"0",RUST_LOG:"basinsync=debug"});
-    await status(await commit(app.url,"deferred-mismatch",a,0n),201);
-    const next=commit(app.url,"deferred-mismatch",a,1n);await timeout(entered.promise);
-    let conflictDone=false;const conflict=commit(app.url,"deferred-mismatch",a,0n).then(r=>{conflictDone=true;return r});
+    await status(await commit(app.url,"deferred-mismatch",a,1n),201);
+    const next=commit(app.url,"deferred-mismatch",a,2n);await timeout(entered.promise);
+    let conflictDone=false;const conflict=commit(app.url,"deferred-mismatch",a,1n).then(r=>{conflictDone=true;return r});
     await reach(app,"prepared",3);
     let statusDone=false;const latest=fetch(`${app.url}/api/v0/epilogue/status?flow=deferred-mismatch`).then(r=>{statusDone=true;return r});
     await Bun.sleep(30);assert.equal(conflictDone,false);assert.equal(statusDone,false);
     second.resolve();await status(await next,fail?503:201);
     if(fail){await status(await conflict,503);await status(await latest,503);assert.equal(await timeout(app.process.exited),1);}
-    else{await mismatch(await conflict,2n);assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:1n}});await stop(app.process);}
+    else{await mismatch(await conflict,3n);assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:2n}});await stop(app.process);}
     assert.equal(puts,2,"mismatch-only work must not create an event");await proxy.service.stop(true);
     });
   }
@@ -711,8 +711,8 @@ try {
     const full=await bucket();const gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>();let puts=0;
     const proxy=relay((_r,response)=>response,async r=>{if(r.method==="PUT"&&new URL(r.url).pathname.includes(`/${objectKeys.timeline}`)&&++puts===1){entered.resolve();await gate.promise;}});
     const app=await server(full,proxy.url,{BASINSYNC_BATCH_WAIT_MS:"1000",RUST_LOG:"basinsync=debug"});
-    const first=Array.from({length:32},(_,n)=>commit(app.url,`full-${n}`,a,0n));await timeout(entered.promise);
-    const next=Array.from({length:32},(_,n)=>commit(app.url,`full-${n+32}`,a,0n));await reach(app,"batches",2);
+    const first=Array.from({length:32},(_,n)=>commit(app.url,`full-${n}`,a,1n));await timeout(entered.promise);
+    const next=Array.from({length:32},(_,n)=>commit(app.url,`full-${n+32}`,a,1n));await reach(app,"batches",2);
     assert.equal(puts,1);gate.resolve();for(const result of await Promise.all([...first,...next]))await status(result,201);
     assert.equal(entriesAt(await get(full,1n)).length,32);assert.equal(entriesAt(await get(full,2n)).length,32);
     await stop(app.process);await proxy.service.stop(true);
@@ -721,8 +721,8 @@ try {
   await scenario("0zg2 turso reservoir", "real-route ordered batches, durable status, count/byte bounds, slow bodies, disconnects, queued failure rejection, and WAL startup integrity (1/3)", async () => {
     const limited=await bucket();const app=await server(limited,endpoint,{BASINSYNC_BATCH_MAX:"32",BASINSYNC_BATCH_WAIT_MS:"1000",RUST_LOG:"basinsync=debug"});
     const large=new Uint8Array(5*1024*1024).fill(123);
-    const [first]=await admit(app,()=>commit(app.url,"large-a",large,0n));
-    const [second]=await admit(app,()=>commit(app.url,"large-b",large,0n));
+    const [first]=await admit(app,()=>commit(app.url,"large-a",large,1n));
+    const [second]=await admit(app,()=>commit(app.url,"large-b",large,1n));
     await status(await first,201);await status(await second,201);
     assert.equal(entriesAt(await get(limited,1n)).length,1);assert.equal(entriesAt(await get(limited,2n)).length,1);
     await stop(app.process);
@@ -734,7 +734,7 @@ try {
       const socket=createConnection({host:"127.0.0.1",port},()=>{socket.write(`PUT /api/v0/epilogue HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 1024\r\n\r\n`);yes(socket)});socket.once("error",no);
     })));
     try{await Bun.sleep(30);assert.deepEqual(await timeout(epilogueStatus(app.url,"idle"),3000),{latest:null})}finally{for(const socket of sockets)socket.destroy()}
-    await status(await commit(app.url,"idle",a,0n),201);await stop(app.process);
+    await status(await commit(app.url,"idle",a,1n),201);await stop(app.process);
   });
   // Dropping an HTTP caller after admission does not cancel its owned batch.
   await scenario("0zg2 turso reservoir", "real-route ordered batches, durable status, count/byte bounds, slow bodies, disconnects, queued failure rejection, and WAL startup integrity (3/3)", async () => {
@@ -742,10 +742,10 @@ try {
     const proxy=relay((_r,response)=>response,async r=>{if(r.method==="PUT"&&new URL(r.url).pathname.includes(`/${objectKeys.timeline}`)){entered.resolve();await gate.promise}});
     const app=await server(disconnected,proxy.url,{BASINSYNC_BATCH_MAX:"1",RUST_LOG:"basinsync=debug"});
     const abort=new AbortController();
-    const [request]=await admit(app,()=>fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("disconnected",a,0n),signal:abort.signal}));
+    const [request]=await admit(app,()=>fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("disconnected",a,1n),signal:abort.signal}));
     await timeout(entered.promise);abort.abort();await assert.rejects(request);gate.resolve();
-    assert.deepEqual(await epilogueStatus(app.url,"disconnected"),{latest:{viewpoint:0n}});
-    await status(await commit(app.url,"disconnected",a,1n),201);await stop(app.process);await proxy.service.stop(true);
+    assert.deepEqual(await epilogueStatus(app.url,"disconnected"),{latest:{viewpoint:1n}});
+    await status(await commit(app.url,"disconnected",a,2n),201);await stop(app.process);await proxy.service.stop(true);
   });
   for(const fault of ["version","format","parent","bootstrap","wal","logical","command-order"]){
     await scenario("0zg2 turso reservoir", `JS-to-Rust replay, malformed-event rejection, and ambiguous Timeline PUT recovery without retries (fault=${fault})`, async () => {
@@ -777,10 +777,10 @@ try {
   const validEvent = encodeEvent(markers, legacyEditsAt(capturedBytes));
   await seed(fixture,1n,validEvent);
   const restored=await server(fixture);
-  assert.deepEqual(await epilogueStatus(restored.url,flowA),{latest:{viewpoint:0n}});
-  assert.deepEqual(await epilogueStatus(restored.url,flowB),{latest:{viewpoint:0n}});
+  assert.deepEqual(await epilogueStatus(restored.url,flowA),{latest:{viewpoint:1n}});
+  assert.deepEqual(await epilogueStatus(restored.url,flowB),{latest:{viewpoint:1n}});
   await status(await commit(restored.url,flowA,a,1n<<128n),409);
-  await status(await commit(restored.url,flowA,a,1n),201);
+  await status(await commit(restored.url,flowA,a,2n),201);
   await stop(restored.process);
   const invalid: (()=>Promise<string>)[] = [
     ...["physical-byte", "base-hash", "missing-page", "missing-edit", "wrong-state", "logical-byte", "wrong-version", "missing-version"].map(fault=>async()=>{
@@ -793,7 +793,7 @@ try {
       if (fault === "base-hash") edit.physical.before = "00".repeat(48);
       if (fault === "missing-page") edit.physical.pages.pop();
       if (fault === "missing-edit") delete body.updates;
-      if (fault === "wrong-state") body.markers[flowA].viewpoint = "1";
+      if (fault === "wrong-state") body.markers[flowA].viewpoint = "2";
       if (fault === "logical-byte") edit.logical.frames[0][0] ^= 1;
       const b = await bucket(); await seed(b, 1n, extensionEncode(event)); return b;
     }),
@@ -825,11 +825,11 @@ try {
     return response;
   });
   const failed=await server(uncertain,faulty.url);
-  await status(await commit(failed.url,"f",a,0n),503);
+  await status(await commit(failed.url,"f",a,1n),503);
   assert.equal(await timeout(failed.process.exited),1);assert.equal(puts,1);
   const recovered=await server(uncertain);
-  assert.deepEqual(await epilogueStatus(recovered.url,"f"),{latest:{viewpoint:0n}});
-  await status(await commit(recovered.url,"f",a,1n),201);
+  assert.deepEqual(await epilogueStatus(recovered.url,"f"),{latest:{viewpoint:1n}});
+  await status(await commit(recovered.url,"f",a,2n),201);
   await stop(recovered.process);
   });
   // Paired database backup graphs, blocked image uploads, root interruption,
@@ -841,10 +841,10 @@ try {
     const b=await bucket();
     const app=await server(b,endpoint,{BASINSYNC_BATCH_MAX:"4",BASINSYNC_BATCH_WAIT_MS:"1000",RUST_LOG:"basinsync=debug"});
     const target=new Uint8Array(65536);for(let n=0;n<target.length;n++)target[n]=n%251;
-    const inputs:[string,Uint8Array,bigint][]=[["public",bytes("old public marker"),0n],["private",bytes("PRIVATE: must never escape through the public capability"),0n],["public",target,1n],["empty",new Uint8Array(),0n]];
+    const inputs:[string,Uint8Array,bigint][]=[["public",bytes("old public marker"),1n],["private",bytes("PRIVATE: must never escape through the public capability"),1n],["public",target,2n],["empty",new Uint8Array(),1n]];
     const requests:Promise<Response>[]=[];for(const [flow,blob,vp] of inputs){const [pending]=await admit(app,()=>commit(app.url,flow,blob,vp));requests.push(pending);}
     for(const response of await Promise.all(requests))await status(response,201);
-    const stored=await get(b,1n),ranges=rangesAt(stored),range=ranges.find(r=>r.flow==="public"&&r.marker.viewpoint==="1")!;
+    const stored=await get(b,1n),ranges=rangesAt(stored),range=ranges.find(r=>r.flow==="public"&&r.marker.viewpoint==="2")!;
     await assertManifestRange(b,1n,stored);
     let eventEnd=stored.length,skipped=0,outerBytes:Uint8Array;
     for(;;){
@@ -874,7 +874,7 @@ try {
     const frames=commandFrames(stored);for(const frame of frames){assert.equal(frame.start%8,0);assert.equal(frame.end%8,0);}
     assert.deepEqual(Object.keys(query[3].envelopes),frames.slice(0,-1).map(e=>lex(BigInt(e.end-8))));
     const current=(await fullStatus(app.url,"public")).latest!;
-    assert.equal(current.viewpoint,1n);assert.equal(current.length,target.length);
+    assert.equal(current.viewpoint,2n);assert.equal(current.length,target.length);
     assert.equal(current.headers?.Range,`bytes=${range.offset}-${range.offset+range.length-1}`);
     assert.equal(new URL(current.url!).searchParams.get("X-Amz-SignedHeaders"),"host;if-match;range");
     assert.deepEqual(await latestBlob(current),target);
@@ -896,9 +896,9 @@ try {
     const copying=await server(b,proxy.url,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});await timeout(entered.promise);
     assert.deepEqual(await latestBlob((await fullStatus(copying.url,"public")).latest!),target);
     gate.resolve();
-    await eventually(()=>flowBlob(b,"public",1n),blob=>blob!==null);
+    await eventually(()=>flowBlob(b,"public",2n),blob=>blob!==null);
     const complete=await eventually(()=>fullStatus(copying.url,"public"),s=>!!s.latest?.url&&new URL(s.latest.url).pathname.includes(`/${objectKeys.userFlows}`));
-    assert(new URL(complete.latest!.url!).pathname.endsWith(`/${await flowKey(b,"public",1n)}`));
+    assert(new URL(complete.latest!.url!).pathname.endsWith(`/${await flowKey(b,"public",2n)}`));
     assert.deepEqual(complete.latest!.headers,{"If-Match":"*",Range:`bytes=8-${8+target.length-1}`});assert.deepEqual(await latestBlob(complete.latest!),target);
     assert.equal(new URL(complete.latest!.url!).searchParams.get("X-Amz-SignedHeaders"),"host;if-match;range");
     const unguarded=await fetch(complete.latest!.url!);assert(unguarded.status>=400,"a missing signed condition must fail authentication");await unguarded.arrayBuffer();
@@ -911,9 +911,9 @@ try {
       assert.deepEqual(row,{upstream:lex(1n),downstream:lex(BigInt(item.marker.viewpoint)),offset:item.offset,length:item.length,sha384:item.marker.sha384});
     }
     await stop(copying.process);
-    const tail=await server(b);await status(await commit(tail.url,"public",bytes("after checkpoint"),2n),201);await stop(tail.process);
+    const tail=await server(b);await status(await commit(tail.url,"public",bytes("after checkpoint"),3n),201);await stop(tail.process);
     const anchored=await server(b);const latest=(await fullStatus(anchored.url,"public")).latest!;
-    assert.equal(latest.viewpoint,2n);assert(new URL(latest.url!).pathname.includes(`/${objectKeys.timeline}`));assert.deepEqual(await latestBlob(latest),bytes("after checkpoint"));await stop(anchored.process);
+    assert.equal(latest.viewpoint,3n);assert(new URL(latest.url!).pathname.includes(`/${objectKeys.timeline}`));assert.deepEqual(await latestBlob(latest),bytes("after checkpoint"));await stop(anchored.process);
   });
   // Current observers need no LIST; a positive successor probe discovers the
   // Basin anchor before replay. Flow marker selection never lists its Epilogue.
@@ -934,32 +934,32 @@ try {
     }
     assert.deepEqual(await checkedStatus("absent"),{latest:null});
     const writer=await server(b);
-    await status(await commit(writer.url,"known",a,0n),201);
+    await status(await commit(writer.url,"known",a,1n),201);
     assert.deepEqual(await latestBlob((await checkedStatus("known",true)).latest!),a);
-    await status(await commit(writer.url,"known",bytes("next"),1n),201);
-    await status(await commit(writer.url,"empty",new Uint8Array(),0n),201);
+    await status(await commit(writer.url,"known",bytes("next"),2n),201);
+    await status(await commit(writer.url,"empty",new Uint8Array(),1n),201);
     const pending=(await checkedStatus("known",true)).latest!;
-    assert.equal(pending.viewpoint,1n);assert(pending.headers?.Range);
+    assert.equal(pending.viewpoint,2n);assert(pending.headers?.Range);
     assert.deepEqual(await latestBlob(pending),bytes("next"));
-    assert.deepEqual(await checkedStatus("empty"),{latest:{viewpoint:0n,length:0}});
+    assert.deepEqual(await checkedStatus("empty"),{latest:{viewpoint:1n,length:0}});
     // Leave this observer behind a newer snapshot, then evict the events it covers.
-    await status(await commit(writer.url,"known",bytes("third"),2n),201);
-    await status(await commit(writer.url,"known",bytes("fourth"),3n),201);
+    await status(await commit(writer.url,"known",bytes("third"),3n),201);
+    await status(await commit(writer.url,"known",bytes("fourth"),4n),201);
     await stop(writer.process);
     const copying=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),cp=>cp?.milestone===5n);assert(cp);
     await stop(copying.process); // Settle maintenance before testing the absent-successor fast path.
-    assert.deepEqual(await flowBlob(b,"known",3n),bytes("fourth"));
+    assert.deepEqual(await flowBlob(b,"known",4n),bytes("fourth"));
     // Eviction retires covered positions as tombstones.
     for(const object of (await committedObjects(s3,b,objectKeys.timeline)))if(fromKey(object.Key!)<=cp.milestone)await s3.send(new PutObjectCommand({Bucket:b,Key:object.Key!,Body:new Uint8Array([0xde,0xad])}));
     const suffixWriter=await server(b);
     const stored=(await checkedStatus("known",true)).latest!;
-    assert.equal(stored.viewpoint,3n);assert.deepEqual(stored.headers,{"If-Match":"*",Range:"bytes=8-13"});
+    assert.equal(stored.viewpoint,4n);assert.deepEqual(stored.headers,{"If-Match":"*",Range:"bytes=8-13"});
     assert.deepEqual(await latestBlob(stored),bytes("fourth"));
     assert.deepEqual((await checkedStatus("known")).latest?.headers,{"If-Match":"*",Range:"bytes=8-13"});
-    await status(await commit(suffixWriter.url,"known",bytes("suffix"),4n),201);
+    await status(await commit(suffixWriter.url,"known",bytes("suffix"),5n),201);
     const suffix=(await checkedStatus("known",true)).latest!;
-    assert.equal(suffix.viewpoint,4n);assert.deepEqual(await latestBlob(suffix),bytes("suffix"));
+    assert.equal(suffix.viewpoint,5n);assert.deepEqual(await latestBlob(suffix),bytes("suffix"));
     assert.deepEqual(await checkedStatus("absent"),{latest:null});
     await stop(suffixWriter.process);await stop(observer.process);
   });
@@ -974,7 +974,7 @@ try {
     const initial=await fullStatus(observer.url,"external");
     assert.equal(initial.timelines.basin.milestone,0n);assert.deepEqual(payload(initial),{latest:null});
     assert.equal(probes().length,1,"first status probes immediately");
-    const written=await commit(writer.url,"external",a,0n);
+    const written=await commit(writer.url,"external",a,1n);
     const receipt=parse<CommitResponse>(await written.clone().text());
     assert.equal(receipt.timelines.basin.milestone,1n);await status(written,201);
     reads.length=0;
@@ -990,24 +990,24 @@ try {
     const refreshed=await fullStatus(observer.url,"external");
     assert.equal(refreshed.timelines.basin.milestone,1n);
     const caughtUp=refreshed.latest!;
-    assert.equal(caughtUp.viewpoint,0n);assert(probes().length>0,"expiry probes and refreshes despite intervening cache hits");
+    assert.equal(caughtUp.viewpoint,1n);assert(probes().length>0,"expiry probes and refreshes despite intervening cache hits");
     assert.deepEqual(await latestBlob(caughtUp),a);
-    await status(await commit(writer.url,"external",bytes("external next"),1n),201);
+    await status(await commit(writer.url,"external",bytes("external next"),2n),201);
     // A write must refresh even while status would accept the old check.
     reads.length=0;
-    const localWrite=await commit(observer.url,"local",a,0n);
+    const localWrite=await commit(observer.url,"local",a,1n);
     assert.equal(parse<CommitResponse>(await localWrite.clone().text()).timelines.basin.milestone,3n);
     await status(localWrite,201);
     assert(reads.some(r=>r.url.searchParams.get("prefix")===objectKeys.basinEpilogue),"writes always discover the Basin anchor");
     reads.length=0;
     const local=await fullStatus(observer.url,"local");
     assert.equal(local.timelines.basin.milestone,3n);
-    assert.equal(local.latest?.viewpoint,0n,"own acknowledged writes remain visible");
-    assert.equal((await fullStatus(observer.url,"external")).latest?.viewpoint,1n,"write refresh also advances status state");
+    assert.equal(local.latest?.viewpoint,1n,"own acknowledged writes remain visible");
+    assert.equal((await fullStatus(observer.url,"external")).latest?.viewpoint,2n,"write refresh also advances status state");
     assert.equal(probes().length,0,"a successful write refresh renews the check");
-    const conflict=await commit(observer.url,"local",a,0n);
+    const conflict=await commit(observer.url,"local",a,1n);
     assert.equal(parse<ViewpointMismatch>(await conflict.clone().text()).timelines.basin.milestone,3n);
-    await mismatch(conflict,1n);
+    await mismatch(conflict,2n);
     const invalid=await fetch(`${observer.url}/api/v0/epilogue/status`);
     assert.equal(parse<ApiError>(await invalid.clone().text()).timelines.basin.milestone,3n);
     await status(invalid,400);
@@ -1042,9 +1042,9 @@ try {
     const observer=await server(b,proxy.url);
     const initial=await fetch(`${observer.url}/api/v0/epilogue/status?flow=conditional`);
     await status(initial,200);
-    const writer=await server(b);await status(await commit(writer.url,"conditional",a,0n),201);
+    const writer=await server(b);await status(await commit(writer.url,"conditional",a,1n),201);
     const found=await fullStatus(observer.url,"conditional");
-    assert.equal(found.latest?.viewpoint,0n);assert.deepEqual(await latestBlob(found.latest!),a);
+    assert.equal(found.latest?.viewpoint,1n);assert.deepEqual(await latestBlob(found.latest!),a);
     assert(present>0&&absent>0,"exercise both branches of conditional existence search");
     await stop(writer.process);await stop(observer.process);
     });
@@ -1059,23 +1059,19 @@ try {
     const owner=(f:string,v:bigint)=>`_a_${f}/v.${lex(0n)}/e.${lex(v)}`;
     const node=(token=secret,length=7):HeapNode=>({auth:[0,0,token],length,edges:[]});
     async function reserved(response:Response){await status(response.clone(),200);return parse<HeapResponse>(await response.text());}
-    async function inspectHeap(image:Uint8Array,token:Uint8Array,f=flow,v=1n){
+    async function inspectHeap(image:Uint8Array,token:Uint8Array,f=flow,v=2n){
       const path=`${artifacts}/heap-inspect.turso`;writeFileSync(path,image);
       const result=spawn([`${root}/target/debug/examples/frame-fixture`,"--heap",path,id(token),owner(f,v)],{cwd:root,stdout:"pipe",stderr:"inherit"});
       const row=await new Response(result.stdout).json();assert.equal(await result.exited,0);return row;
     }
     const input=[node(),{...node(),auth:[129,0,secret] as HeapNode["auth"]},{...node(),auth:[0,1,secret] as HeapNode["auth"]},{...node(),edges:["target"]} as unknown as HeapNode,node(oversize),node(),node(secret,8),node(emptySecret,0)];
-    for(const vp of [0n,1n]){
-      const missing=await reserveHeap(app.url,flow,vp,input);
-      await status(missing.clone(),404);
-      const failure=parse<ApiError>(await missing.text());
-      assert.equal(failure.error,"flow_not_found");
-      assert(!("results" in failure));
-      assert.equal(failure.timelines.basin.milestone,0n);
-    }
+    for(const vp of [0n,2n])await mismatch(await reserveHeap(app.url,flow,vp,[node()]),1n);
+    const refused=await reserved(await reserveHeap(app.url,flow,1n,input.slice(1,5)));
+    assert.equal(refused.results,null);assert.equal(Object.keys(refused.errors!).length,4);
+    assert.equal(refused.timelines.basin.milestone,0n,"a request that reserves nothing creates no Flow");
     assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null});
     await createFlows(app.url,flow);
-    const response=await reserved(await reserveHeap(app.url,flow,1n,input));
+    const response=await reserved(await reserveHeap(app.url,flow,2n,input));
     assert.equal(response.timelines.basin.milestone,2n);
     assert.deepEqual(Object.keys(response.results!),["0","5","7"]);
     assert.deepEqual(Object.keys(response.errors!),["1","2","3","4","6"]);
@@ -1108,29 +1104,29 @@ try {
     const emptyGet=await fetch(zero.preview.url,{headers:zero.preview.headers});assert.equal(emptyGet.status,200);assert.equal((await emptyGet.arrayBuffer()).byteLength,0);
     await s3.send(new PutObjectCommand({Bucket:b,Key:`${objectKeys.userHeap}old/${id(secret)}/${revision}`,Body:bytes("payload")}));
     const old=await fetch(actions.read.url,{headers:actions.read.headers});assert.equal(old.status,200);assert.deepEqual(new Uint8Array(await old.arrayBuffer()),bytes("payload"));
-    const retry=await reserved(await reserveHeap(app.url,flow,1n,[node(),node()]));assert.equal(retry.errors,null);assert.deepEqual(Object.keys(retry.results!),["0","1"]);
+    const retry=await reserved(await reserveHeap(app.url,flow,2n,[node(),node()]));assert.equal(retry.errors,null);assert.deepEqual(Object.keys(retry.results!),["0","1"]);
     assert.equal(retry.timelines.basin.milestone,2n,"a repeat reservation changes nothing and publishes no event");
     await createFlows(app.url,"another-flow");
-    const other=await reserved(await reserveHeap(app.url,"another-flow",1n,[node()]));assert.equal(other.errors,null);
-    await mismatch(await reserveHeap(app.url,flow,2n,[node()]),1n);
-    await status(await commit(app.url,flow,bytes("root marker"),1n),201);
-    await mismatch(await reserveHeap(app.url,flow,1n,[node()]),2n);
+    const other=await reserved(await reserveHeap(app.url,"another-flow",2n,[node()]));assert.equal(other.errors,null);
     await mismatch(await reserveHeap(app.url,flow,3n,[node()]),2n);
-    await reserved(await reserveHeap(app.url,flow,2n,[node()]));
-    const invalid=await reserved(await reserveHeap(app.url,flow,2n,[{...node(),auth:[0,0,"client-only-malformed-auth-secret"]} as unknown as HeapNode]));
+    await status(await commit(app.url,flow,bytes("root marker"),2n),201);
+    await mismatch(await reserveHeap(app.url,flow,2n,[node()]),3n);
+    await mismatch(await reserveHeap(app.url,flow,4n,[node()]),3n);
+    await reserved(await reserveHeap(app.url,flow,3n,[node()]));
+    const invalid=await reserved(await reserveHeap(app.url,flow,3n,[{...node(),auth:[0,0,"client-only-malformed-auth-secret"]} as unknown as HeapNode]));
     assert.equal(invalid.results,null);assert.equal(invalid.errors![0].code,"invalid_node");assert.equal(invalid.timelines.basin.milestone,6n);
-    const empty=await reserved(await reserveHeap(app.url,flow,2n,[]));assert.equal(empty.errors,null);assert.equal(empty.results,null);assert.equal(empty.timelines.basin.milestone,6n);
+    const empty=await reserved(await reserveHeap(app.url,flow,3n,[]));assert.equal(empty.errors,null);assert.equal(empty.results,null);assert.equal(empty.timelines.basin.milestone,6n);
     await stop(app.process);
     const copying=await server(b,endpoint,{BASINSYNC_DATA_DIR:stateDir,BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),value=>value?.milestone===6n);assert(cp);
     for(let m=3n;m<=6n;m++)image=ingestWal(image,(editsAt(await get(b,m)).turso["default.turso"] as WalEdit).physical.segments);
     assert.deepEqual(cp.blob,image,"reservations and markers share physical recovery and snapshotting");
     assert.deepEqual(await inspectHeap(cp.blob,secret),original,"retries retain original node metadata");
-    assert((await inspectHeap(cp.blob,secret,"another-flow")).retained);assert((await inspectHeap(cp.blob,secret,flow,2n)).retained);
+    assert((await inspectHeap(cp.blob,secret,"another-flow")).retained);assert((await inspectHeap(cp.blob,secret,flow,3n)).retained);
     await stop(copying.process);
     const restored=await server(b,endpoint,{BASINSYNC_DATA_DIR:stateDir});
     const beforeRetry=(await fullStatus(restored.url,flow)).timelines.basin.milestone;
-    const replayed=await reserved(await reserveHeap(restored.url,flow,2n,[node()]));assert.equal(replayed.errors,null);assert.equal(replayed.timelines.basin.milestone,beforeRetry,"a recovered reservation's repeat publishes nothing");
+    const replayed=await reserved(await reserveHeap(restored.url,flow,3n,[node()]));assert.equal(replayed.errors,null);assert.equal(replayed.timelines.basin.milestone,beforeRetry,"a recovered reservation's repeat publishes nothing");
     await stop(restored.process);
     const secrets=[secret,emptySecret,oversize,bytes("client-only-malformed-auth-secret")];
     function assertNoTokens(contents:Uint8Array){const value=Buffer.from(contents);for(const token of secrets){assert(!value.includes(token),"raw token persisted");assert(!value.includes(Buffer.from(stringify(token).slice(1,-1))),"JSON0 token persisted");}}
@@ -1139,8 +1135,26 @@ try {
     scan(stateDir);for(const log of [app.log,copying.log,restored.log])assertNoTokens(readFileSync(log));
     const smallBucket=await bucket(),limited=await server(smallBucket,endpoint,{BASINSYNC_HEAP_MAX_HEIGHT:"0",BASINSYNC_HEAP_MAX_TOKEN_BYTES:"4"});
     await createFlows(limited.url,"limits");
-    const limits=await reserved(await reserveHeap(limited.url,"limits",1n,[node(bytes("12345")),{...node(bytes("1234")),auth:[1,0,bytes("1234")]},node(bytes("1234"))]));
+    const limits=await reserved(await reserveHeap(limited.url,"limits",2n,[node(bytes("12345")),{...node(bytes("1234")),auth:[1,0,bytes("1234")]},node(bytes("1234"))]));
     assert.equal(limits.errors![0].code,"token_limit");assert.equal(limits.errors![1].code,"height_limit");assert(limits.results![2]);await stop(limited.process);
+  });
+  await scenario("0zg3 shallow heap", "a reservation creates its Flow, whose first commit retains what it staged", async () => {
+    const b=await bucket(),flow="staged-first",input:HeapNode={auth:[0,0,bytes("staged-before-any-commit")],length:6,edges:[]};
+    let app=await server(b);
+    const response=await reserveHeap(app.url,flow,1n,[input]);await status(response.clone(),200);
+    const result=parse<HeapResponse>(await response.text());assert.equal(result.timelines.basin.milestone,1n);
+    const revision=(await materializedRevisions(b))[flow];assert(revision,"the Flow has its revision already");
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null});
+    await mismatch(await commit(app.url,flow,bytes("early"),2n),1n);
+    await stop(app.process);
+    app=await server(b);
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null},"a recovered Flow still has no CommitMarker");
+    const write=result.results![0].actions.write!;
+    const put=await fetch(write.url,{method:"PUT",headers:write.headers,body:bytes("staged")});assert(put.ok,await put.text());
+    await status(await commit(app.url,flow,bytes("first"),1n,undefined,[{auth:input.auth}]),201);
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:1n}});
+    assert.equal((await materializedRevisions(b))[flow],revision,"committing keeps the Flow's revision");
+    await stop(app.process);
   });
   // Reservation and commit batches share the two-slot publication pipeline.
   for(const fault of ["none","before","after"]){
@@ -1154,8 +1168,8 @@ try {
     });
     const app=await server(b,proxy.url,{BASINSYNC_BATCH_MAX:"1",BASINSYNC_BATCH_WAIT_MS:"0",RUST_LOG:"basinsync=debug"});
     const input:HeapNode={auth:[0,0,bytes("pipeline-client-only-access-token")],length:0,edges:[]};
-    const reservation=reserveHeap(app.url,"pipelined-heap",1n,[input]).then(r=>{done=true;return r});await timeout(entered.promise);
-    const following=commit(app.url,"pipelined-heap",bytes("root"),1n);await reach(app,"batches",2);
+    const reservation=reserveHeap(app.url,"pipelined-heap",2n,[input]).then(r=>{done=true;return r});await timeout(entered.promise);
+    const following=commit(app.url,"pipelined-heap",bytes("root"),2n);await reach(app,"batches",2);
     assert.equal(done,false,"do not release actions before reservation durability");assert.equal(puts,1,"prepared successor must not upload early");
     gate.resolve();const first=await reservation;
     if(fault==="none"){
@@ -1164,7 +1178,7 @@ try {
     }else{
       const error=parse<ApiError>(await first.clone().text());assert.equal(error.timelines.basin.milestone,1n);assert(!("results" in error));await status(first,503);
       await status(await following,503);assert.equal(await timeout(app.process.exited),1);assert.equal(puts,1);
-      const restored=await server(b);const retry=await reserveHeap(restored.url,"pipelined-heap",1n,[input]);await status(retry.clone(),200);
+      const restored=await server(b);const retry=await reserveHeap(restored.url,"pipelined-heap",2n,[input]);await status(retry.clone(),200);
       // After a lost reply the stored reservation recovers, so the retry repeats it and publishes nothing.
       assert.equal(parse<HeapResponse>(await retry.text()).timelines.basin.milestone,2n);await stop(restored.process);
     }
@@ -1179,12 +1193,12 @@ try {
     await seedFlows(b,"heap-race-0","heap-race-1");
     const apps=await Promise.all([server(b,proxy.url),server(b,proxy.url)]);
     const nodes:HeapNode[]=[{auth:[0,0,bytes("shared-client-only-reservation-secret")],length:0,edges:[]}];
-    const results=await timeout(Promise.all(apps.map((app,i)=>reserveHeap(app.url,`heap-race-${i}`,1n,nodes))));
+    const results=await timeout(Promise.all(apps.map((app,i)=>reserveHeap(app.url,`heap-race-${i}`,2n,nodes))));
     assert.deepEqual(results.map(r=>r.status).sort(),[200,503]);
     for(let i=0;i<results.length;i++)await status(results[i],results[i].status);
     await Promise.all(apps.map(app=>stop(app.process)));
     // The winner's repeat changes nothing; only the losing Flow's staging edge needs an event.
-    const restored=await server(b);for(let i=0;i<2;i++)await status(await reserveHeap(restored.url,`heap-race-${i}`,1n,nodes),200);
+    const restored=await server(b);for(let i=0;i<2;i++)await status(await reserveHeap(restored.url,`heap-race-${i}`,2n,nodes),200);
     assert.equal((await committedObjects(s3,b,objectKeys.timeline)).length,4);await stop(restored.process);
   });
   // Independent workers may DELETE the same old revision; neither can erase its replacement.
@@ -1196,19 +1210,19 @@ try {
     const options={BASINSYNC_CLEANUP_INTERVAL_MS:"15",BASINSYNC_SWEEP_BATCH_SIZE:"1",BASINSYNC_SWEEP_EDGE_BATCH_SIZE:"1",BASINSYNC_ERASE_BATCH_SIZE:"1",BASINSYNC_ERASE_CONCURRENCY:"1"};
     const app=await server(b,proxy.url,options),secret=bytes("cleanup-reusable-token"),input:HeapNode={auth:[0,0,secret],length:4,edges:[]};
     await createFlows(app.url,"first","shared","reuse");
-    const reserve=async(url:string,flow:string)=>{const r=await reserveHeap(url,flow,1n,[input]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
+    const reserve=async(url:string,flow:string)=>{const r=await reserveHeap(url,flow,2n,[input]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
     const initial=await reserve(app.url,"first"),actions=initial.results![0].actions;assert(actions.write&&actions.preview);
     const oldKey=new URL(actions.write.url).pathname.slice(b.length+2);
     const put=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:bytes("same")});assert(put.ok,await put.text());
     const shared=await reserve(app.url,"shared");assert.equal(new URL(shared.results![0].actions.preview!.url).pathname,new URL(actions.preview.url).pathname);
-    const firstCommit=await commit(app.url,"first",bytes("marker"),1n);await status(firstCommit.clone(),201);
+    const firstCommit=await commit(app.url,"first",bytes("marker"),2n);await status(firstCommit.clone(),201);
     const firstMilestone=parse<CommitResponse>(await firstCommit.text()).timelines.basin.milestone;
     await eventually(()=>fullStatus(app.url,"first"),response=>response.timelines.basin.milestone>firstMilestone);
     assert(!held,"shared retainers keep the node live");
-    await status(await commit(app.url,"shared",bytes("marker"),1n),201);
+    await status(await commit(app.url,"shared",bytes("marker"),2n),201);
     await timeout(entered.promise);
     const pending=await reserve(app.url,"reuse");assert.equal(pending.errors![0].code,"node_freed");
-    await timeout(status(await commit(app.url,"unrelated",bytes("foreground"),0n),201),3000);
+    await timeout(status(await commit(app.url,"unrelated",bytes("foreground"),1n),201),3000);
     const competing=await server(b,endpoint,options);
     const replacement=await eventually(()=>reserve(competing.url,"reuse"),r=>r.results!==null);
     const next=replacement.results![0].actions;assert(next.write&&next.preview);
@@ -1242,10 +1256,10 @@ try {
     const app=await server(b,proxy.url);
     const input:HeapNode={auth:[0,0,bytes(`cleanup-durability-${fault}`)],length:0,edges:[]};
     await createFlows(app.url,"f");
-    const reserved=await reserveHeap(app.url,"f",1n,[input]);await status(reserved.clone(),200);
+    const reserved=await reserveHeap(app.url,"f",2n,[input]);await status(reserved.clone(),200);
     const actions=parse<HeapResponse>(await reserved.text()).results![0].actions;assert(actions.write);
     const upload=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:new Uint8Array()});assert(upload.ok);
-    await status(await commit(app.url,"f",bytes("marker"),1n),201);
+    await status(await commit(app.url,"f",bytes("marker"),2n),201);
     await stop(app.process);
     const cleaner=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"15"});
     assert.equal(await timeout(cleaner.process.exited),1);assert(failed);assert.equal(deletes,0,"no object erasure before acknowledged durable freeing");
@@ -1287,7 +1301,7 @@ try {
     const leaf=(name:string):HeapNode=>({auth:[0,0,token(name)],length:1,edges:[]});
     const parent=(height:number,name:string,children:HeapNode[]):HeapNode=>({auth:[height,0,token(name)],length:1,edges:children.map(n=>({auth:n.auth}))});
     await createFlows(app.url,"leaves","deep","sharing");
-    const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,1n,nodes);await status(r.clone(),200);const body=parse<HeapResponse>(await r.text());if(body.results)flows.add(flow);return body;};
+    const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,nodes);await status(r.clone(),200);const body=parse<HeapResponse>(await r.text());if(body.results)flows.add(flow);return body;};
     const upload=async(a:NonNullable<HeapResponse["results"]>[number]["actions"])=>{assert(a.write);const r=await fetch(a.write.url,{method:"PUT",headers:a.write.headers,body:bytes("x")});assert(r.ok,await r.text());};
     const a=leaf("a"),c=leaf("c"),shared=leaf("shared");
     const leaves=await reserve("leaves",[a,shared,c]);for(const result of Object.values(leaves.results!))await upload(result.actions);
@@ -1322,15 +1336,15 @@ try {
     for(const failure of ["denied","unavailable"]){mode=failure;assert.equal((await reserve("deep",[parent(1,"guarded-parent",[guarded])])).errors![0].code,"child_unavailable");}
     mode="normal";hold=true;
     const waiting=reserve("deep",[parent(1,"guarded-parent",[guarded])]);await timeout(entered.promise);
-    await timeout(status(await commit(app.url,"unrelated-head",bytes("root"),0n),201),3000);
+    await timeout(status(await commit(app.url,"unrelated-head",bytes("root"),1n),201),3000);
     slow.resolve();assert((await waiting).results);hold=false;
     const graph=await inspect(await image(),rootId);assert.equal(graph.children.length,2);
     await stop(app.process);
     const limited=await server(await bucket(),endpoint,{BASINSYNC_NODE_MAX_DEGREE:"1"});
     await createFlows(limited.url,"f");
-    const degree=await reserveHeap(limited.url,"f",1n,[left]);await status(degree.clone(),200);assert.equal(parse<HeapResponse>(await degree.text()).errors![0].code,"degree_limit");await stop(limited.process);
+    const degree=await reserveHeap(limited.url,"f",2n,[left]);await status(degree.clone(),200);assert.equal(parse<HeapResponse>(await degree.text()).errors![0].code,"degree_limit");await stop(limited.process);
     const cleaner=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_SWEEP_EDGE_BATCH_SIZE:"1",BASINSYNC_ERASE_BATCH_SIZE:"1",BASINSYNC_ERASE_CONCURRENCY:"1"});
-    for(const flow of flows)await status(await commit(cleaner.url,flow,bytes("marker"),1n),201);
+    for(const flow of flows)await status(await commit(cleaner.url,flow,bytes("marker"),2n),201);
     await eventually(async()=>{const rows=await inspect(await image());return rows;},rows=>rows.userspace_nodes===0&&rows.userspace_edges===0&&rows.sweeping_tasks===0&&rows.marking_tasks===0);
     assert(checkedDeletion,"parent object deletion follows durable outbound edge removal");
     assert.equal((await committedObjects(s3,b,`${objectKeys.userHeap}young/`)).length,0);
@@ -1345,10 +1359,10 @@ try {
     const app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"15"});
     const child:HeapNode={auth:[0,0,bytes("verification-race-child")],length:1,edges:[]},parent:HeapNode={auth:[1,0,bytes("verification-race-parent")],length:1,edges:[{auth:child.auth}]};
     await createFlows(app.url,"old","parent","replacement");
-    const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,1n,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
+    const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
     const first=(await reserve("old",[child])).results![0].actions;assert(first.write);const put=await fetch(first.write.url,{method:"PUT",headers:first.write.headers,body:bytes("x")});assert(put.ok);target=new URL(first.preview!.url).pathname;
     const pending=reserve("parent",[parent]);await timeout(entered.promise);
-    await status(await commit(app.url,"old",bytes("marker"),1n),201);
+    await status(await commit(app.url,"old",bytes("marker"),2n),201);
     await eventually(async()=>{const r=await fetch(first.preview!.url,{headers:first.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
     const replacement=await eventually(()=>reserve("replacement",[child]),r=>!!r.results);const next=replacement.results![0].actions;assert(next.write);assert.notEqual(new URL(next.write.url).pathname,target);
     const write=await fetch(next.write.url,{method:"PUT",headers:next.write.headers,body:bytes("x")});assert(write.ok);gate.resolve();
@@ -1390,39 +1404,39 @@ try {
     const leaf:HeapNode={auth:auth(0,"leaf"),length:1,edges:[],context:{kind:"leaf",tag:"0x-context"}};
     const orphan:HeapNode={auth:auth(0,"orphan"),length:1,edges:[]};
     await createFlows(app.url,"stage","next");
-    const reserve=async(flow:string,nodes:HeapNode[],vp=1n)=>{const r=await reserveHeap(app.url,flow,vp,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
+    const reserve=async(flow:string,nodes:HeapNode[],vp=2n)=>{const r=await reserveHeap(app.url,flow,vp,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
     const upload=async(action:NonNullable<HeapResponse["results"]>[number]["actions"]["write"],body=bytes("x"))=>{assert(action);const r=await fetch(action.url,{method:"PUT",headers:action.headers,body});assert(r.ok,await r.text());};
     const leaves=await reserve("stage",[leaf,orphan]);await upload(leaves.results![0].actions.write);await upload(leaves.results![1].actions.write);
     const parent:HeapNode={auth:auth(1,"parent"),length:1,edges:[{auth:leaf.auth}],context:{kind:"parent"}};
     const parentActions=(await reserve("stage",[parent])).results![0].actions;assert(parentActions.preview);
     const parentId=new URL(parentActions.preview.url).pathname.split(`/${objectKeys.userHeap}young/`)[1]!.split("/").slice(0,-1).join("/");
-    const missing=await commit(app.url,"graph",bytes("marker"),0n,undefined,[{auth:parent.auth}]);await status(missing.clone(),422);assert.equal(parse<ApiError>(await missing.text()).error,"child_missing");
+    const missing=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth}]);await status(missing.clone(),422);assert.equal(parse<ApiError>(await missing.text()).error,"child_missing");
     assert.deepEqual(await epilogueStatus(app.url,"graph"),{latest:null});
-    const unknown=await commit(app.url,"graph",bytes("marker"),0n,undefined,[{auth:auth(0,"unknown")}]);await status(unknown.clone(),422);assert.equal(parse<ApiError>(await unknown.text()).error,"child_unknown");
-    await status(await commit(app.url,"graph",bytes("marker"),0n,undefined,[{auth:parent.auth},{auth:leaf.auth}]),422);
-    await status(await commit(app.url,"graph",bytes("marker"),0n,undefined,[{auth:[129,0,bytes("too-high")]}]),422);
-    await status(await commit(app.url,"graph",bytes("marker"),0n,undefined,[{auth:[0,1,bytes("wrong-version")]}]),422);
+    const unknown=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:auth(0,"unknown")}]);await status(unknown.clone(),422);assert.equal(parse<ApiError>(await unknown.text()).error,"child_unknown");
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth},{auth:leaf.auth}]),422);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[129,0,bytes("too-high")]}]),422);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[0,1,bytes("wrong-version")]}]),422);
     await upload(parentActions.write);
     rootPath=new URL(parentActions.read.url).pathname;rootYoung=new URL(parentActions.preview.url).pathname;
-    await status(await commit(app.url,"graph",bytes("marker"),0n,undefined,[{auth:parent.auth},{auth:parent.auth}]),201);
-    const markerImage=await image();const owner=`_m_graph/v.${lex(0n)}/e.${lex(0n)}`;
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth},{auth:parent.auth}]),201);
+    const markerImage=await image();const owner=`_m_graph/v.${lex(0n)}/e.${lex(1n)}`;
     assert((await inspect(parentId,owner,markerImage)).retained);
     const markerEvent=await get(b,(await committedKeys(s3,b,objectKeys.timeline)).map(fromKey).reduce((a,b)=>a>b?a:b));
     assert.equal((eventTuples(markerEvent)[0]![3] as {markers:Record<string,{edges:string[]}>}).markers.graph!.edges.length,1,"marker edge IDs are deduplicated");
     assert(!Buffer.from(markerEvent).includes(bytes("marker-edge-private-")),"marker auth tokens never persist");
-    await mismatch(await commit(app.url,"graph",bytes("wrong"),0n,undefined,[{auth:parent.auth}]),1n);
-    await status(await commit(app.url,"stage",bytes("release"),1n),201);
+    await mismatch(await commit(app.url,"graph",bytes("wrong"),1n,undefined,[{auth:parent.auth}]),2n);
+    await status(await commit(app.url,"stage",bytes("release"),2n),201);
     await stop(app.process);
     holdCopies=true;
     app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_MARK_BATCH_SIZE:"1",BASINSYNC_SWEEP_EDGE_BATCH_SIZE:"1",BASINSYNC_ERASE_BATCH_SIZE:"1",BASINSYNC_ERASE_CONCURRENCY:"1"});
     await timeout(entered.promise);
     const parentMarked=await inspect(parentId,owner);assert(parentMarked.marked);assert.equal(parentMarked.promoted,"");assert.equal(parentMarked.freed,"");
-    assert(!(await committedKeys(s3,b,`${objectKeys.userFlows}graph/`)).some(k=>k.endsWith(`/epilogue/${lex(0n)}`)),"no sign before the entire graph is promoted");
-    await timeout(status(await commit(app.url,"foreground",bytes("responsive"),0n),201),3000);
+    assert(!(await committedKeys(s3,b,`${objectKeys.userFlows}graph/`)).some(k=>k.endsWith(`/epilogue/${lex(1n)}`)),"no sign before the entire graph is promoted");
+    await timeout(status(await commit(app.url,"foreground",bytes("responsive"),1n),201),3000);
     await s3.send(new CopyObjectCommand({Bucket:b,Key:rootPath.slice(b.length+2),CopySource:rootYoung.slice(1),CopySourceIfMatch:parentMarked.etag,IfNoneMatch:"*"}));
     gate.resolve();holdCopies=false;
     await eventually(()=>inspect(parentId,owner),r=>!!r.promoted);
-    await eventually(async()=>exists(b,await signKey(b,"graph",0n)),Boolean);
+    await eventually(async()=>exists(b,await signKey(b,"graph",1n)),Boolean);
     assert(deleteFailed&&!ambiguous);assert.equal(copyCount,1,"retry after DELETE failure HEADs the old copy instead of copying again");
     for(const actions of [leaves.results![0].actions,parentActions]){
       const r=await fetch(actions.read.url,{headers:actions.read.headers});assert.equal(r.status,200);assert.deepEqual(new Uint8Array(await r.arrayBuffer()),bytes("x"));
@@ -1431,10 +1445,10 @@ try {
       const y=await fetch(actions.preview!.url,{headers:actions.preview!.headers});assert([404,412].includes(y.status));await y.arrayBuffer();
     }
     await eventually(async()=>{const r=await fetch(leaves.results![1].actions.preview!.url,{headers:leaves.results![1].actions.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
-    const repeated=(await reserve("graph",[parent],1n)).results![0].actions;assert.equal(repeated.write,null);assert.equal(repeated.preview,null);assert.equal(new URL(repeated.read.url).pathname,rootPath);
+    const repeated=(await reserve("graph",[parent],2n)).results![0].actions;assert.equal(repeated.write,null);assert.equal(repeated.preview,null);assert.equal(new URL(repeated.read.url).pathname,rootPath);
     const newParent:HeapNode={auth:auth(2,"new-parent"),length:1,edges:[{auth:parent.auth}]};
     assert((await reserve("next",[newParent])).results);
-    await status(await commit(app.url,"other",bytes("old-node-edge"),0n,undefined,[{auth:parent.auth}]),201);
+    await status(await commit(app.url,"other",bytes("old-node-edge"),1n,undefined,[{auth:parent.auth}]),201);
     const node=(await inspect(parentId,owner));assert(node.promoted&&node.marked&&!node.freed);
     await stop(app.process);
     app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_BACKUP_INTERVAL_MS:"10"});
@@ -1462,9 +1476,9 @@ try {
     const data=new Uint8Array(9*1024*1024+3);data.fill(42);data[0]=7;data[data.length-1]=19;
     const input:HeapNode={auth:[0,0,bytes("promotion-copy-private")],length:data.length,edges:[],context:{kind:"copy",tag:"0#species"}};
     await createFlows(app.url,"f");
-    const r=await reserveHeap(app.url,"f",1n,[input]);await status(r.clone(),200);const actions=parse<HeapResponse>(await r.text()).results![0].actions;assert(actions.write&&actions.preview);
+    const r=await reserveHeap(app.url,"f",2n,[input]);await status(r.clone(),200);const actions=parse<HeapResponse>(await r.text()).results![0].actions;assert(actions.write&&actions.preview);
     const p=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:data});assert(p.ok);
-    await status(await commit(app.url,"f",bytes("marker"),1n,undefined,[{auth:input.auth}]),201);
+    await status(await commit(app.url,"f",bytes("marker"),2n,undefined,[{auth:input.auth}]),201);
     await timeout(copyRejected.promise);await Bun.sleep(40);assert.equal(sourceReads,0,"COPY failure cannot silently relay bytes");
     await stop(app.process);
     unsupported=false;
@@ -1474,7 +1488,7 @@ try {
     const preview=await fetch(actions.preview.url,{headers:actions.preview.headers});assert.equal(preview.status,200);await preview.arrayBuffer();
     await stop(app.process);const before=copyAttempts;blocked=false;
     app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10"});
-    await eventually(async()=>{const r=await reserveHeap(app.url,"f",2n,[input]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());},r=>r.results?.[0]?.actions.preview===null);
+    await eventually(async()=>{const r=await reserveHeap(app.url,"f",3n,[input]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());},r=>r.results?.[0]?.actions.preview===null);
     assert.equal(copyAttempts,before,"restart resumes deletion from verified old object");
     const old=await fetch(actions.read.url,{headers:actions.read.headers});assert.equal(old.status,200);assert.deepEqual(new Uint8Array(await old.arrayBuffer()),data);
     assert.equal(old.headers.get("x-amz-meta-ctx-kind"),"copy");assert.equal(old.headers.get("x-amz-meta-ctx-tag"),"0#species");
@@ -1487,17 +1501,17 @@ try {
     const app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"15"});
     const node:HeapNode={auth:[0,0,bytes("marker-verification-reuse-private")],length:1,edges:[]};
     await createFlows(app.url,"stage","replacement");
-    const reserve=async(flow:string)=>{const r=await reserveHeap(app.url,flow,1n,[node]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
+    const reserve=async(flow:string)=>{const r=await reserveHeap(app.url,flow,2n,[node]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
     const first=(await reserve("stage")).results![0].actions;assert(first.write&&first.preview);
     let r=await fetch(first.write.url,{method:"PUT",headers:first.write.headers,body:bytes("x")});assert(r.ok);target=new URL(first.preview.url).pathname;
-    const pending=commit(app.url,"marker",bytes("marker"),0n,undefined,[{auth:node.auth}]);await timeout(entered.promise);
-    await status(await commit(app.url,"stage",bytes("release"),1n),201);
+    const pending=commit(app.url,"marker",bytes("marker"),1n,undefined,[{auth:node.auth}]);await timeout(entered.promise);
+    await status(await commit(app.url,"stage",bytes("release"),2n),201);
     await eventually(async()=>{const r=await fetch(first.preview!.url,{headers:first.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
     const next=(await eventually(()=>reserve("replacement"),r=>!!r.results)).results![0].actions;assert(next.write);assert.notEqual(new URL(next.write.url).pathname,target);
     r=await fetch(next.write.url,{method:"PUT",headers:next.write.headers,body:bytes("x")});assert(r.ok);gate.resolve();
     const rejected=await pending;await status(rejected.clone(),422);assert.equal(parse<ApiError>(await rejected.text()).error,"child_changed");
     assert.deepEqual(await epilogueStatus(app.url,"marker"),{latest:null});
-    await status(await commit(app.url,"marker",bytes("retry"),0n,undefined,[{auth:node.auth}]),201);
+    await status(await commit(app.url,"marker",bytes("retry"),1n,undefined,[{auth:node.auth}]),201);
     await stop(app.process);
   });
 
@@ -1528,15 +1542,15 @@ try {
     // Positive signs alone cannot be mistaken for a recovery marker.
     await s3.send(new PutObjectCommand({Bucket:b,Key:`${objectKeys.basinEpilogue}${lex(100n)}`,Body:new Uint8Array()}));
     let app=await server(b,proxy.url);
-    await status(await commit(app.url,flow,new Uint8Array(),0n),201);
-    await status(await commit(app.url,flow,bytes("second"),1n),201);
-    target=await signKey(b,flow,0n);
+    await status(await commit(app.url,flow,new Uint8Array(),1n),201);
+    await status(await commit(app.url,flow,bytes("second"),2n),201);
+    target=await signKey(b,flow,1n);
     assert.equal((await counts()).marking_tasks,2,"empty graphs also queue marking tasks");
     await stop(app.process);
     app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10"});
     await timeout(attempted.promise);
     assert(await exists(b,target));assert((await counts()).marking_tasks>=1,"unconfirmed sign keeps its task");
-    await status(await commit(app.url,"foreground-sign",bytes("responsive"),0n),201);
+    await status(await commit(app.url,"foreground-sign",bytes("responsive"),1n),201);
     await stop(app.process);const before=rewrites;confirm=true;
     for(const metadata of [{},{upstream:"999"}] as Record<string,string>[]){
       mismatch=Promise.withResolvers<void>();
@@ -1550,17 +1564,17 @@ try {
     // A conditional create that finds the sign (412) is not a rewrite.
     assert.equal(rewrites,before,"restart confirms an existing sign without rewriting it");
     assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key:target}))).Metadata!.upstream,"1");
-    assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key:await signKey(b,flow,1n)}))).Metadata!.upstream,"2");
-    assert(await exists(b,await signKey(b,"foreground-sign",0n)));
+    assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key:await signKey(b,flow,2n)}))).Metadata!.upstream,"2");
+    assert(await exists(b,await signKey(b,"foreground-sign",1n)));
     const cp=await eventually(async()=>{const cp=await basinBackup(b);if(!cp)return null;const rows=await counts(cp.blob);return rows.marking_tasks===0&&rows.sweeping_tasks===0?cp:null;},Boolean);assert(cp);
     const cpViewpoint=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));const cpSign=`${objectKeys.basinEpilogue}${lex(cpViewpoint)}`;
     await eventually(()=>exists(b,cpSign),Boolean);
-    await eventually(()=>flowBlob(b,flow,1n),v=>!!v);await stop(app.process);
+    await eventually(()=>flowBlob(b,flow,2n),v=>!!v);await stop(app.process);
     const objects=await committedObjects(s3,b,await flowPrefix(b,flow));
-    assert.deepEqual(objects.map(o=>o.Key),[await flowKey(b,flow,0n),await flowKey(b,flow,1n),await signKey(b,flow,0n),await signKey(b,flow,1n)].sort());
+    assert.deepEqual(objects.map(o=>o.Key),[await flowKey(b,flow,1n),await flowKey(b,flow,2n),await signKey(b,flow,1n),await signKey(b,flow,2n)].sort());
     app=await server(b,proxy.url,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     await Bun.sleep(50);assert.equal((await basinBackup(b))!.key,cp.key,"idle restart does not back up its own bookkeeping");
-    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:1n}});await stop(app.process);
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:2n}});await stop(app.process);
   });
 
   await scenario("0zg3 shallow heap", "JSON0 context validation, Timeline metadata retention, ambiguous replication, revision-scoped keys, and snapshot-only Flow recovery", async () => {
@@ -1568,16 +1582,16 @@ try {
     let app=await server(b);
     const context={Kind:"0x-literal",owner:"alice",empty:"", "0-key":"0"};
     for(const invalid of [{"bad name":"x"},{a:"x\r\ny"},{A:"one",a:"two"},{big:"x".repeat(1018)}] as Record<string,string>[]){
-      const rejected=await commit(app.url,flow,body,0n,undefined,[],invalid);await status(rejected.clone(),422);
+      const rejected=await commit(app.url,flow,body,1n,undefined,[],invalid);await status(rejected.clone(),422);
       assert.equal(parse<ApiError>(await rejected.text()).error,"invalid_context");
       assert.equal((await fullStatus(app.url,flow)).latest,null);
     }
-    await status(await commit(app.url,flow,body,0n,undefined,[],context),201);
+    await status(await commit(app.url,flow,body,1n,undefined,[],context),201);
     const initial=(await flowRevisions(b))[flow]!;
     const first=markerAt(await get(b,1n),flow);assert.deepEqual(first.context,context);
     await stop(app.process);
     app=await server(b);
-    await status(await commit(app.url,flow,bytes("second"),1n,undefined,[],{owner:"bob"}),201);
+    await status(await commit(app.url,flow,bytes("second"),2n,undefined,[],{owner:"bob"}),201);
     assert.equal((await flowRevisions(b))[flow],initial,"replay preserves the Flow allocation UUID");
     await stop(app.process);
     let lost=false;
@@ -1587,7 +1601,7 @@ try {
     });
     app=await server(b,proxy.url,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),cp=>cp?.milestone===2n);assert(cp);assert(lost);
-    const firstKey=await flowKey(b,flow,0n),secondKey=await flowKey(b,flow,1n);
+    const firstKey=await flowKey(b,flow,1n),secondKey=await flowKey(b,flow,2n);
     assert(firstKey.includes(`/${initial}/epilogue/`));
     const stored=await s3.send(new GetObjectCommand({Bucket:b,Key:firstKey}));
     assert.deepEqual(envelopeMessage(await stored.Body!.transformToByteArray()),body);
@@ -1599,10 +1613,10 @@ try {
     for(const object of (await committedObjects(s3,b,objectKeys.timeline)))if(fromKey(object.Key!)<=cp.milestone)await s3.send(new DeleteObjectCommand({Bucket:b,Key:object.Key!}));
     app=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     assert.deepEqual(await latestBlob((await fullStatus(app.url,flow)).latest!),bytes("second"));
-    const third=await commit(app.url,flow,bytes("third"),2n,undefined,[],{owner:"carol"});await status(third.clone(),201);
+    const third=await commit(app.url,flow,bytes("third"),3n,undefined,[],{owner:"carol"});await status(third.clone(),201);
     const thirdMilestone=parse<CommitResponse>(await third.text()).timelines.basin.milestone;
     await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=thirdMilestone);
-    const thirdKey=`${objectKeys.userFlows}${flow}/${initial}/epilogue/${lex(~2n)}`;
+    const thirdKey=`${objectKeys.userFlows}${flow}/${initial}/epilogue/${lex(~3n)}`;
     assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key:thirdKey}))).Metadata!["ctx-owner"],"carol");
     await stop(app.process);
   });
@@ -1612,7 +1626,7 @@ try {
     const node:HeapNode={auth:[0,0,bytes("context-node-private-token")],length:1,edges:[],context:{Kind:"0x-literal",owner:"alice",empty:""}};
     const input=[node,{...node,context:{owner:"bob"}},{...node,context:{"bad name":"x"}},{...node,context:{kind:"0x-literal",owner:"alice",empty:""}}];
     await createFlows(app.url,flow,"other-flow");
-    const r=await reserveHeap(app.url,flow,1n,input);await status(r.clone(),200);const result=parse<HeapResponse>(await r.text());
+    const r=await reserveHeap(app.url,flow,2n,input);await status(r.clone(),200);const result=parse<HeapResponse>(await r.text());
     assert.deepEqual(Object.keys(result.results!),["0","3"]);assert.equal(result.errors![1].code,"context_collision");assert.equal(result.errors![2].code,"invalid_context");
     const actions=result.results![0].actions,other=result.results![3].actions;assert(actions.write&&actions.preview&&other.write);
     assert.equal(actions.write.headers["x-amz-meta-ctx-kind"],"0x-literal","JSON0 must not decode header text as a bigint");
@@ -1623,7 +1637,7 @@ try {
       const bad:Response=await fetch(actions.write.url,{method:"PUT",headers,body:bytes("x")});assert(bad.status>=400);await bad.arrayBuffer();
     }
     for(const context of [{owner:"bob"},{}] as Record<string,string>[]){
-      const mismatch=await reserveHeap(app.url,"other-flow",1n,[{...node,context}]);await status(mismatch.clone(),200);
+      const mismatch=await reserveHeap(app.url,"other-flow",2n,[{...node,context}]);await status(mismatch.clone(),200);
       const rejected=parse<HeapResponse>(await mismatch.text());assert.equal(rejected.results,null);assert.equal(rejected.errors![0].code,"context_collision");
       assert.equal(rejected.timelines.basin.milestone,result.timelines.basin.milestone,"context mismatches do not mutate state");
     }
@@ -1633,21 +1647,21 @@ try {
     assert.equal(preview.headers.get("x-amz-meta-ctx-kind"),"0x-literal");assert.equal(preview.headers.get("x-amz-meta-ctx-owner"),"alice");
     await stop(app.process);
     const restored=await server(b);
-    const again=await reserveHeap(restored.url,flow,1n,[{...node,context:{owner:"carol"}}]);await status(again.clone(),200);
+    const again=await reserveHeap(restored.url,flow,2n,[{...node,context:{owner:"carol"}}]);await status(again.clone(),200);
     const rejected=parse<HeapResponse>(await again.text());assert.equal(rejected.results,null);assert.equal(rejected.errors![0].code,"context_collision");
-    const retry=await reserveHeap(restored.url,flow,1n,[node]);await status(retry.clone(),200);
+    const retry=await reserveHeap(restored.url,flow,2n,[node]);await status(retry.clone(),200);
     const next=parse<HeapResponse>(await retry.text()).results![0].actions.write!;
     const duplicate=await fetch(next.url,{method:"PUT",headers:next.headers,body:bytes("x")});assert.equal(duplicate.status,412);await duplicate.arrayBuffer();
     const head=await s3.send(new HeadObjectCommand({Bucket:b,Key:new URL(next.url).pathname.slice(b.length+2)}));assert.equal(head.Metadata!["ctx-owner"],"alice");
-    const marked=await commit(restored.url,flow,bytes("marker"),1n);await status(marked.clone(),201);await stop(restored.process);
+    const marked=await commit(restored.url,flow,bytes("marker"),2n);await status(marked.clone(),201);await stop(restored.process);
     const markedMilestone=parse<CommitResponse>(await marked.text()).timelines.basin.milestone;
     const copying=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=markedMilestone);assert(cp);await stop(copying.process);
     for(const object of (await committedObjects(s3,b,objectKeys.timeline)))if(fromKey(object.Key!)<=cp.milestone)await s3.send(new DeleteObjectCommand({Bucket:b,Key:object.Key!}));
     const snapshotOnly=await server(b);
-    const mismatch=await reserveHeap(snapshotOnly.url,flow,2n,[{...node,context:{owner:"bob"}}]);await status(mismatch.clone(),200);
+    const mismatch=await reserveHeap(snapshotOnly.url,flow,3n,[{...node,context:{owner:"bob"}}]);await status(mismatch.clone(),200);
     const fromSnapshot=parse<HeapResponse>(await mismatch.text());assert.equal(fromSnapshot.results,null);assert.equal(fromSnapshot.errors![0].code,"context_collision");
-    const matching=await reserveHeap(snapshotOnly.url,flow,2n,[node]);await status(matching.clone(),200);assert.equal(parse<HeapResponse>(await matching.text()).errors,null);
+    const matching=await reserveHeap(snapshotOnly.url,flow,3n,[node]);await status(matching.clone(),200);assert.equal(parse<HeapResponse>(await matching.text()).errors,null);
     await stop(snapshotOnly.process);
   });
 
@@ -1661,17 +1675,17 @@ try {
     await seedFlows(b,"race-0","race-1");
     const servers=await Promise.all([server(b,proxy.url),server(b,proxy.url)]);
     const inputs:HeapNode[]=["alice","bob"].map(owner=>({auth:[0,0,bytes("racing-context-token")],length:1,edges:[],context:{owner}}));
-    const pending=Promise.all(servers.map((app,index)=>reserveHeap(app.url,`race-${index}`,1n,[inputs[index]!])));
+    const pending=Promise.all(servers.map((app,index)=>reserveHeap(app.url,`race-${index}`,2n,[inputs[index]!])));
     await timeout(entered.promise);release.resolve();const replies=await pending;
     assert.deepEqual(replies.map(r=>r.status).sort(),[200,503]);
     const winner=replies.findIndex(r=>r.status===200),loser=1-winner;
     await status(replies[winner]!.clone(),200);assert.equal(parse<HeapResponse>(await replies[winner]!.text()).errors,null);
     await status(replies[loser]!,503);await Promise.all(servers.map(app=>stop(app.process)));
     const restored=await server(b);
-    const retry=await reserveHeap(restored.url,`race-${loser}`,1n,[inputs[loser]!]);await status(retry.clone(),200);
+    const retry=await reserveHeap(restored.url,`race-${loser}`,2n,[inputs[loser]!]);await status(retry.clone(),200);
     const rejected=parse<HeapResponse>(await retry.text());assert.equal(rejected.results,null);assert.equal(rejected.errors![0].code,"context_collision");
     assert.equal(rejected.timelines.basin.milestone,3n);
-    const matching=await reserveHeap(restored.url,`race-${loser}`,1n,[inputs[winner]!]);await status(matching.clone(),200);
+    const matching=await reserveHeap(restored.url,`race-${loser}`,2n,[inputs[winner]!]);await status(matching.clone(),200);
     assert.equal(parse<HeapResponse>(await matching.text()).errors,null);await stop(restored.process);
   });
 

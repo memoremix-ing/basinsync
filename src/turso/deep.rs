@@ -38,7 +38,7 @@ impl World {
     fn request(flow: &str, nodes: Vec<heap::Node>) -> heap::Request {
         heap::Request {
             flow: flow.into(),
-            viewpoint: Viewpoint::zero().next(),
+            viewpoint: Viewpoint::first().next(),
             nodes: nodes.into_iter().map(Ok).collect(),
             proofs: BTreeMap::new(),
         }
@@ -301,7 +301,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
             "graph".into(),
             event::Marker {
                 context: Default::default(),
-                viewpoint: "1".into(),
+                viewpoint: "2".into(),
                 sha384: event::digest(&[]),
                 blob: vec![],
                 edges,
@@ -310,7 +310,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         )]),
     }])?;
     w.apply(prepared)?;
-    let owner = heap::marker_retainer("graph", &Viewpoint::zero().next());
+    let owner = heap::marker_retainer("graph", &Viewpoint::first().next());
     assert!(w.db().heap_edge(&parent.id, &owner)?);
     assert_eq!(w.db().heap_node(&parent.id)?.unwrap().etag, "\"verified\"");
     // An out-of-order proposal cannot mark a parent before its children, nor remove its task.
@@ -319,7 +319,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         revision: w.db().flow_revision("graph")?.unwrap(),
         upstream: w.writer.prefix().milestone().clone(),
         flow: "graph".into(),
-        viewpoint: "1".into(),
+        viewpoint: "2".into(),
     };
     let mut wrong_upstream = task.clone();
     wrong_upstream.upstream += 1u8;
@@ -432,7 +432,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
             "other".into(),
             event::Marker {
                 context: Default::default(),
-                viewpoint: "0".into(),
+                viewpoint: "1".into(),
                 sha384: event::digest(&[]),
                 blob: vec![],
                 edges,
@@ -470,7 +470,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         revision: w.db().flow_revision("empty")?.unwrap(),
         upstream: w.writer.prefix().milestone().clone(),
         flow: "empty".into(),
-        viewpoint: "0".into(),
+        viewpoint: "1".into(),
     };
     let work = crate::promotion::scan(w.snapshot.as_ref().unwrap(), 1, 1)?;
     assert_eq!(work.ready, vec![empty.clone()]);

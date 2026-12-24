@@ -130,7 +130,7 @@ async fn seed(site: &Site) -> Result<()> {
         context: Default::default(),
         edges: Default::default(),
         verified: Default::default(),
-        viewpoint: "0".into(),
+        viewpoint: "1".into(),
         sha384: event::digest(&[]),
         blob: vec![],
     };

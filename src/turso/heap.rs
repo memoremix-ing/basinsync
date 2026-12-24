@@ -14,6 +14,23 @@ pub struct HeapNode {
     pub promoted_valid: bool,
 }
 
+/// How long a repeated reservation may go unrecorded.
+const QUIET: time::Duration = time::Duration::HOUR;
+
+/// What is reserved for a Flow's next Viewpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingArea {
+    pub viewpoint: String,
+    pub opened: String,
+    /// When its latest reservation was published.
+    pub heartbeat: String,
+}
+
+fn date(text: &str) -> Result<time::OffsetDateTime> {
+    let format = &time::format_description::well_known::Rfc3339;
+    Ok(time::OffsetDateTime::parse(text, format)?)
+}
+
 impl State {
     pub fn heap_node(&self, id: &str) -> Result<Option<HeapNode>> {
         let mut query=self.native.conn.prepare("SELECT content_length,reserved,etag,promoted,julianday(promoted) IS NOT NULL,revision,freed,marked,context FROM userspace_nodes WHERE id=?1")?;
@@ -160,12 +177,27 @@ impl State {
         }
         Ok(None)
     }
+    /// What is staged for the Flow's next Viewpoint, if anything is.
+    pub fn staging_area(&self, flow: &str) -> Result<Option<StagingArea>> {
+        let mut query = (self.native.conn)
+            .prepare("SELECT viewpoint,opened,heartbeat FROM staging_areas WHERE flow=?1")?;
+        let first = NonZeroUsize::new(1).unwrap();
+        query.bind_at(first, Value::build_text(flow.to_owned()))?;
+        let mut area = None;
+        query.run_with_row_callback(|row| {
+            area = Some(StagingArea {
+                viewpoint: row.get(0)?,
+                opened: row.get(1)?,
+                heartbeat: row.get(2)?,
+            });
+            Ok(())
+        })?;
+        Ok(area)
+    }
     fn check_reservation(&self, flow: &str, viewpoint: &Viewpoint) -> Result<()> {
-        let Some(latest) = self.latest(flow)? else {
-            anyhow::bail!("heap reservation requires an existing Flow");
-        };
+        let latest = self.latest(flow)?;
         ensure!(
-            *viewpoint == latest.next(),
+            *viewpoint == latest.map_or_else(Viewpoint::first, |v| v.next()),
             "heap reservation Viewpoint mismatch"
         );
         Ok(())
@@ -304,6 +336,13 @@ impl State {
             planned.insert(node.id.clone(), (current, node.edges.clone()));
             children.extend(verified);
         }
+        // Except that one now and then shows that a client is still at work.
+        if !changed && !outcome.results.is_empty() {
+            changed = match self.staging_area(&request.flow)? {
+                Some(area) => date(&reserved)? - date(&area.heartbeat)? > QUIET,
+                None => true,
+            };
+        }
         for result in outcome.results.values_mut() {
             if children.contains_key(&result.id) {
                 result.write = false;
@@ -324,6 +363,16 @@ impl State {
         conn.set_portable_logical_changes_enabled(true);
         conn.execute("BEGIN CONCURRENT")?;
         let owner = retainer(&command.flow, &Viewpoint::parse(&command.viewpoint)?);
+        cleanup::execute(
+            conn,
+            "INSERT INTO flows(id,viewpoint) VALUES(?1,'0') ON CONFLICT(id) DO NOTHING",
+            &[&command.flow],
+        )?;
+        cleanup::execute(
+            conn,
+            "INSERT INTO staging_areas(flow,viewpoint,opened,heartbeat) VALUES(?1,?2,?3,?3) ON CONFLICT(flow) DO UPDATE SET heartbeat=excluded.heartbeat",
+            &[&command.flow, &command.viewpoint, &command.reserved],
+        )?;
         for (id, child) in &command.children {
             let row = self
                 .heap_node(id)?
@@ -412,6 +461,13 @@ impl State {
         ensure!(
             self.latest(&command.flow)? == before.latest(&command.flow)?,
             "heap reservation advanced Flow cursor"
+        );
+        let area = self.staging_area(&command.flow)?;
+        ensure!(
+            area.is_some_and(
+                |a| a.viewpoint == command.viewpoint && a.heartbeat == command.reserved
+            ),
+            "heap reservation left no activity"
         );
         let owner = retainer(&command.flow, &viewpoint);
         for node in &command.nodes {
@@ -510,7 +566,44 @@ mod tests {
     }
     fn request(flow: &str, token: &[u8], length: u64) -> Request {
         use base64::Engine;
-        Request::parse(serde_json::json!({"flow":flow,"viewpoint":"0x1","nodes":[{"auth":[0,0,format!("0*{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token))],"length":length,"edges":[]}]}).to_string().as_bytes(),&crate::heap::Limits::default()).unwrap()
+        Request::parse(serde_json::json!({"flow":flow,"viewpoint":"0x2","nodes":[{"auth":[0,0,format!("0*{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token))],"length":length,"edges":[]}]}).to_string().as_bytes(),&crate::heap::Limits::default()).unwrap()
+    }
+    /// Any reservation shows that a client is at work, but one that changes nothing is
+    /// recorded only when none has been for an hour.
+    #[test]
+    fn repeats_are_recorded_hourly() -> Result<()> {
+        let state = crate::heap::tests::seeded(&["f"])?;
+        let state = state.database.unwrap().writable()?;
+        let ago = |minutes| {
+            let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+            at.format(&time::format_description::well_known::Rfc3339)
+        };
+        let idle = |minutes| -> Result<()> {
+            let sql = "UPDATE staging_areas SET opened=?1,heartbeat=?1";
+            cleanup::execute(&state.native.conn, sql, &[&ago(minutes)?])
+        };
+        let staged = request("f", b"node", 4);
+        state.transact_heap("2", &state.plan_heap(&staged)?.0.unwrap())?;
+        idle(59)?;
+        assert!(state.plan_heap(&staged)?.0.is_none());
+        idle(61)?;
+        let refused = request("f", b"node", 5);
+        assert!(state.plan_heap(&refused)?.0.is_none());
+        let before = state.staging_area("f")?.unwrap();
+        let repeat = state.plan_heap(&staged)?.0.unwrap();
+        state.transact_heap("3", &repeat)?;
+        let after = state.staging_area("f")?.unwrap();
+        assert_eq!(
+            (after.opened, after.heartbeat),
+            (before.opened, repeat.reserved)
+        );
+        assert!(state.plan_heap(&staged)?.0.is_none());
+        // One that adds a node is recorded with it, however recent the last.
+        idle(1)?;
+        let more = state.plan_heap(&request("f", b"another", 4))?.0.unwrap();
+        state.transact_heap("4", &more)?;
+        assert_eq!(state.staging_area("f")?.unwrap().heartbeat, more.reserved);
+        Ok(())
     }
     #[test]
     fn collision_flags_retainer_uniqueness_and_edge_ordering() -> Result<()> {

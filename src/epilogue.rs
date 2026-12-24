@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn reservoir_keys_are_disjoint_and_flow_ids_are_unambiguous() -> Result<()> {
         let revision = uuid::Uuid::new_v4();
-        let vp = Viewpoint::zero();
+        let vp = Viewpoint::first();
         let ids = ["a", "0", "0x1", "dot.id", "a-b", "a_b", "__proto__"];
         let mut keys = std::collections::BTreeSet::new();
         for flow in ids {
@@ -484,7 +484,7 @@ mod tests {
             signs.push(sign);
         }
         assert!(markers.iter().all(|m| signs.iter().all(|s| m < s)));
-        assert!(flow_promotion_key(&"x".repeat(600), &revision, &Viewpoint::zero()).is_err());
+        assert!(flow_promotion_key(&"x".repeat(600), &revision, &Viewpoint::first()).is_err());
         Ok(())
     }
     #[test]
@@ -492,7 +492,7 @@ mod tests {
         let cp = Checkpoint {
             crc32c: 0x12345678,
             coordinate: 4096u32.into(),
-            viewpoint: Viewpoint::zero(),
+            viewpoint: Viewpoint::first(),
             milestone: 42u8.into(),
             digest: "a".repeat(96),
             sha384: "b".repeat(96),

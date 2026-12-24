@@ -13,7 +13,7 @@ const f=await fixture("crc32c");
 try {
   const bucket=await f.bucket(),count=12,prefix=[0];let coordinate=0;
   const app=await f.server(bucket,{BASINSYNC_BULK_TARGET_BYTES:"262144",BASINSYNC_BULK_MAX_AGE_MS:"30000"});
-  for(let n=0;n<count;n++){const response=await commit(app.url,"crc",new Uint8Array(1024).fill(n),BigInt(n));assert.equal(response.status,201);await response.arrayBuffer();}
+  for(let n=0;n<count;n++){const response=await commit(app.url,"crc",new Uint8Array(1024).fill(n),BigInt(n+1));assert.equal(response.status,201);await response.arrayBuffer();}
   await f.stop(app.process);
   for(let n=1;n<=count;n++){
     const response=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key(BigInt(n))})),body=await response.Body!.transformToByteArray();
@@ -38,7 +38,7 @@ try {
   for(let n=1;n<=count;n++)await f.s3.send(new DeleteObjectCommand({Bucket:bucket,Key:key(BigInt(n))}));
   assert.equal((await f.recover(bucket,"bulk-parallel")).crc32c,hex(prefix[count]));
   const resumed=await f.server(bucket,{BASINSYNC_BULK_TARGET_BYTES:"262144",BASINSYNC_BULK_MAX_AGE_MS:"30000"});
-  const response=await commit(resumed.url,"crc",new Uint8Array([99]),BigInt(count));assert.equal(response.status,201);await response.arrayBuffer();await f.stop(resumed.process);
+  const response=await commit(resumed.url,"crc",new Uint8Array([99]),BigInt(count+1));assert.equal(response.status,201);await response.arrayBuffer();await f.stop(resumed.process);
   const next=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key(BigInt(count+1))})),body=await next.Body!.transformToByteArray();prefix.push(append(prefix[count],trimMargins(body)));
   assert.equal(next.Metadata!["base-crc32c"],hex(prefix[count]));assert.equal(next.Metadata!.crc32c,hex(prefix[count+1]));await verifyOrders();
   for(const mode of ["sequential","bulk-parallel","range-prefetch","bidirectional"])assert.equal((await f.recover(bucket,mode)).crc32c,hex(prefix[count+1]));

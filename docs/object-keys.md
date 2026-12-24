@@ -55,9 +55,9 @@ All S3 key patterns, relative to the configured bucket:
 
 `lex` is signed *Lexidecimal*[~][lexidecimal]; `~` is arbitrary-precision bitwise
 complement. *Viewpoints*[~][viewpoint]
-start at zero; *Milestones*[~][milestone] start at one.
+and *Milestones*[~][milestone] start at one.
 *Revisions*[~][revision] are lowercase UUIDv4 strings. A *Flow's*[~][flow]
-revision is assigned at its first commit; each *node*[~][node] allocation gets a
+revision is assigned when it is created; each *node*[~][node] allocation gets a
 new revision, shared across both generations. Object keys must fit S3's
 1024-byte limit. `endpoint_id` is 64 lowercase hexadecimal digits.
 

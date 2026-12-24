@@ -32,11 +32,12 @@ with a *DAG*[~][dag] of opaque *nodes*[~][node]. Introduce *Heap reservations*[~
 so clients can upload before publication, while the *Basin*[~][basin]
 counts incoming edges for eventual collection in *UserSpace*[~][userspace].
 
-Implement the *staging endpoint*[~][heap-protocol]. Require an existing row in
-`flows` and its expected next *Viewpoint*[~][viewpoint]. If the row is missing,
-reject the entire request, even at *Viewpoint*[~][viewpoint] zero. At this stage,
-make a shallow commit to create the *Flow*[~][flow] before staging uploads for
-*Viewpoint*[~][viewpoint] one.
+Implement the *staging endpoint*[~][heap-protocol]. Require the *Flow's*[~][flow]
+expected next *Viewpoint*[~][viewpoint]: one, for a Flow with no commit yet. If the
+*Flow*[~][flow] has no row in `flows`, insert it in the same transaction, with
+`viewpoint` zero: it has no *CommitMarker*[~][commit-marker] yet. Status still
+answers `latest: null`. The first commit updates that row and keeps its
+*revision*[~][revision].
 
 Accept only *height*[~][node-height]
 zero, version zero, and empty edge lists. Configure `BASINSYNC_HEAP_MAX_HEIGHT`
@@ -67,7 +68,22 @@ CREATE TABLE userspace_edges (
   CHECK (retainer < node)
 );
 CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node);
+CREATE TABLE staging_areas (
+  flow TEXT PRIMARY KEY NOT NULL,
+  viewpoint TEXT NOT NULL,
+  opened DATETIME NOT NULL,
+  heartbeat DATETIME NOT NULL
+);
+CREATE INDEX staging_areas_heartbeat ON staging_areas(heartbeat, flow);
 ```
+
+A *Flow*[~][flow] has at most one staging area: what is reserved for its next
+*Viewpoint*[~][viewpoint]. The first *reservation*[~][heap-reservation] that accepts a
+*node*[~][node] inserts its row, and each one that is published sets `heartbeat` to the
+current time. A commit deletes the row in its own transaction if the `viewpoint` is the
+one committed. When a batch commits several *Viewpoints*[~][viewpoint] of a
+*Flow*[~][flow], check each, since the area belongs to the first. `staging_areas_heartbeat`
+then finds the areas that have been inactive longest, across all *Flows*[~][flow].
 
 For each valid *node*[~][node], insert its id, length, current reservation time,
 and empty etag/promotion values (server-written times are UTC RFC 3339 text;
@@ -88,19 +104,24 @@ while retaining valid entries in the same transaction.
 Derive ids before queuing work. Never persist *access tokens*[~][access-token],
 including in logs or the *Timeline*[~][timeline]. Persist reservation changes
 through the existing *Turso*[~][turso] frame-ingestion command; a repeated
-reservation that changes nothing publishes no event. Return actions
+reservation that changes nothing publishes no event unless its staging area's `heartbeat`
+is over an hour old. Return actions
 only after ordered publication; recover through captured frames.
 
-Test the same valid *node*[~][node] before and after the first commit.
-Rejection must leave no rows or signed actions. Retry at *Viewpoint*[~][viewpoint]
-one and verify that staging succeeds.
+Test staging and uploading before a *Flow's*[~][flow] first commit, and that this commit
+keeps the *Flow's*[~][flow] *revision*[~][revision]. A request at another
+*Viewpoint*[~][viewpoint], or with no valid *node*[~][node], must create no
+*Flow*[~][flow].
+
+Test that commits leave no staging area behind, also when one batch commits its
+*Viewpoint*[~][viewpoint] and the next, and that repeats publish at most hourly.
 
 Test indexed errors, collisions, duplicate retainers, signed lengths and headers,
 *context*[~][context] validation, collisions, recovery, and tampering,
 first-writer uploads, zero lengths, races, pipeline failures, snapshot recovery,
 and token non-persistence. Run the *development checks*[~][development].
 
-Defer erasing *young-generation*[~][young-generation] *nodes*[~][node] not transitively
+Defer expiring inactive staging areas, erasing *young-generation*[~][young-generation] *nodes*[~][node] not transitively
 retained by the *CommitMarker*[~][commit-marker],
 *CommitMarker*[~][commit-marker] edges with uploaded-target checks, promotion to
 the *old generation*[~][old-generation], references to promoted *nodes*[~][node],

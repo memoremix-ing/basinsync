@@ -485,7 +485,7 @@ pub(crate) mod tests {
                 (
                     flow.to_string(),
                     event::Marker {
-                        viewpoint: "0".into(),
+                        viewpoint: "1".into(),
                         blob: vec![],
                         sha384: event::digest(&[]),
                         context: Default::default(),
@@ -510,15 +510,15 @@ pub(crate) mod tests {
             "0*{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
         );
-        Request::parse(serde_json::json!({"flow":flow,"viewpoint":"0x0","nodes":[{"auth":[0,0,token],"length":length,"edges":[]}]}).to_string().as_bytes(),&Limits::default()).unwrap()
+        Request::parse(serde_json::json!({"flow":flow,"viewpoint":"0x1","nodes":[{"auth":[0,0,token],"length":length,"edges":[]}]}).to_string().as_bytes(),&Limits::default()).unwrap()
     }
     #[test]
     fn ordered_node_ids_and_per_node_validation() {
         let child = node_id(0, 0, b"child");
         let parent = node_id(1, 0, b"parent");
         assert!(parent < child);
-        assert!(retainer("snow-flow", &Viewpoint::zero()) < child);
-        assert!(marker_retainer("snow-flow", &Viewpoint::zero()) < child);
+        assert!(retainer("snow-flow", &Viewpoint::first()) < child);
+        assert!(marker_retainer("snow-flow", &Viewpoint::first()) < child);
         Node {
             context: Default::default(),
             id: child,
@@ -535,7 +535,7 @@ pub(crate) mod tests {
                 .code,
             "token_limit"
         );
-        let request=Request::parse(br#"{"flow":"f","viewpoint":"0x0","nodes":[{"auth":[1,0,"0*"],"length":0,"edges":[]},{"auth":[0,1,"0*"],"length":0,"edges":[]},{"auth":[0,0,"0*"],"length":0,"edges":["edge"]},{"auth":[0,0,"secret-not-json0"],"length":0,"edges":[]}]}"#,&Limits::default()).unwrap();
+        let request=Request::parse(br#"{"flow":"f","viewpoint":"0x1","nodes":[{"auth":[1,0,"0*"],"length":0,"edges":[]},{"auth":[0,1,"0*"],"length":0,"edges":[]},{"auth":[0,0,"0*"],"length":0,"edges":["edge"]},{"auth":[0,0,"secret-not-json0"],"length":0,"edges":[]}]}"#,&Limits::default()).unwrap();
         assert_eq!(
             request
                 .nodes
@@ -555,7 +555,8 @@ pub(crate) mod tests {
     #[test]
     fn heap_frames_reconstruct_without_tokens_and_reject_false_commands() -> Result<()> {
         let secret = b"heap-test-secret-only-the-client-knows-92741";
-        let missing = request("missing", secret, 128);
+        let mut missing = request("missing", secret, 128);
+        missing.viewpoint = Viewpoint::first().next();
         let mut request = request("f", secret, 128);
         let mut recovered = seeded(&["f"])?;
         let mut writer = crate::turso::wal::Writer::resume(copy(&recovered)?)?;
@@ -564,7 +565,7 @@ pub(crate) mod tests {
                 .prepare_heap(&recovered.milestone, recovered.head.as_deref(), &missing)
                 .is_err()
         );
-        request.viewpoint = Viewpoint::zero().next();
+        request.viewpoint = Viewpoint::first().next();
         let (captured, outcome) =
             writer.prepare_heap(&recovered.milestone, recovered.head.as_deref(), &request)?;
         assert_eq!(outcome.results.len(), 1);
@@ -579,7 +580,7 @@ pub(crate) mod tests {
         recovered.apply_entry(2u8.into(), &bytes)?;
         let state = recovered.database.as_ref().unwrap();
         assert!(!state.image()?.windows(secret.len()).any(|w| w == secret));
-        assert_eq!(recovered.latest("f")?, Some(Viewpoint::zero()));
+        assert_eq!(recovered.latest("f")?, Some(Viewpoint::first()));
         let event::Entry::Wal { edit, .. } = event::decode_entry(&bytes)? else {
             unreachable!()
         };
@@ -596,10 +597,55 @@ pub(crate) mod tests {
                         .context
                         .insert("changed".into(), "metadata".into());
                 }
-                _ => command.viewpoint = "0".into(),
+                _ => command.viewpoint = "1".into(),
             }
             assert!(state.verify_heap(&before, &command).is_err());
         }
+        Ok(())
+    }
+
+    /// A Flow that a reservation creates has no CommitMarker until its first commit, which
+    /// keeps its revision and queues the sweep of what was staged.
+    #[test]
+    fn a_reservation_creates_its_flow() -> Result<()> {
+        let mut stager = crate::timeline::State::default().into_stager();
+        let mut replay = crate::timeline::State::default();
+        let mut refused = request("f", b"node", 1);
+        refused.viewpoint = Viewpoint::first().next();
+        assert!(stager.prepare_heap(&refused).is_err());
+        refused.viewpoint = Viewpoint::first();
+        refused.nodes = vec![Err(NodeError {
+            code: "invalid_node",
+            message: "",
+        })];
+        assert!(stager.prepare_heap(&refused)?.0.is_none());
+
+        let (prepared, _) = stager.prepare_heap(&request("f", b"node", 1))?;
+        replay.apply_entry(1u8.into(), prepared.unwrap().bytes())?;
+        let staged = copy(&replay)?;
+        let revision = staged.flow_revision("f")?;
+        assert!(revision.is_some());
+        assert_eq!((staged.latest("f")?, replay.latest("f")?), (None, None));
+        assert_eq!(stager.expected("f")?, Viewpoint::first());
+
+        let marker = event::Marker {
+            viewpoint: Viewpoint::first().decimal(),
+            blob: vec![],
+            sha384: event::digest(&[]),
+            context: Default::default(),
+            edges: Default::default(),
+            verified: Default::default(),
+        };
+        let markers = [("f".into(), marker)].into();
+        let commit = stager.prepare(vec![event::FlowCommand { markers }])?;
+        replay.apply_entry(2u8.into(), commit.bytes())?;
+        let committed = copy(&replay)?;
+        assert_eq!(committed.latest("f")?, Some(Viewpoint::first()));
+        assert_eq!(committed.flow_revision("f")?, revision);
+        assert!(committed.sweeping_task(&crate::cleanup::Task {
+            flow: "f".into(),
+            viewpoint: Viewpoint::first().decimal(),
+        })?);
         Ok(())
     }
 
@@ -621,7 +667,7 @@ pub(crate) mod tests {
             };
             let request = Request {
                 flow: format!("f-{}", step % 4),
-                viewpoint: Viewpoint::zero().next(),
+                viewpoint: Viewpoint::first().next(),
                 nodes: vec![Ok(node.clone()), Ok(node)],
                 proofs: BTreeMap::new(),
             };
@@ -658,7 +704,7 @@ pub(crate) mod tests {
             ])
         };
         let parse = |edges: serde_json::Value| {
-            Request::parse(serde_json::json!({"flow":"f","viewpoint":"0x0","nodes":[{"auth":auth(2,b"parent"),"length":1,"edges":edges}]}).to_string().as_bytes(),&Limits {max_degree:2,..Limits::default()}).unwrap()
+            Request::parse(serde_json::json!({"flow":"f","viewpoint":"0x1","nodes":[{"auth":auth(2,b"parent"),"length":1,"edges":edges}]}).to_string().as_bytes(),&Limits {max_degree:2,..Limits::default()}).unwrap()
         };
         let edges =
             serde_json::json!([{"auth":auth(0,b"a")},{"auth":auth(1,b"b")},{"auth":auth(0,b"a")}]);

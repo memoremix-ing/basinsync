@@ -35,10 +35,10 @@ const SERVERS: [&str; 2] = ["s1", "s2"];
 static PASSES: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>> =
     std::sync::LazyLock::new(Default::default);
 const REQUESTS: [(&str, &str, u8); 4] = [
-    ("r1", "f1", 0),
-    ("r2", "f1", 1),
-    ("r3", "f2", 0),
-    ("r4", "f1", 0),
+    ("r1", "f1", 1),
+    ("r2", "f1", 2),
+    ("r3", "f2", 1),
+    ("r4", "f1", 1),
 ];
 
 /// A live server process.

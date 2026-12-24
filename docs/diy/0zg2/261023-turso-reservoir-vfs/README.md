@@ -73,7 +73,7 @@ CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream);
 INSERT INTO basin VALUES (1, '0');
 ```
 
-The first successful commit at *Viewpoint*[~][viewpoint] zero inserts the
+The first successful commit, at *Viewpoint*[~][viewpoint] one, inserts the
 *Flow's*[~][flow] row in `flows`. The transaction draws a random UUIDv4
 *revision*[~][revision] from *Turso's*[~][turso] `uuid` extension. Later commits
 update only `viewpoint`. Recovery restores the *revision*[~][revision] from captured frames.

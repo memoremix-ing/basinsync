@@ -142,7 +142,7 @@ impl State {
     pub fn expected(&self, flow: &str) -> Result<Viewpoint> {
         Ok(self
             .latest(flow)?
-            .map_or_else(Viewpoint::zero, |v| v.next()))
+            .map_or_else(Viewpoint::first, |v| v.next()))
     }
 
     fn validate(&self, markers: &BTreeMap<String, event::Marker>) -> Result<()> {
@@ -1128,7 +1128,7 @@ impl State {
                             };
                             let viewpoint = marker.validate()?;
                             ensure!(
-                                viewpoint == previous.map_or_else(Viewpoint::zero, |v| v.next()),
+                                viewpoint == previous.map_or_else(Viewpoint::first, |v| v.next()),
                                 "Flow {flow:?} Viewpoint gap"
                             );
                             expected.insert(flow, viewpoint);
@@ -1513,13 +1513,13 @@ mod tests {
     fn snapshots_reject_unpublished_preparation() -> Result<()> {
         let mut state = State::default();
         let first = state.prepare_wal(vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker("0"))]),
+            markers: BTreeMap::from([("flow".into(), marker("1"))]),
         }])?;
         state.milestone = first.milestone.clone();
         state.head = Some(first.digest.clone());
         assert!(state.snapshot()?.is_some());
         let _unpublished = state.prepare_wal(vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker("1"))]),
+            markers: BTreeMap::from([("flow".into(), marker("2"))]),
         }])?;
         assert!(state.snapshot().is_err());
         Ok(())
@@ -1536,7 +1536,7 @@ mod tests {
                 .map(|i| event::FlowCommand {
                     markers: BTreeMap::from([(
                         format!("flow-{i}-{}", "x".repeat(140)),
-                        marker(&n.to_string()),
+                        marker(&(n + 1).to_string()),
                     )]),
                 })
                 .collect();
@@ -1593,7 +1593,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for n in 0..4u32 {
             let event = leader.prepare(vec![event::FlowCommand {
-                markers: BTreeMap::from([("flow".into(), marker(&n.to_string()))]),
+                markers: BTreeMap::from([("flow".into(), marker(&(n + 1).to_string()))]),
             }])?;
             follower.apply_entry((n + 1).into(), event.bytes())?;
             let databases = [&follower.database, &follower.kernel_database];
@@ -1605,7 +1605,7 @@ mod tests {
         }
         let mut follower = follower.into_stager();
         let next = vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker("4"))]),
+            markers: BTreeMap::from([("flow".into(), marker("5"))]),
         }];
         let event = follower.prepare(next)?;
         seen.insert(files(&event.snapshot().unwrap()));
@@ -1613,7 +1613,7 @@ mod tests {
         // The former leader follows, then leads again.
         leader.state.apply_entry(5u8.into(), event.bytes())?;
         let event = leader.prepare(vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker("5"))]),
+            markers: BTreeMap::from([("flow".into(), marker("6"))]),
         }])?;
         follower.state.apply_entry(6u8.into(), event.bytes())?;
         assert_eq!(leader.prefix(), follower.prefix());
@@ -1629,11 +1629,11 @@ mod tests {
         let committed = State::default().prefix();
         let mut stager = State::default().into_stager();
         let first = stager.prepare(vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker("0"))]),
-        }])?;
-        assert_eq!(stager.expected("flow")?, Viewpoint::parse("1")?);
-        let second = stager.prepare(vec![event::FlowCommand {
             markers: BTreeMap::from([("flow".into(), marker("1"))]),
+        }])?;
+        assert_eq!(stager.expected("flow")?, Viewpoint::parse("2")?);
+        let second = stager.prepare(vec![event::FlowCommand {
+            markers: BTreeMap::from([("flow".into(), marker("2"))]),
         }])?;
         assert_eq!(second.parent, Some(event::entry_digest(first.bytes())?));
         assert_eq!(second.milestone(), &BigUint::from(2u8));
@@ -1642,7 +1642,7 @@ mod tests {
         assert_ne!(stager.prefix(), recovered.prefix());
         recovered.apply_entry(2u8.into(), second.bytes())?;
         let settled = stager.into_settled(&recovered.prefix())?;
-        assert_eq!(settled.latest("flow")?, Some(Viewpoint::parse("1")?));
+        assert_eq!(settled.latest("flow")?, Some(Viewpoint::parse("2")?));
         assert!(settled.into_stager().into_settled(&committed).is_err());
         Ok(())
     }
@@ -1653,13 +1653,13 @@ mod tests {
         assert!(
             state
                 .prepare(BTreeMap::from([
-                    ("a".into(), marker("0")),
-                    ("b".into(), marker("1"))
+                    ("a".into(), marker("1")),
+                    ("b".into(), marker("2"))
                 ]))
                 .is_err()
         );
         assert!(state.database.is_none());
-        let (_, command) = state.prepare(BTreeMap::from([("a".into(), marker("0"))]))?;
+        let (_, command) = state.prepare(BTreeMap::from([("a".into(), marker("1"))]))?;
         let mut incompatible = command.clone();
         incompatible
             .updates
@@ -1688,7 +1688,7 @@ mod tests {
         assert!(state.apply(1u8.into(), bad).is_err());
         assert!(state.database.is_none());
         state.apply(1u8.into(), command)?;
-        assert_eq!(state.latest("a")?.unwrap().decimal(), "0");
+        assert_eq!(state.latest("a")?.unwrap().decimal(), "1");
         assert_eq!(state.milestone, 1u8.into());
         Ok(())
     }
@@ -1743,7 +1743,7 @@ mod group_tests {
     fn partial_local_commits_restore_every_database_without_object_storage() -> Result<()> {
         for (phase, reverse) in (0..4).flat_map(|phase| [(phase, false), (phase, true)]) {
             let mut stager = State::default().into_stager();
-            let first = stager.prepare(vec![command("0")])?;
+            let first = stager.prepare(vec![command("1")])?;
             let prefix = stager.prefix();
             let primary = stager.state.writer.as_ref().unwrap().snapshot()?;
             let kernel = stager.state.kernel_writer.as_ref().unwrap().snapshot()?;
@@ -1790,11 +1790,11 @@ mod group_tests {
             assert_eq!(primary.image()?, a);
             assert_eq!(kernel.image()?, b);
             // The earlier prepared group is preserved; the rejected group consumes no position.
-            let second = stager.prepare(vec![command("1")])?;
+            let second = stager.prepare(vec![command("2")])?;
             let mut recovered = State::default();
             recovered.apply_entry(1u8.into(), first.bytes())?;
             recovered.apply_entry(2u8.into(), second.bytes())?;
-            assert_eq!(recovered.latest("group")?.unwrap().decimal(), "1");
+            assert_eq!(recovered.latest("group")?.unwrap().decimal(), "2");
             assert_eq!(
                 recovered.kernel_database.as_ref().unwrap().image()?,
                 stager.state.kernel_writer.as_ref().unwrap().image()?
@@ -1805,7 +1805,7 @@ mod group_tests {
     #[test]
     fn checkpoint_io_failure_restores_the_pair_and_reopens_clean_sidecars() -> Result<()> {
         let mut stager = State::default().into_stager();
-        stager.prepare(vec![command("0")])?;
+        stager.prepare(vec![command("1")])?;
         let prefix = stager.prefix();
         let before = stager.state.writer.as_ref().unwrap().image()?;
         let companion = stager.state.kernel_writer.as_ref().unwrap().image()?;
@@ -1826,7 +1826,7 @@ mod group_tests {
             stager.state.kernel_writer.as_ref().unwrap().image()?,
             companion
         );
-        stager.prepare(vec![command("1")])?;
+        stager.prepare(vec![command("2")])?;
         Ok(())
     }
     /// A deltaflow event that is rolled back, or refused by whoever replays it, leaves
@@ -1912,17 +1912,17 @@ mod group_tests {
     fn an_empty_live_observer_can_adopt_the_first_database_group() -> Result<()> {
         let mut observer = State::default();
         observer.open_writers()?;
-        let first = State::default().into_stager().prepare(vec![command("0")])?;
+        let first = State::default().into_stager().prepare(vec![command("1")])?;
         observer.apply_entry(1u8.into(), first.bytes())?;
-        assert_eq!(observer.latest("group")?.unwrap().decimal(), "0");
+        assert_eq!(observer.latest("group")?.unwrap().decimal(), "1");
         assert_eq!(observer.kernel_database.as_ref().unwrap().milestone()?, "1");
         Ok(())
     }
     #[test]
     fn replay_validates_the_group_before_publishing_either_candidate() -> Result<()> {
         let mut stager = State::default().into_stager();
-        let first = stager.prepare(vec![command("0")])?;
-        let second = stager.prepare(vec![command("1")])?;
+        let first = stager.prepare(vec![command("1")])?;
+        let second = stager.prepare(vec![command("2")])?;
         let mut state = State::default();
         state.apply_entry(1u8.into(), first.bytes())?;
         let prefix = state.prefix();
@@ -1954,7 +1954,7 @@ mod group_tests {
     #[test]
     fn kernel_reservations_commits_and_both_change_feeds_recover() -> Result<()> {
         let mut stager = State::default().into_stager();
-        let first = stager.prepare(vec![command("0")])?;
+        let first = stager.prepare(vec![command("1")])?;
         let snapshot = first.snapshot().unwrap();
         let graph = crate::kernel::Graph::new(
             &snapshot.prefix,
@@ -2037,7 +2037,7 @@ mod group_tests {
         let commits =
             crate::kernel::committed(&committed.snapshot().unwrap().kernel_view.unwrap())?;
         assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].viewpoint.decimal(), "0");
+        assert_eq!(commits[0].viewpoint.decimal(), "1");
         let prefix = stager.prefix();
         assert!(
             stager
@@ -2214,7 +2214,7 @@ mod auth_tests {
         ) {
             let (mut basin, mut jet) = (History::new(Reservoir::Basin), History::new(Reservoir::Jet));
             let mut expected = vec![Expected::new()];
-            let mut commits = 0;
+            let mut commits = 1;
             let mut previews = vec![];
             for (kind, key, n, name) in steps {
                 let (effect, tentative) = {

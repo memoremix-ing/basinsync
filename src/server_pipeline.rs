@@ -1149,18 +1149,8 @@ fn prepare_reservation(
     let object = format!("flow:{}", reservation.request.flow);
     let needs = [("writer", object.as_str())];
     let refusal = gate.decide(stager.auth(), reservation.key.as_ref(), needs);
-    // Only a Flow without a committed marker expects Viewpoint zero.
     let (prepared, result) = if let Err(refusal) = refusal {
         (None, Err(refusal.into()))
-    } else if expected == Viewpoint::zero() {
-        (
-            None,
-            Err(Failure::new(
-                StatusCode::NOT_FOUND,
-                "flow_not_found",
-                "commit the Flow before reserving nodes",
-            )),
-        )
     } else if reservation.request.viewpoint != expected {
         (
             None,

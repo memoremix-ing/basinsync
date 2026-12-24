@@ -63,7 +63,7 @@ CREATE TABLE kernel_state (
   next_viewpoint TEXT NOT NULL,
   activity TEXT NOT NULL
 );
-INSERT INTO kernel_state VALUES (1, '0', '0');
+INSERT INTO kernel_state VALUES (1, '1', '0');
 CREATE TABLE kernel_commits (
   viewpoint TEXT PRIMARY KEY NOT NULL,
   upstream TEXT NOT NULL,

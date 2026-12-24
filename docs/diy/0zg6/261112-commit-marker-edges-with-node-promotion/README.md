@@ -39,10 +39,9 @@ use `[]` for an empty graph. Use the *reservation API's*[~][heap-protocol]
 Targets may exist in either the *young*[~][young-generation] or *old*[~][old-generation]
 generation. Never persist *access tokens*[~][access-token].
 
-At *Viewpoint*[~][viewpoint] zero, accept a shallow commit (`edges: []`) or
-references to already stored, verified *nodes*[~][node]. The new *Flow*[~][flow]
-cannot reserve them in advance. Test both cases and verify that a missing
-target leaves the *Flow*[~][flow] row absent.
+A *Flow's*[~][flow] first commit may be shallow (`edges: []`), or refer to stored,
+verified *nodes*[~][node], whether reserved for it or for another *Flow*[~][flow]. Test
+each case, and that a missing target creates no *Flow*[~][flow].
 
 After verification, recheck live *revisions*[~][revision] inside the transaction
 that caches *etags*[~][etag], inserts `_m_` *CommitMarker*[~][commit-marker]

@@ -1,4 +1,5 @@
 [auth-protocol]: <auth-protocol.md>
+[commit-marker]: <glossary/commit-marker.md>
 [conditional-read]: <glossary/conditional-read.md>
 [conditional-write]: <glossary/conditional-write.md>
 [context]: <glossary/context.md>
@@ -44,13 +45,12 @@ length, *context*[~][context], and child-id set, even when already referenced by
 their children are not checked again, and `write` repeats the same revision until
 its *etag*[~][etag] is cached. Only these child checks and commit edge checks cache *etags*[~][etag].
 
-*Authorization*[~][auth-protocol] comes first. Then require an existing `flows` row. If it is absent at preparation, reject the whole
-request with HTTP 404 (`flow_not_found`)
-without changing state or issuing actions, even at *Viewpoint*[~][viewpoint]
-zero. The first successful *commit*[~][epilogue-protocol] creates the row.
-
-For an existing *Flow*[~][flow], a wrong *Viewpoint*[~][viewpoint] returns the *common 409 response*[~][epilogue-protocol],
-decided when the reservation is prepared, as for a commit.
+*Authorization*[~][auth-protocol] comes first. Then a wrong *Viewpoint*[~][viewpoint]
+returns the *common 409 response*[~][epilogue-protocol], decided when the reservation is
+prepared, as for a commit. A *Flow*[~][flow] without a *marker*[~][commit-marker],
+or that does not exist, expects *Viewpoint*[~][viewpoint] one. There, a reservation
+that accepts any *node*[~][node] creates the *Flow*[~][flow] if it does not exist; one
+that accepts none does not.
 Otherwise return HTTP 200 with maps indexed by input position, keyed by its decimal
 string and `null` when empty:
 
@@ -68,7 +68,9 @@ type Action = { url: string; headers: Record<string, string> };
 Successful *reservations*[~][heap-reservation] are *published*[~][publication] before returning. One
 that changes nothing, such as a repeat of a published one, publishes no
 *DeltaEvent*[~][delta-event], like a batch with none accepted, and still
-waits for every earlier batch.
+waits for every earlier batch. After an hour in which none was published for its
+*Flow*[~][flow], a repeat with accepted *nodes*[~][node] is published too, to show that
+the client is still at work.
 `write` is a *conditional PUT*[~][conditional-write] to the
 *young generation*[~][young-generation], signing `If-None-Match: *` and the
 specified `Content-Length` plus every `x-amz-meta-ctx-${key}` header from that

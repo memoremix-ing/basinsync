@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 const SERVERS: [&str; 2] = ["s1", "s2"];
-const VIEWPOINTS: i64 = 3;
+const VIEWPOINTS: std::ops::RangeInclusive<i64> = 1..=3;
 const PREFIX: &str = "mbt/epilogue/";
 
 fn key(vp: i64) -> String {
@@ -82,12 +82,12 @@ struct EpilogueDriver {
 
 /// Recovery's listing scan: the tail follows the newest stored position.
 async fn recover(bucket: Bucket) -> anyhow::Result<Outcome> {
-    for vp in (0..VIEWPOINTS).rev() {
+    for vp in VIEWPOINTS.rev() {
         if present(&bucket, &key(vp)).await? {
             return Ok(Outcome::Recovered(vp + 1));
         }
     }
-    Ok(Outcome::Recovered(0))
+    Ok(Outcome::Recovered(*VIEWPOINTS.start()))
 }
 
 async fn commit(bucket: Bucket, vp: i64, body: String) -> anyhow::Result<Outcome> {
@@ -120,7 +120,7 @@ impl EpilogueDriver {
                     task: None,
                     held: None,
                     up: true,
-                    expected: 0,
+                    expected: 1,
                     phase: "idle",
                     vp: -1,
                 };
@@ -144,7 +144,7 @@ impl EpilogueDriver {
             self.stop(s)?;
             let server = self.server(s)?;
             server.up = true;
-            server.expected = 0;
+            server.expected = 1;
         }
         *self.fake.store() = Default::default();
         self.reply = Reply {
@@ -313,7 +313,7 @@ impl SpecState<EpilogueDriver> for EpilogueState {
     fn from_driver(driver: &EpilogueDriver) -> Result<Self> {
         let mut bucket = BTreeMap::new();
         let guard = driver.fake.store();
-        for vp in 0..VIEWPOINTS {
+        for vp in VIEWPOINTS {
             let (kind, body) = match guard.objects.get(&key(vp)) {
                 None => ("absent", String::new()),
                 Some(object) if object.bytes == TOMBSTONE => ("tombstone", String::new()),

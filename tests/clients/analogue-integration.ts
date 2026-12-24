@@ -165,8 +165,8 @@ try{
       return next();
     });
     const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"60000",BASINSYNC_BULK_TARGET_BYTES:"1"},proxy);
-    assert.equal((await commit(app.url,"live",new Uint8Array([0]),0n)).status,201);await entered.promise;
-    for(let n=1;n<8;n++)assert.equal((await commit(app.url,"live",new Uint8Array([n]),BigInt(n))).status,201);
+    assert.equal((await commit(app.url,"live",new Uint8Array([0]),1n)).status,201);await entered.promise;
+    for(let n=1;n<8;n++)assert.equal((await commit(app.url,"live",new Uint8Array([n]),BigInt(n+1))).status,201);
     release.resolve();await f.stop(app.process);assert.equal(sources,0,"a leader reads its own events from disk");
     const orders=(await committedObjects(f.s3,b,objectKeys.analogue));assert.equal(orders.length,8);
     for(const object of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const bytes=await response.Body!.transformToByteArray();const {index,events,range}=decodeBulkOrder(bytes);assert.equal(events.length,1);assert.equal(response.Metadata!["bulkmanifest-range"],`bytes=${range.start}-${range.end-1}`);assert.equal(fromKey(object.Key!).start,range.start);const original=await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(index.lowest)}));assert.deepEqual(events[0],trimMargins(await original.Body!.transformToByteArray()));}
@@ -176,17 +176,17 @@ try{
   // Byte threshold, age threshold, final drain, failed uploads, and competing workers.
   {
     const b=await f.bucket(),app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"60000",BASINSYNC_BULK_TARGET_BYTES:"5242880"});
-    for(let n=0;n<64;n++)assert.equal((await commit(app.url,"large",new Uint8Array(98304).fill(n),BigInt(n))).status,201);
+    for(let n=0;n<64;n++)assert.equal((await commit(app.url,"large",new Uint8Array(98304).fill(n),BigInt(n+1))).status,201);
     await eventually(()=>committedObjects(f.s3,b,objectKeys.analogue),r=>r.length>0);
     await f.stop(app.process);const orders=(await committedObjects(f.s3,b,objectKeys.analogue));
     const sorted=orders.map(o=>({...fromKey(o.Key!),key:o.Key!})).sort((a,b)=>a.lowest<b.lowest?-1:1);let next=1n;
     for(const order of sorted){assert.equal(order.lowest,next);const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:order.key}));const decoded=decodeBulkOrder(await response.Body!.transformToByteArray());if(order.highest!==65n)assert(decoded.range.start>=5*1024*1024);next=order.highest;}
     assert.equal(next,65n);assert(sorted.length>=2);
-    const restored=await f.recover(b,"bulk");assert.equal(restored.flows.large,"63");
+    const restored=await f.recover(b,"bulk");assert.equal(restored.flows.large,"64");
   }
   {
     const b=await f.bucket();let fail=true,refused=0;const proxy=f.relay(async(request,next)=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.analogue}`)&&fail){refused++;return new Response(null,{status:500});}return next();});
-    const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"20"},proxy);assert.equal((await commit(app.url,"age",new Uint8Array([1]),0n)).status,201);
+    const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"20"},proxy);assert.equal((await commit(app.url,"age",new Uint8Array([1]),1n)).status,201);
     // A second refused PUT shows the upload is retried, not abandoned.
     await eventually(async()=>refused,n=>n>=2);fail=false;
     await eventually(()=>committedObjects(f.s3,b,objectKeys.analogue),r=>r.length===1);

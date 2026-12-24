@@ -57,7 +57,7 @@ async function served(environment:Record<string,string>={}){
 try{
   await scenario(tag,"ranges come from links and feeds alike",async()=>{
     const app=await served();
-    assert.equal((await commit(app.url,"flow",new Uint8Array(),0n)).status,201);
+    assert.equal((await commit(app.url,"flow",new Uint8Array(),1n)).status,201);
     const socket=await connect(app.jet),first=async(range:Range)=>(await stream(socket,readflow(range)).next()).value as Reply;
     for(const from of [1,5,9])await append(socket,"flow",from,from+3);
     const {link}=await eventually(()=>first({flow:"flow",after:1,through:2}),reply=>reply.link!==null);assert(link);
@@ -84,7 +84,7 @@ try{
   });
   await scenario(tag,"a tail has each event once, until its grant goes",async()=>{
     const app=await served({BASINSYNC_ADMIN_KEY:ADMIN}),headers={authorization:`Bearer ${ADMIN}`};
-    assert.equal((await fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("flow",new Uint8Array(),0n),headers})).status,201);
+    assert.equal((await fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("flow",new Uint8Array(),1n),headers})).status,201);
     const keys=async(method:string,path:string,body:unknown)=>{const response=await fetch(`${app.url}/api/v0/keys${path}`,{method,headers,body:JSON.stringify(body)});assert(response.ok);return await response.json() as {key:{id:string};secret:string};};
     const {key,secret}=await keys("POST","",{name:"a reader",grants:[{relation:"reader",object:"flow:flow"}]});
     const writer=await connect(app.jet,ADMIN),reader=await connect(app.jet,secret);

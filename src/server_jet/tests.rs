@@ -330,7 +330,7 @@ pub(crate) async fn commit_as(site: &Site, flow: &str) -> Result<()> {
         context: Default::default(),
         edges: Default::default(),
         verified: Default::default(),
-        viewpoint: "0".into(),
+        viewpoint: "1".into(),
         sha384: format!("{:x}", Sha384::digest([])),
         blob: vec![],
     };
@@ -342,7 +342,21 @@ pub(crate) async fn commit_as(site: &Site, flow: &str) -> Result<()> {
     Ok(())
 }
 
-/// Two servers and one S3 that has Flows `a` and `b`.
+/// Reserve a node for a Flow as some other server.
+async fn reserve(bucket: &Bucket, flow: &str) -> Result<()> {
+    let site = Site::basin(bucket);
+    let state = timeline::recover(&site).await?;
+    let prefix = state.prefix();
+    let node = serde_json::json!({ "auth": [0, 0, "0*"], "length": 0, "edges": [] });
+    let request =
+        serde_json::json!({ "flow": flow, "viewpoint": "0x1", "nodes": [node] }).to_string();
+    let request = basinsync::heap::Request::parse(request.as_bytes(), &Default::default()).unwrap();
+    let (prepared, _) = state.into_stager().prepare_heap(&request)?;
+    prepared.unwrap().publish(&site, &prefix).await?;
+    Ok(())
+}
+
+/// Two servers and one S3 that has Flows `a`, by a commit, and `b`, by a reservation.
 fn with_servers<F: Future<Output = Result<()>>>(
     test: impl FnOnce(Arc<Fake>, Server, Server) -> F,
 ) -> Result<()> {
@@ -354,9 +368,8 @@ fn with_servers<F: Future<Output = Result<()>>>(
         let mut server = |name| Server::new(&fake, gates.remove(name).unwrap());
         let (one, two) = (server("one"), server("two"));
         let unarchived = [one.unarchived.clone(), two.unarchived.clone()];
-        for flow in ["a", "b"] {
-            commit(&one.bucket, flow).await?;
-        }
+        commit(&one.bucket, "a").await?;
+        reserve(&one.bucket, "b").await?;
         test(fake.clone(), one, two).await?;
         for unarchived in unarchived {
             assert_eq!(*unarchived.lock().unwrap(), Vec::<String>::new());

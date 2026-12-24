@@ -6,7 +6,7 @@
     ["compacts out of order", "VIEWPOINTS.forall(v => v < vp implies bucket.get(v).kind == \"tombstone\"),", "true,"],
     ["compacts the latest marker", "VIEWPOINTS.exists(v => v > vp and bucket.get(v).kind == \"data\"),", "true,"],
     ["writes at the requested Viewpoint", "} else if (vp != expected.get(s)) all {", "} else if (vp < expected.get(s)) all {"],
-    ["recovers at zero", "up' = up.set(s, true), expected' = expected.set(s, t),", "up' = up.set(s, true), expected' = expected.set(s, 0),", "trace"],
+    ["recovers at the start", "up' = up.set(s, true), expected' = expected.set(s, t),", "up' = up.set(s, true), expected' = expected.set(s, 1),", "trace"],
     ["advances on 409", "reply' = { server: s, status: 409, viewpoint: expected.get(s) }, write' = write,", "reply' = { server: s, status: 409, viewpoint: expected.get(s) + 1 }, write' = write,", "trace"],
     ["loser keeps running", "up' = up.set(s, false),\n    expected' = expected.set(s, 0),\n    reply'", "up' = up,\n    expected' = expected,\n    reply'", "trace"]
   ],
@@ -36,7 +36,6 @@
     ["repairs while its backup is open", "      pipeline.get(s).foldl(true, (none, p) => none and p.backup < 0),\n      missing != Set() or starts,", "      missing != Set() or (starts and pipeline.get(s).foldl(true, (none, p) => none and p.backup < 0)),", "trace"]
   ],
   "heap": [
-    ["reserves before the first commit", "viewpoint > 0,", "true,"],
     ["frees nodes that are still retained", "if (es.exists(e => e._1 == n)) rs else", "if (false) rs else"],
     ["never frees", "if (es.exists(e => e._1 == n)) rs else", "if (true) rs else"],
     ["erases unfreed nodes", "live(n), rows.get(n).freed,\n    not(holds(n)),", "live(n),\n    not(holds(n)),"],

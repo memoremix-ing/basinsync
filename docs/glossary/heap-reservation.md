@@ -8,7 +8,7 @@
 
 # Heap reservation
 
-A staging *retainer*[~][retainer] edge from an existing *Flow's*[~][flow] next
+A staging *retainer*[~][retainer] edge from a *Flow's*[~][flow] next
 *Viewpoint*[~][viewpoint] to a *node*[~][node], published before upload.
 It stages data in *UserSpace's*[~][userspace] *Heap*[~][heap].
 

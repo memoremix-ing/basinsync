@@ -62,7 +62,7 @@ async fn asks(server: &mut Server, key: Option<&str>, flow: &str) -> Result<(u16
     let result = async {
         let status = server.status(flow).await??.0;
         let commit = server.commit(flow).await??.0;
-        let reserve = json!({ "flow": flow, "viewpoint": "0x0", "nodes": [] }).to_string();
+        let reserve = json!({ "flow": flow, "viewpoint": "0x1", "nodes": [] }).to_string();
         let path = "/api/v0/userspace/heap/reserve";
         let reserve = server.ask("POST", path, "application/json", reserve.into());
         let reserve = reserve.await??;
