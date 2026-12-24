@@ -6,9 +6,17 @@ use basinsync::{
     timeline::State,
 };
 use num_bigint::BigUint;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 const PREFIX: &str = "kernelspace/basin/analogue/";
+fn begin(lowest: BigUint) -> Result<Builder> {
+    Builder::new(lowest, 0u8.into(), 0)
+}
+/// The BulkOrder's bounds, its bytes, and where its footer is.
+fn finish(builder: Builder) -> Result<(Order, Vec<u8>, Range<usize>)> {
+    let sealed = builder.finish()?;
+    Ok((sealed.index.order(), sealed.body.read()?, sealed.footer))
+}
 fn events() -> Result<Vec<Vec<u8>>> {
     let mut state = State::default().into_stager();
     (0..4)
@@ -37,11 +45,11 @@ fn events() -> Result<Vec<Vec<u8>>> {
 #[test]
 fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() -> Result<()> {
     let events = events()?;
-    let mut builder = Builder::new(1u8.into())?;
+    let mut builder = begin(1u8.into())?;
     for (n, bytes) in events.iter().enumerate() {
         builder.append(&(n + 1).into(), bytes)?;
     }
-    let (order, bytes, range) = builder.finish()?;
+    let (order, bytes, range) = finish(builder)?;
     let index = analogue::decode(&bytes, &order)?;
     assert_eq!(index.lowest, 1u8.into());
     assert_eq!(index.coordinate, 0u8.into());
@@ -91,10 +99,7 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
     assert!(analogue::decode(&bad, &order).is_err());
     let mut margins = bytes.clone();
     basinsync::envbuf::append(&mut margins, &[7], basinsync::envbuf::MARGIN)?;
-    analogue::verify_same_events(&margins, &bytes, &order)?;
-    let marker = event::blob_ranges(&events[0])?.remove(0);
-    margins[usize::try_from(marker.offset)?] ^= 1;
-    assert!(analogue::verify_same_events(&margins, &bytes, &order).is_err());
+    assert_eq!(analogue::footer(&margins)?, (index, range));
     Ok(())
 }
 
@@ -110,11 +115,11 @@ fn lowest_extensions_are_canonical_at_short_and_widened_vector_lengths() -> Resu
         BigUint::from(1u8) << 2048usize,
     ] {
         for count in 1..=4 {
-            let mut builder = Builder::new(lowest.clone())?;
+            let mut builder = begin(lowest.clone())?;
             for (n, event) in events.iter().take(count).enumerate() {
                 builder.append(&(&lowest + n), event)?;
             }
-            let (order, bytes, range) = builder.finish()?;
+            let (order, bytes, range) = finish(builder)?;
             let index = analogue::decode(&bytes, &order)?;
             assert_eq!(index.lowest, lowest);
             assert_eq!(index.ends.len(), count);
@@ -195,9 +200,9 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
     ] {
         assert!(Order::from_key(PREFIX, &format!("{}0yve/0yvd/{suffix}/0", PREFIX)).is_err());
     }
-    assert!(Builder::new(0u8.into()).is_err());
-    assert!(Builder::new(1u8.into())?.finish().is_err());
-    let mut builder = Builder::new(1u8.into())?;
+    assert!(begin(0u8.into()).is_err());
+    assert!(begin(1u8.into())?.finish().is_err());
+    let mut builder = begin(1u8.into())?;
     assert!(builder.append(&2u8.into(), &events()?[0]).is_err());
     Ok(())
 }
@@ -206,7 +211,7 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
 fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()> {
     let originals = events()?;
     let mut variants = vec![];
-    let mut builder = Builder::new(1u8.into())?;
+    let mut builder = begin(1u8.into())?;
     let mut logical = 0;
     let mut physical = 0;
     let mut expected_ends = vec![];
@@ -257,13 +262,13 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
             event::entry_digest(&aligned)?
         );
     }
-    let (order, bytes, range) = builder.finish()?;
+    let (order, bytes, range) = finish(builder)?;
     let index = analogue::decode(&bytes, &order)?;
-    let mut from_originals = Builder::new(1u8.into())?;
+    let mut from_originals = begin(1u8.into())?;
     for (i, event) in originals.iter().enumerate() {
         from_originals.append(&(i + 1).into(), event)?;
     }
-    let (_, same, same_range) = from_originals.finish()?;
+    let (_, same, same_range) = finish(from_originals)?;
     assert_eq!(
         bytes, same,
         "transport margins cannot change the canonical BulkOrder"

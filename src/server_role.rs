@@ -847,6 +847,7 @@ impl Tracker {
         let recovery = station.recovery.clone();
         let sources = Sources {
             published: station.published.clone(),
+            snapshots: station.snapshots.clone(),
             updates: collected,
             reached: target,
             lookups: asked,
@@ -895,6 +896,7 @@ async fn catch_up(bucket: &Site, state: &mut timeline::State) -> Result<()> {
 
 struct Sources {
     published: watch::Sender<timeline::Prefix>,
+    snapshots: watch::Sender<Option<timeline::Snapshot>>,
     updates: mpsc::Receiver<Update>,
     reached: watch::Receiver<BigUint>,
     lookups: mpsc::Receiver<Lookup>,
@@ -908,13 +910,19 @@ async fn track(
 ) -> Result<timeline::State> {
     let Sources {
         published,
+        snapshots,
         mut updates,
         mut reached,
         mut lookups,
         mut finish,
     } = sources;
-    loop {
+    let publish = |state: &mut timeline::State| {
         published.send_replace(state.prefix());
+        snapshots.send_replace(state.snapshot()?);
+        Ok::<_, anyhow::Error>(())
+    };
+    loop {
+        publish(&mut state)?;
         let ahead = reached.borrow().clone();
         behind(
             bucket.reservoir,
@@ -925,12 +933,12 @@ async fn track(
             biased;
             _ = &mut finish => {
                 catch_up(&bucket, &mut state).await?;
-                published.send_replace(state.prefix());
+                publish(&mut state)?;
                 return Ok(state);
             }
             Some(lookup) = lookups.recv() => {
                 catch_up(&bucket, &mut state).await?;
-                published.send_replace(state.prefix());
+                publish(&mut state)?;
                 let mut found = BTreeMap::new();
                 for flow in lookup.flows {
                     if let Some(revision) = state.flow_revision(&flow)? {

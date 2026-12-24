@@ -4,7 +4,7 @@
 Usage: scripts/mutants.py [NAME-SUBSTRING...]
 
 Each mutant lists exact replacements, each matching its file exactly once, and
-the tests that must fail with them applied: "cargo" arguments, or "scenarios"
+the tests that must fail with them applied: "cargo" or "bun" arguments, or "scenarios"
 as [suite, label substring], where every matching scenario of
 tests/clients/<suite>.ts must fail (the server is rebuilt first). Files are
 restored after every mutant, and the server is rebuilt at the end. Add a mutant
@@ -53,6 +53,10 @@ def caught(mutant):
         if re.search(r"^error(\[E\d+\])?:", out, re.M) and "test result" not in out:
             return False, "did not compile:\n" + out[-1500:]
         return True, f"cargo exited {code}"
+    if "bun" in mutant:
+        code, out = run(["bun", *mutant["bun"]])
+        # It also fails when no test has the name.
+        return code != 0 and "(fail)" in out, f"bun exited {code}"
     suite, label = mutant["scenarios"]
     build()
     survivors = [n for n in scenarios(suite, label)

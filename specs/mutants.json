@@ -125,5 +125,18 @@
     ["refuses a status without a probe", "r.status and decision.allowed,", "r.status,"],
     ["a status shows more than its grants cover", "shown: if (r.status) applied.get(s).basin else 0", "shown: if (r.status) basin.length() else 0"],
     ["the Basin decides by pending intents", "through(journaled(basinOf(s)), number) else", "journaled(basinOf(s)) else"]
+  ],
+  "reads": [
+    ["links to a BulkOrder that may not be there", "n > 0 and s.orders[n - 1].complete", "n > 0"],
+    ["refuses from before the request", "read.probed >= 0,\n    not(seen(read.server).allowed),", "not(seen(read.server).allowed),"],
+    ["ends from before the request", "read.probed >= 0,\n      state.allowed,", "state.allowed,"],
+    ["reuses the last request's probe", "asked: timeline.length(), probed: -1", "asked: timeline.length()"],
+    ["shows events without checking the grant again", "state.allowed,\n      state.flow.length() > read.after,", "state.flow.length() > read.after,"],
+    ["a backup forgets events that it doesn't cover", "e2 => e2 > through", "e2 => false"],
+    ["backs up before every event has a BulkOrder", "planned(seen(s)) >= upTo(seen(s), through),", "planned(seen(s)) >= 0,"],
+    ["serves from a backup before the event that makes it one", "seen(s).backup >= servers.get(s).base", "seen(s).backup >= 0"],
+    ["links to a whole BulkOrder from its middle", "state.flow.slice(read.after, state.orders[n - 1].highest)", "state.flow.slice(if (n > 1) state.orders[n - 2].highest else 0, state.orders[n - 1].highest)"],
+    ["gives more than was asked for", "min(most, read.through - read.after) else most", "most else most"],
+    ["a tail ends once caught up", "state.flow.length() < read.after or not(read.tail)", "state.flow.length() <= read.after"]
   ]
 }

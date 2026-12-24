@@ -7,6 +7,8 @@
 //! - once more than [`SMALL`] bytes of its unfinished messages have arrived,
 //!   until it has one of the few turns to go on.
 //!
+//! Nor does one that takes nothing for a while keep what waits for it: it ends.
+//!
 //! No connection waits for the first while the application needs it to go on, nor
 //! for a second turn, so they cannot block each other.
 use bytes::Bytes;
@@ -14,8 +16,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Sleep, sleep};
 
 /// Bytes of unfinished messages a connection may hold without a turn.
 pub const SMALL: usize = 128 << 10;
@@ -119,19 +123,25 @@ impl Meter {
 
 type Turn = Pin<Box<dyn Future<Output = OwnedSemaphorePermit> + Send>>;
 
-/// A stream that waits for a turn to read a long message.
+/// A stream that waits for a turn to read a long message, and fails once its peer has
+/// taken nothing for `patience`.
 pub(crate) struct Metered<S> {
     stream: S,
     meter: Arc<Meter>,
     turn: Option<Turn>,
+    patience: Duration,
+    /// Set while something waits for the peer to take it.
+    stalled: Option<Pin<Box<Sleep>>>,
 }
 
 impl<S> Metered<S> {
-    pub fn new(stream: S, meter: Arc<Meter>) -> Self {
+    pub fn new(stream: S, meter: Arc<Meter>, patience: Duration) -> Self {
         Self {
             stream,
             meter,
             turn: None,
+            patience,
+            stalled: None,
         }
     }
     fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -171,7 +181,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        if let Poll::Ready(written) = Pin::new(&mut self.stream).poll_write(cx, buf) {
+            self.stalled = None;
+            return Poll::Ready(written);
+        }
+        let patience = self.patience;
+        let stalled = (self.stalled).get_or_insert_with(|| Box::pin(sleep(patience)));
+        ready!(stalled.as_mut().poll(cx));
+        let why = "the peer took nothing for too long";
+        Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, why)))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.stream).poll_flush(cx)

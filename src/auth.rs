@@ -21,7 +21,7 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::watch;
-use turso_core::{Connection, Row, Statement, Value as Cell};
+use turso_core::{Connection, Row, Value as Cell};
 
 pub const ID: &str = "auth.turso";
 pub const COMMAND: &str = "sts/0/databasin/authintent";
@@ -316,40 +316,6 @@ impl Intent {
     }
 }
 
-/// One version of the rows in `auth.turso` or in a preview of it, read as needed.
-struct Rows {
-    conn: Arc<Connection>,
-    prepared: Mutex<HashMap<String, Statement>>,
-}
-impl Rows {
-    fn select<T>(
-        &self,
-        sql: &str,
-        values: impl IntoIterator<Item = Cell>,
-        mut read: impl FnMut(&Row) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        let mut prepared = self.prepared.lock().unwrap();
-        // One that fails is prepared anew.
-        let mut statement = match prepared.remove(sql) {
-            Some(statement) => statement,
-            None => self.conn.prepare(sql)?,
-        };
-        for (index, value) in values.into_iter().enumerate() {
-            statement.bind_at((index + 1).try_into()?, value)?;
-        }
-        let (mut found, mut failed) = (vec![], None);
-        statement.run_with_row_callback(|row| {
-            match read(row) {
-                Ok(value) => found.push(value),
-                Err(error) => failed = Some(error),
-            }
-            Ok(())
-        })?;
-        statement.reset()?;
-        prepared.insert(sql.to_owned(), statement);
-        failed.map_or(Ok(found), Err)
-    }
-}
 fn read_key(row: &Row) -> Result<(String, AuthKey)> {
     let key = AuthKey {
         verifier: row.get(1)?,
@@ -396,7 +362,7 @@ pub struct Directory {
     /// The last of its Reservoir's Milestones to change it.
     pub milestone: BigUint,
     /// None before a first change.
-    rows: Option<Rows>,
+    rows: Option<turso::Rows>,
     known: Mutex<Known>,
 }
 impl std::fmt::Debug for Directory {
@@ -408,10 +374,7 @@ impl Directory {
     /// The state that `conn` sees, which only this changes, if anything.
     pub(crate) fn open(conn: Arc<Connection>) -> Result<Self> {
         let owner = turso::owner(&conn)?.name();
-        let rows = Rows {
-            conn,
-            prepared: Mutex::default(),
-        };
+        let rows = turso::Rows::of(conn);
         let state = rows.select(
             &format!("SELECT number, milestone FROM auth_state JOIN {owner} USING (id)"),
             [],
@@ -531,11 +494,11 @@ impl Directory {
         Ahead::of(self).add(change)
     }
 
-    /// The id of `key`, if it works now. What can't be looked up is refused.
-    pub fn admits(&self, key: &Presented, now: OffsetDateTime) -> Option<Arc<str>> {
+    /// Whose `key` is. What can't be looked up is nobody's.
+    fn known(&self, key: &Presented) -> Option<Holder> {
         let verifier = key.verifier();
         let known = self.known.lock().unwrap().keys.get(verifier).cloned();
-        let holder = match known {
+        Some(match known {
             Some(holder) => holder,
             None => {
                 let found = self.holder(verifier).unwrap_or_else(|error| {
@@ -550,8 +513,16 @@ impl Directory {
                 keys.insert(verifier.to_owned(), found.clone());
                 found
             }
-        };
+        })
+    }
+    /// The id of `key`, if it works now.
+    pub fn admits(&self, key: &Presented, now: OffsetDateTime) -> Option<Arc<str>> {
+        let holder = self.known(key)?;
         holder.works(now).then_some(holder.id)
+    }
+    /// When `key` expires, if it does.
+    fn expires(&self, key: &Presented) -> Option<OffsetDateTime> {
+        OffsetDateTime::parse(&self.known(key)?.expires?, &Rfc3339).ok()
     }
     /// Whether key `id` has `relation` to `object`. What can't be decided is refused.
     pub fn allows(&self, id: &str, relation: &'static str, object: &str) -> bool {
@@ -1085,6 +1056,20 @@ impl Gate {
             }
         }
         Ok(())
+    }
+    /// How long `key` has before it expires, if it does. Until then, only a change to
+    /// `auth` changes what `decide` says.
+    pub fn lasts(&self, auth: &Auth, key: Option<&Presented>) -> Option<std::time::Duration> {
+        if !self.on(auth) || self.root.as_ref() == key {
+            return None;
+        }
+        let expires = auth.effect.expires(key?)?;
+        // It is over if that is negative.
+        Some(
+            (expires - OffsetDateTime::now_utc())
+                .try_into()
+                .unwrap_or_default(),
+        )
     }
 }
 

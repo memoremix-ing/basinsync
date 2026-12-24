@@ -58,7 +58,7 @@ def mutate(source, mutant):
 
 if __name__ == "__main__":
     mutants = json.loads((here / "mutants.json").read_text())
-    for name in args.specs or ["epilogue", "timeline", "heap", "rsocket", "jet", "follower", "auth"]:
+    for name in args.specs or ["epilogue", "timeline", "heap", "rsocket", "jet", "follower", "auth", "reads"]:
         path = here / f"{name}.qnt"
         source = path.read_text()
         report(quint("typecheck", path)[0] == "ok", f"{name} typechecks")

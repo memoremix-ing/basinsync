@@ -6,7 +6,6 @@ prerequisites: []
 [glossary/rsocket]: <../../../glossary/rsocket.md>
 [rsocket-go]: <https://github.com/rsocket/rsocket-go>
 [rsocket-java]: <https://github.com/rsocket/rsocket-java>
-[rsocket-ts]: <https://github.com/CKATEPTb/rsocket-ts>
 
 # RSocket over WebSockets
 
@@ -29,8 +28,10 @@ API.
 4. Run every pairing of this client and server with those of
    *rsocket-java*[~][rsocket-java] and *rsocket-go*[~][rsocket-go]. rsocket-java
    prevails when they disagree.
-5. Implement the client in TypeScript for browsers, with an API like
-   *rsocket-ts*[~][rsocket-ts], and pair it with every server. It also answers the
-   server's requests, but accepts no connections.
+5. Implement the client in TypeScript for browsers, from the same specification and with
+   its traces replayed, and pair it with every server. Give it whichever interface is
+   most ergonomic and efficient there, such as promises and async iterators that grant
+   credit as they are read. It also answers the server's requests, but accepts no
+   connections.
 
 Leave LEASE, resumption, and limits on a peer's concurrent streams for later.

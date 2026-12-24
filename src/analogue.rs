@@ -5,6 +5,7 @@ use crate::{
     flexbuffer::{self, Extension},
     lexidecimal,
     reservoir::Site,
+    spool::{Body, Piece, Spool},
     timeline,
 };
 use anyhow::{Context, Result, ensure};
@@ -111,6 +112,10 @@ impl Index {
             highest: &self.lowest + self.ends.len(),
         }
     }
+    /// Where its last event ends.
+    pub fn length(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
+    }
     pub fn boundary(&self, index: usize) -> usize {
         if index == 0 { 0 } else { self.ends[index - 1] }
     }
@@ -128,6 +133,21 @@ impl Index {
         );
         Ok(self.boundary(usize::try_from(lowest - &self.lowest)?)
             ..self.boundary(usize::try_from(highest - &self.lowest)?))
+    }
+    /// Its message, a BulkManifest.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let query = Query {
+            lowest: flexbuffer::bigint_payload(&self.lowest)?,
+            coordinate: flexbuffer::bigint_payload(&self.coordinate)?,
+            ends: self
+                .ends
+                .iter()
+                .map(|end| Ok(i64::try_from(*end)?))
+                .collect::<Result<_>>()?,
+            updates: self.updates.iter().cloned().map(Into::into).collect(),
+        };
+        let extensions = [("lowest", &self.lowest), ("coordinate", &self.coordinate)];
+        flexbuffer::command(COMMAND, &query, &extensions)
     }
     pub fn decode(message: &[u8]) -> Result<Self> {
         let tuple = crate::flexbuffer::root(message)?.get_vector()?;
@@ -206,84 +226,90 @@ struct Query {
     updates: Vec<serde_bytes::ByteBuf>,
 }
 
+/// A BulkOrder in the making.
 pub struct Builder {
     index: Index,
-    bytes: Vec<u8>,
+    body: Body,
 }
 impl Builder {
-    pub fn new(lowest: BigUint) -> Result<Self> {
+    /// It begins with event `lowest`, where the coordinate run has this end and checksum.
+    pub fn new(lowest: BigUint, coordinate: BigUint, crc32c: u32) -> Result<Self> {
         ensure!(lowest > 0u8.into(), "Milestones begin at one");
         Ok(Self {
             index: Index {
                 lowest,
-                coordinate: BigUint::default(),
+                coordinate,
                 ends: vec![],
                 updates: vec![],
             },
-            bytes: vec![],
+            body: Body::new(crc32c),
         })
     }
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.body.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.body.is_empty()
     }
     pub fn append(&mut self, milestone: &BigUint, bytes: &[u8]) -> Result<()> {
+        let trimmed = event::trim_margins(bytes)?;
+        self.add(milestone, &trimmed, trimmed.to_vec().into())
+    }
+    /// Add an event without margins, which is where `piece` says.
+    fn add(&mut self, milestone: &BigUint, bytes: &[u8], piece: Piece) -> Result<()> {
         ensure!(
             milestone == &self.index.order().highest,
             "noncontiguous BulkOrder append"
         );
         event::envelope(bytes)?;
-        event::entry_digest(bytes)?;
-        if self.bytes.is_empty() {
-            self.index.coordinate = event::coordinate(bytes)?.unwrap_or_default();
-        }
         if let Some(coordinate) = event::coordinate(bytes)? {
             ensure!(
-                coordinate == &self.index.coordinate + self.index.ends.last().copied().unwrap_or(0),
+                coordinate == &self.index.coordinate + self.body.len(),
                 "BulkOrder coordinate gap"
             );
         }
         ensure!(
-            self.bytes.len().is_multiple_of(1usize << (bytes[3] & 31)),
+            self.body.len().is_multiple_of(1usize << (bytes[3] & 31)),
             "event alignment incompatible with BulkOrder boundary"
         );
-        let trimmed = event::trim_margins(bytes)?;
-        self.bytes.extend_from_slice(&trimmed);
-        self.index.ends.push(self.bytes.len());
+        self.body.push(piece, bytes);
+        self.index.ends.push(self.body.len());
         Ok(())
     }
-    pub fn finish(self) -> Result<(Order, Vec<u8>, Range<usize>)> {
-        seal(self.index, self.bytes)
+    pub fn finish(self) -> Result<Sealed> {
+        seal(self.index, self.body)
     }
 }
 
-/// Append the footer that indexes these events, returning its range.
-pub fn seal(index: Index, mut bytes: Vec<u8>) -> Result<(Order, Vec<u8>, Range<usize>)> {
-    let start = bytes.len();
+/// A BulkOrder that is ready to upload.
+pub struct Sealed {
+    pub index: Index,
+    pub body: Body,
+    /// Where its footer is.
+    pub footer: Range<usize>,
+    /// Of its events.
+    md5: [u8; 16],
+}
+
+/// Add the footer that indexes these events.
+pub fn seal(index: Index, mut body: Body) -> Result<Sealed> {
+    let start = body.len();
     ensure!(
         start > 0 && index.ends.last() == Some(&start),
         "BulkOrder index must end with its events"
     );
-    let order = index.order();
-    let query = Query {
-        lowest: flexbuffer::bigint_payload(&index.lowest)?,
-        coordinate: flexbuffer::bigint_payload(&index.coordinate)?,
-        ends: index
-            .ends
-            .iter()
-            .map(|end| Ok(i64::try_from(*end)?))
-            .collect::<Result<_>>()?,
-        updates: index.updates.into_iter().map(Into::into).collect(),
-    };
-    let message = flexbuffer::command(
-        COMMAND,
-        &query,
-        &[("lowest", &index.lowest), ("coordinate", &index.coordinate)],
-    )?;
-    let end = envbuf::append(&mut bytes, &message, envbuf::FLEXBUFFERS)?;
-    Ok((order, bytes, start..end))
+    let message = index.encode()?;
+    // Events end at a multiple of its alignment.
+    let mut footer = vec![];
+    envbuf::append(&mut footer, &message, envbuf::FLEXBUFFERS)?;
+    let md5 = body.md5();
+    body.close(footer);
+    Ok(Sealed {
+        index,
+        footer: start..body.len(),
+        body,
+        md5,
+    })
 }
 
 pub fn footer(bytes: &[u8]) -> Result<(Index, Range<usize>)> {
@@ -329,84 +355,55 @@ pub fn decode(bytes: &[u8], order: &Order) -> Result<Index> {
     Ok(index)
 }
 
-/// Conditional creation plus a BulkOrder's metadata.
-pub fn headers(
-    footer: &Range<usize>,
-    coordinate: &BigUint,
-    run: crate::checksum::Run,
-) -> Result<axum::http::HeaderMap> {
+/// Create a BulkOrder under `prefix`, or find the same one there, and return its ETag.
+pub async fn create(bucket: &Bucket, prefix: &str, sealed: &Sealed) -> Result<String> {
+    let Sealed {
+        index,
+        body,
+        footer: range,
+        ..
+    } = sealed;
+    let key = index.order().key(prefix, range.start, &index.coordinate)?;
     let mut headers = crate::epilogue::conditional_headers();
     headers.insert(
         RANGE_HEADER,
-        format!("bytes={}-{}", footer.start, footer.end - 1).parse()?,
+        format!("bytes={}-{}", range.start, range.end - 1).parse()?,
     );
-    headers.insert("x-amz-meta-coordinate", coordinate.to_string().parse()?);
-    run.headers(&mut headers)?;
-    Ok(headers)
-}
-
-/// Publish under `prefix`, or find the same events there.
-pub async fn publish(
-    bucket: &Bucket,
-    prefix: &str,
-    order: &Order,
-    bytes: &[u8],
-    range: Range<usize>,
-    crc32c_base: u32,
-) -> Result<()> {
-    let coordinate = footer(bytes)?.0.coordinate;
-    let checksums = crate::checksum::Run {
-        before: crc32c_base,
-        after: crate::checksum::append(crc32c_base, &bytes[..range.start]),
+    headers.insert(
+        "x-amz-meta-coordinate",
+        index.coordinate.to_string().parse()?,
+    );
+    body.run.headers(&mut headers)?;
+    let sent = crate::range_get::put_stream(bucket, &key, headers, body).await;
+    let failure = match sent {
+        Ok(etag) => return Ok(etag),
+        Err(error) => error,
     };
-    let key = order.key(prefix, range.start, &coordinate)?;
-    let headers = headers(&range, &coordinate, checksums)?;
-    let response = crate::sequence::put_feed(bucket, &key, bytes, headers).await?;
-    if response.status_code() == 412 {
-        ensure!(
-            crate::sequence::present(bucket, &key).await?,
-            "existing BulkOrder is not published"
-        );
-        let existing = crate::object_read::if_present(bucket)?
-            .get_retrying(&key)
-            .await?;
-        ensure!(
-            existing.status_code() == 200,
-            "existing BulkOrder GET failed"
-        );
-        ensure!(
-            footer(existing.as_slice())?.1.start == range.start,
-            "BulkManifest range/key mismatch"
-        );
-        verify_same_events(existing.as_slice(), bytes, order)?;
-        if let Some(actual) = crate::checksum::Run::from_headers(&existing.headers())? {
-            ensure!(actual == checksums, "conflicting BulkOrder CRC32C");
-        }
-    } else {
-        ensure!(
-            response.status_code() == 200,
-            "BulkOrder PUT returned HTTP {}",
-            response.status_code()
-        );
-    }
-    Ok(())
-}
-
-pub fn verify_same_events(actual: &[u8], expected: &[u8], order: &Order) -> Result<()> {
-    let a = decode(actual, order)?;
-    let b = decode(expected, order)?;
+    // An earlier attempt, or an earlier leader, may have written it.
     ensure!(
-        a.coordinate == b.coordinate && a.ends == b.ends,
-        "conflicting BulkOrder coordinates"
+        crate::sequence::present(bucket, &key).await?,
+        "BulkOrder not uploaded: {failure:#}"
     );
-    for i in 0..a.ends.len() {
-        ensure!(
-            event::entry_digest(&actual[a.boundary(i)..a.ends[i]])?
-                == event::entry_digest(&expected[b.boundary(i)..b.ends[i]])?,
-            "conflicting BulkOrder event identity"
-        );
-    }
-    Ok(())
+    let existing = crate::object_read::if_present(bucket)?
+        .get_retrying(&key)
+        .await?;
+    ensure!(
+        existing.status_code() == 200,
+        "existing BulkOrder GET returned HTTP {}",
+        existing.status_code()
+    );
+    let (found, footer) = footer(existing.as_slice())?;
+    let headers = existing.headers();
+    ensure!(
+        found == *index
+            && md5::compute(&existing.as_slice()[..footer.start]).0 == sealed.md5
+            && crate::checksum::Run::from_headers(&headers)? == Some(body.run),
+        "conflicting BulkOrder at {key}"
+    );
+    let etag = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag"));
+    etag.map(|(_, etag)| etag.clone())
+        .filter(|etag| !etag.is_empty())
+        .context("BulkOrder has no ETag")
 }
 
 #[derive(Clone)]
@@ -445,14 +442,25 @@ pub fn gets_after(chain: &[(BigUint, BigUint)], covered: &BigUint, tail: &BigUin
     gets
 }
 
-pub struct DurableEvent {
-    pub milestone: BigUint,
-    pub bytes: Vec<u8>,
+/// The end of a coordinate run, and what comes next.
+struct Next {
+    milestone: BigUint,
+    coordinate: BigUint,
+    crc32c: u32,
+}
+impl Next {
+    fn genesis() -> Self {
+        Self {
+            milestone: 1u8.into(),
+            coordinate: BigUint::ZERO,
+            crc32c: 0,
+        }
+    }
 }
 
-async fn resume(bucket: &Site, target: &BigUint, coverage: &Coverage) -> Result<(BigUint, u32)> {
+async fn resume(bucket: &Site, target: &BigUint, coverage: &Coverage) -> Result<Next> {
     let prefix = bucket.reservoir.analogue();
-    let mut crc32c = 0;
+    let (mut crc32c, mut coordinate) = (0, BigUint::ZERO);
     let mut next = BigUint::from(1u8);
     while &next <= target {
         let mut after = Some(seek(&prefix, &next));
@@ -499,6 +507,10 @@ async fn resume(bucket: &Site, target: &BigUint, coverage: &Coverage) -> Result<
                 );
                 let high = order.highest.clone().min(target + 1u8);
                 let start = index.boundary(usize::try_from(&next - &order.lowest)?);
+                ensure!(
+                    &index.coordinate + start == coordinate,
+                    "BulkOrder coordinate gap"
+                );
                 if let Some(record) = crate::checksum::Run::from_headers(&response.headers())? {
                     record.verify(&response.as_slice()[..manifest_start(&key)?])?;
                     ensure!(
@@ -508,136 +520,211 @@ async fn resume(bucket: &Site, target: &BigUint, coverage: &Coverage) -> Result<
                     );
                 }
                 let end = index.boundary(usize::try_from(&high - &order.lowest)?);
-                Ok::<_, anyhow::Error>(crate::checksum::append(
-                    crc32c,
-                    &response.as_slice()[start..end],
-                ))
+                let crc = crate::checksum::append(crc32c, &response.as_slice()[start..end]);
+                Ok::<_, anyhow::Error>((&index.coordinate + end, crc))
             }
             .await;
-            if let Ok(crc) = result {
-                found = Some((order.highest, crc));
+            if let Ok((end, crc)) = result {
+                found = Some((order.highest, end, crc));
                 break;
             }
         }
-        let Some((highest, crc)) = found else {
+        let Some((highest, end, crc)) = found else {
             break;
         };
         if let Ok(mut chain) = coverage.lock() {
             chain.push((next.clone(), highest.clone()));
         }
         next = highest.min(target + 1u8);
+        coordinate = end;
         crc32c = crc;
     }
-    Ok((next, crc32c))
+    Ok(Next {
+        milestone: next,
+        coordinate,
+        crc32c,
+    })
 }
 
-/// Coalesced durable targets never hold up the publisher. Timeline bytes are the queue.
+/// Gathers events into BulkOrders.
+struct Gathering {
+    next: Next,
+    builder: Option<Builder>,
+    /// The latest events, and those that had to be read from the Timeline again.
+    latest: Spool,
+    older: Spool,
+}
+impl Gathering {
+    /// Add events through `target` for as long as the BulkOrder has less than `size`
+    /// bytes and the next is on disk. Whether it is not.
+    fn gather(&mut self, target: &timeline::Prefix, size: usize) -> Result<bool> {
+        let Next {
+            milestone,
+            coordinate,
+            crc32c,
+        } = &mut self.next;
+        while *milestone <= *target.milestone()
+            && self.builder.as_ref().is_none_or(|b| b.len() < size)
+        {
+            let spool = [&self.latest, &self.older];
+            let Some(spool) = spool.into_iter().find(|spool| spool.has(coordinate)) else {
+                return Ok(true);
+            };
+            let (piece, bytes) = spool.event(coordinate)?;
+            if self.builder.is_none() {
+                let builder = Builder::new(milestone.clone(), coordinate.clone(), *crc32c)?;
+                self.builder = Some(builder);
+            }
+            let builder = self.builder.as_mut().context("just made")?;
+            builder.add(milestone, &bytes, piece)?;
+            *milestone += 1u8;
+            *coordinate += bytes.len();
+            *crc32c = builder.body.run.after;
+        }
+        // The BulkOrder has its own hold on what it is made of.
+        self.latest.covered(coordinate);
+        self.older.covered(coordinate);
+        ensure!(
+            *milestone != target.milestone() + 1u8
+                || (&*coordinate, *crc32c) == (target.coordinate(), target.crc32c()),
+            "events on disk are not what was published"
+        );
+        Ok(false)
+    }
+    /// Read the next event from the Timeline.
+    async fn fetch(&mut self, bucket: &Site) -> Result<()> {
+        let key = timeline::key(bucket.reservoir, &self.next.milestone)?;
+        let response = crate::object_read::if_present(bucket)?
+            .get_retrying(key)
+            .await?;
+        ensure!(
+            response.status_code() == 200,
+            "BulkOrder source GET returned HTTP {}",
+            response.status_code()
+        );
+        let bytes = event::trim_margins(response.as_slice())?;
+        self.older.put(&self.next.coordinate, &bytes)
+    }
+}
+
+/// Archive what is published. It never holds up the publisher, which lets go of the other
+/// side of `ended` when it ends, though `targets` may outlive it.
 pub async fn run(
     bucket: Site,
-    mut targets: watch::Receiver<timeline::Prefix>,
+    mut targets: watch::Receiver<Option<timeline::Snapshot>>,
     config: Config,
-    mut events: mpsc::Receiver<DurableEvent>,
+    mut ended: mpsc::Receiver<()>,
     coverage: Coverage,
 ) {
     let prefix = bucket.reservoir.analogue();
     let operation = bucket.reservoir.operation("analogue", "jet_analogue");
-    let target = targets.borrow().milestone().clone();
-    let (mut next, mut crc32c) = match resume(&bucket, &target, &coverage).await {
+    let target = targets
+        .borrow()
+        .as_ref()
+        .map(|s| s.prefix.milestone().clone());
+    let next = match resume(&bucket, &target.unwrap_or_default(), &coverage).await {
         Ok(next) => next,
         Err(error) => {
             tracing::warn!(%error, "Analogue resume failed; reconstructing from Timeline");
             if let Ok(mut chain) = coverage.lock() {
                 chain.clear();
             }
-            (1u8.into(), 0)
+            Next::genesis()
         }
     };
-    let mut cached = std::collections::BTreeMap::new();
-    let mut builder: Option<Builder> = None;
-    let mut builder_crc32c = 0;
+    let mut gathering = Gathering {
+        next,
+        builder: None,
+        latest: Spool::default(),
+        older: Spool::default(),
+    };
     let mut started = tokio::time::Instant::now();
-    let mut pending: Option<(Order, Vec<u8>, Range<usize>, u32)> = None;
+    let mut pending: Option<Sealed> = None;
     let mut closing = false;
     loop {
-        let target = targets.borrow_and_update().milestone().clone();
-        while let Ok(event) = events.try_recv() {
-            if event.milestone >= next && cached.len() < 2 {
-                cached.insert(event.milestone, event.bytes);
-            }
+        let target = targets.borrow_and_update().clone();
+        if let Some(snapshot) = &target {
+            gathering.latest.follow(&snapshot.spool);
         }
-        if pending.is_none() && next <= target {
-            let result = async {
-                let bytes = if let Some(bytes) = cached.remove(&next) {
-                    bytes
-                } else {
-                    let response = crate::object_read::if_present(&bucket)?
-                        .get_retrying(timeline::key(bucket.reservoir, &next)?)
-                        .await?;
-                    ensure!(
-                        response.status_code() == 200,
-                        "BulkOrder source GET returned HTTP {}",
-                        response.status_code()
-                    );
-                    response.to_vec()
-                };
-                if builder.is_none() {
-                    builder_crc32c = crc32c;
-                    builder = Some(Builder::new(next.clone())?);
-                    started = tokio::time::Instant::now();
-                }
-                builder.as_mut().unwrap().append(&next, &bytes)?;
-                crc32c = crate::checksum::event(crc32c, &bytes)?;
-                Ok::<_, anyhow::Error>(())
+        let target = target.map(|snapshot| snapshot.prefix);
+        if let (None, Some(target)) = (&pending, &target)
+            && gathering.next.milestone <= *target.milestone()
+        {
+            if gathering.builder.is_none() {
+                started = tokio::time::Instant::now();
             }
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, milestone=%next, "BulkOrder source will retry");
-                if closing || events.is_closed() {
+            let (through, size) = (target.clone(), config.target_bytes);
+            let gathered = tokio::task::spawn_blocking(move || {
+                let missing = gathering.gather(&through, size);
+                (gathering, missing)
+            });
+            let missing;
+            (gathering, missing) = match gathered.await {
+                Ok(gathered) => gathered,
+                Err(error) => {
+                    tracing::error!(%error, "gathering events panicked");
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            let missing = match missing {
+                Ok(missing) => missing,
+                Err(error) => {
+                    tracing::error!(error = format!("{error:#}"), "BulkOrder encoding stopped");
+                    return;
+                }
+            };
+            if missing {
+                if let Err(error) = gathering.fetch(&bucket).await {
+                    tracing::warn!(%error, milestone=%gathering.next.milestone, "BulkOrder source will retry");
+                    if closing || ended.is_closed() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 continue;
             }
-            next += 1u8;
         }
+        let builder = &mut gathering.builder;
         metrics::gauge!("basinsync_analogue_buffer_bytes", "reservoir"=>bucket.reservoir.name())
             .set(
                 builder.as_ref().map_or(0, |b| b.len()) as f64
-                    + pending.as_ref().map_or(0, |(_, bytes, _, _)| bytes.len()) as f64,
+                    + pending.as_ref().map_or(0, |sealed| sealed.body.len()) as f64,
             );
-        let due = builder.as_ref().is_some_and(|b| {
+        let more =
+            (target.as_ref()).is_some_and(|target| gathering.next.milestone <= *target.milestone());
+        if let Some(due) = builder.take_if(|b| {
             b.len() >= config.target_bytes
                 || started.elapsed() >= config.max_age
-                || closing && next > target
-        });
-        if due {
-            match builder.take().unwrap().finish() {
-                Ok((order, bytes, range)) => pending = Some((order, bytes, range, builder_crc32c)),
+                || closing && !more
+        }) {
+            match due.finish() {
+                Ok(sealed) => pending = Some(sealed),
                 Err(error) => {
                     tracing::error!(%error, "BulkOrder encoding stopped");
                     return;
                 }
             }
         }
-        if let Some((order, bytes, range, base_crc)) = &pending {
+        if let Some(sealed) = &pending {
+            let order = sealed.index.order();
             match crate::observability::measured(
                 "publish",
                 operation,
-                publish(&bucket, &prefix, order, bytes, range.clone(), *base_crc),
+                create(&bucket, &prefix, sealed),
             )
             .await
             {
-                Ok(()) => {
-                    tracing::info!(lowest=%order.lowest, highest=%order.highest, bytes=bytes.len(), "BulkOrder published");
+                Ok(_) => {
+                    tracing::info!(lowest=%order.lowest, highest=%order.highest, bytes=sealed.body.len(), "BulkOrder published");
                     if let Ok(mut chain) = coverage.lock() {
-                        chain.push((order.lowest.clone(), order.highest.clone()));
+                        chain.push((order.lowest, order.highest));
                     }
                     metrics::gauge!("basinsync_last_success_timestamp_seconds", "operation"=>operation).set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
                     pending = None;
                 }
                 Err(error) => {
                     tracing::warn!(%error, "BulkOrder upload will retry");
-                    if closing || events.is_closed() {
+                    if closing || ended.is_closed() {
                         return;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -645,24 +732,16 @@ pub async fn run(
                 }
             }
         }
-        if next <= target {
+        if more {
             continue;
         }
         if closing {
             return;
         }
-        // The publisher drops `events` when it ends, though `targets` may outlive it.
         tokio::select! {
             changed = targets.changed() => closing = changed.is_err(),
-            event = events.recv() => match event {
-                Some(event) => {
-                    if event.milestone >= next && cached.len() < 2 {
-                        cached.insert(event.milestone, event.bytes);
-                    }
-                }
-                None => closing = true,
-            },
-            _ = tokio::time::sleep_until(started + config.max_age), if builder.is_some() => {},
+            _ = ended.recv() => closing = true,
+            _ = tokio::time::sleep_until(started + config.max_age), if gathering.builder.is_some() => {},
         }
     }
 }
@@ -709,13 +788,56 @@ mod tests {
             };
             assert_eq!(Index::decode(&bytes(&vector.message))?, index);
             let events = vec![0; *index.ends.last().unwrap()];
-            let (_, sealed, footer) = seal(index.clone(), events)?;
-            let frame = envbuf::before(&sealed, footer.end)?;
+            let mut body = Body::new(0);
+            body.push(events.clone().into(), &events);
+            let sealed = seal(index.clone(), body)?;
+            let bytes = sealed.body.read()?;
+            let frame = envbuf::before(&bytes, sealed.footer.end)?;
             assert_eq!(Index::decode(frame.content)?, index);
         }
         for Invalid { why, message } in vectors.invalid {
             assert!(Index::decode(&bytes(&message)).is_err(), "{why}");
         }
+        Ok(())
+    }
+
+    /// A worker keeps no file whose events it has gathered, once no snapshot does.
+    #[test]
+    fn gathering_lets_go_of_events() -> Result<()> {
+        let mut stager = timeline::State::default().into_stager();
+        let mut gathering = Gathering {
+            next: Next::genesis(),
+            builder: None,
+            latest: Spool::default(),
+            older: Spool::default(),
+        };
+        let mut starts = vec![];
+        for n in 0..8 {
+            let marker = event::Marker {
+                viewpoint: n.to_string(),
+                sha384: event::digest(&[n]),
+                blob: vec![n],
+                edges: Default::default(),
+                context: Default::default(),
+                verified: Default::default(),
+            };
+            let markers = [("f".into(), marker)].into();
+            let prepared = stager.prepare(vec![event::FlowCommand { markers }])?;
+            let snapshot = prepared.snapshot().context("no snapshot")?;
+            gathering.latest.follow(&snapshot.spool);
+            starts.push(gathering.next.coordinate.clone());
+            assert!(!gathering.gather(&snapshot.prefix, usize::MAX)?);
+            let held = |start| gathering.latest.has(start) || gathering.older.has(start);
+            assert!(!starts.iter().any(held), "events up to {n} are kept");
+        }
+        // They can still be uploaded.
+        let sealed = gathering.builder.context("no BulkOrder")?.finish()?;
+        assert_eq!(
+            decode(&sealed.body.read()?, &sealed.index.order())?
+                .ends
+                .len(),
+            8
+        );
         Ok(())
     }
 

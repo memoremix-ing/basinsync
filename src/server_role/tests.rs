@@ -156,14 +156,14 @@ impl Server {
         while self.held.try_recv().is_ok() {}
     }
     /// Stop as when told to.
-    async fn stop(&mut self) -> Result<()> {
+    pub(crate) async fn stop(&mut self) -> Result<()> {
         let process = self.process.take().context("not running")?;
         timeout(PATIENCE, process.running.drain()).await??;
         timeout(PATIENCE, process.presence.stop()).await?;
         process.runtime.shutdown_background();
         Ok(())
     }
-    fn leads(&self) -> bool {
+    pub(crate) fn leads(&self) -> bool {
         matches!(
             self.process().running.app.route.current().role,
             Role::Leading(_)
@@ -437,6 +437,7 @@ fn a_channel_ends_with_its_failed_leader() -> Result<()> {
             etag: "\"empty\"".into(),
             meta: vec![],
             writer: String::new(),
+            checked: false,
         };
         let key = timeline::key(Reservoir::Jet, &3u8.into())?;
         one.fake.store().objects.insert(key.clone(), nothing);
@@ -738,7 +739,16 @@ fn a_follower_never_trusts_a_broken_update() -> Result<()> {
         reach(&tracker.reached, 7u8.into());
         let arrived = published.wait_for(|p| *p.milestone() == 7u8.into());
         timeout(PATIENCE, arrived).await??;
-        assert!(tracker.finish().await?.flow_revision("g")?.is_some());
+        // A Flow asked for that it has not heard of.
+        commit(&bucket, "h").await?;
+        let (reply, found) = oneshot::channel();
+        let flows = ["h", "nowhere"].map(String::from).into();
+        tracker.lookups.send(Lookup { flows, reply }).await?;
+        let found = timeout(PATIENCE, found).await??;
+        let state = tracker.finish().await?;
+        assert!(state.flow_revision("g")?.is_some());
+        let revision = state.flow_revision("h")?.context("no Flow")?;
+        assert_eq!(found, BTreeMap::from([("h".into(), revision)]));
         Ok(())
     })
 }

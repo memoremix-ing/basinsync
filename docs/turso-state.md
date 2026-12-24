@@ -1,6 +1,7 @@
 [auth-protocol]: <auth-protocol.md>
 [basin-backup]: <basin-backup.md>
 [delta-event]: <glossary/delta-event.md>
+[flow-reads]: <flow-reads.md>
 [follower]: <glossary/follower.md>
 [leader]: <glossary/leader.md>
 [logical-frame]: <glossary/logical-frame.md>
@@ -106,7 +107,8 @@ one in memory, nor a whole image of one, however small it is.
 Replay an event by installing its pages in the files of the state before it, through a
 copy-on-write *VFS*[~][virtual-file-system]: its work grows with what the event changed,
 not with the database. Check the new version while the prior one can still be read, and
-go on from the prior one if the event is refused. A *follower*[~][follower] that starts to
+go on from the prior one if the event is refused. A database that no event carries, such as
+the index of *recent events*[~][flow-reads], goes forward and back with those that do. A *follower*[~][follower] that starts to
 *lead*[~][leader] writes to the files it has. Branch a database, when needed, by sharing
 its unchanged pages. Stream a *backup's*[~][basin-backup] images to and from files, and
 compute their checksums on the way.

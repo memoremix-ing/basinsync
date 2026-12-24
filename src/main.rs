@@ -36,6 +36,7 @@ mod fake_s3;
 mod server_auth;
 mod server_jet;
 mod server_pipeline;
+mod server_reads;
 mod server_relay;
 mod server_role;
 
@@ -676,6 +677,8 @@ struct Running {
     followers_stop: watch::Sender<bool>,
     #[cfg(test)]
     jet_memory: Option<basinsync_rsocket::memory::Memory>,
+    #[cfg(test)]
+    reads: Option<Arc<server_reads::Reads>>,
 }
 
 impl Running {
@@ -774,6 +777,8 @@ async fn start(
     let (jet, jet_desk) = jet.unzip();
     #[cfg(test)]
     let jet_memory = jet_desk.as_ref().map(|(_, desk)| desk.memory.clone());
+    #[cfg(test)]
+    let reads = jet_desk.as_ref().map(|(_, desk)| desk.reads.clone());
     let door = server_auth::Door::new(plan.gate, place, route.clone(), published.clone());
     let app = Arc::new(App {
         door,
@@ -810,6 +815,8 @@ async fn start(
         followers_stop,
         #[cfg(test)]
         jet_memory,
+        #[cfg(test)]
+        reads,
     })
 }
 

@@ -1,15 +1,18 @@
 //! The interactions end to end over real WebSockets.
+use anyhow::Context;
 use basinsync_rsocket::connection::{Connection, Event, Limits};
-use basinsync_rsocket::frame::Interaction;
+use basinsync_rsocket::frame::{Interaction, MAX_N};
 use basinsync_rsocket::memory::{Memory, SMALL};
 use basinsync_rsocket::socket::{RSocket, Receiver, Responder, Sender, connect as connect_over};
 use basinsync_rsocket::websocket::{self, Policy};
 use basinsync_rsocket::{Error, Failure, Payload, Setup, code};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
@@ -410,6 +413,7 @@ fn policy(memory: &Memory) -> Policy {
     Policy {
         limits: Limits::default(),
         memory: memory.clone(),
+        patience: Duration::from_secs(60),
         origins: ["https://app.example".into()].into(),
     }
 }
@@ -453,6 +457,86 @@ async fn a_full_server_stops_reading() -> Result {
         while memory.held() > 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        Ok(())
+    })
+    .await
+}
+
+/// Sends long payloads for as long as they are wanted, counting those it makes.
+#[derive(Clone, Default)]
+struct Spring(Arc<AtomicUsize>);
+impl Responder for Spring {
+    async fn request_stream(&self, _: Payload, output: &mut Sender) -> Result<(), Failure> {
+        while output.ready().await.is_ok() {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let _ = output.send(Payload::new(vec![0; SMALL])).await;
+        }
+        Ok(())
+    }
+}
+
+/// Payloads are made only for credit. A client that takes none of them in time loses
+/// its connection, and one that is only slow does not.
+#[tokio::test]
+async fn untaken_payloads_end_a_connection() -> Result {
+    within(async {
+        // So that the system itself holds little.
+        let small = || {
+            let socket = TcpSocket::new_v4()?;
+            socket.set_send_buffer_size(SMALL as u32)?;
+            socket.set_recv_buffer_size(SMALL as u32)?;
+            Ok::<_, std::io::Error>(socket)
+        };
+        let patience = Duration::from_millis(500);
+        let policy = Policy {
+            patience,
+            ..policy(&Memory::new(1 << 30, 1))
+        };
+        // How many payloads were made for each client, by how long it waits to read.
+        let serve = async |n: u32, pause: Option<Duration>| {
+            let mut connection = Connection::client(&Setup::default(), Limits::default())?;
+            connection.request(Interaction::Stream, n, &Payload::default(), false)?;
+            let socket = small()?;
+            socket.bind("127.0.0.1:0".parse()?)?;
+            let listener = socket.listen(1)?;
+            let address = listener.local_addr()?;
+            let stream = small()?.connect(address).await?;
+            let accepted = listener.accept().await?.0;
+            let spring = Spring::default();
+            let (app, policy) = (spring.clone(), policy.clone());
+            let mut served = tokio::spawn(async move {
+                websocket::serve_public(accepted, &policy, async |_, _| Ok(app)).await
+            });
+            let (mut socket, _) =
+                tokio_tungstenite::client_async(format!("ws://{address}"), stream).await?;
+            while let Some(frame) = connection.poll_frame() {
+                socket.send(Message::Binary(frame)).await?;
+            }
+            let began = Instant::now();
+            let ended = loop {
+                tokio::select! {
+                    ended = &mut served => break Some(ended?),
+                    () = tokio::time::sleep(pause.unwrap_or(patience * 8)) => {
+                        if pause.is_none() || began.elapsed() > patience * 4 {
+                            break None;
+                        }
+                        socket.next().await.context("closed")??;
+                    }
+                }
+            };
+            Ok::<_, anyhow::Error>((spring.0.load(Ordering::Relaxed), ended))
+        };
+        let (few, slow, stuck) = tokio::join!(
+            serve(3, None),
+            serve(MAX_N, Some(patience / 5)),
+            serve(MAX_N, None)
+        );
+        assert!(matches!(few?, (3, None)));
+        assert!(matches!(slow?, (_, None)));
+        let (made, ended) = stuck?;
+        assert!(made < 90, "made {made}");
+        let error = ended.context("the server waits")?.unwrap_err();
+        assert!(error.to_string().contains("took nothing"), "{error}");
         Ok(())
     })
     .await

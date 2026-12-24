@@ -6,7 +6,7 @@ pub const NESTED: u8 = 4;
 pub const MARGIN: u8 = 6;
 pub const PLATFORM_EXTENSION: u8 = 7;
 const ALIGNMENT_POWER: u8 = 3;
-const FRAME: usize = 8;
+pub(crate) const FRAME: usize = 8;
 
 fn alignment(descriptor: u8) -> Result<usize> {
     ensure!(
@@ -114,6 +114,16 @@ pub fn at(bytes: &[u8], start: usize) -> Result<Envelope<'_>> {
         format,
         content: &bytes[content_start..content_end],
     })
+}
+
+/// The length of the frame that has this header.
+pub(crate) fn length(header: &[u8]) -> Result<usize> {
+    ensure!(
+        header.len() == FRAME && &header[..3] == b"enV",
+        "invalid EnvBuf magic"
+    );
+    let length = u32::from_le_bytes(header[4..].try_into()?) as usize;
+    frame_length(length, alignment(header[3])?)
 }
 
 pub fn before(bytes: &[u8], end: usize) -> Result<Envelope<'_>> {

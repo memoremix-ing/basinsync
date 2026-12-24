@@ -279,6 +279,9 @@ impl Client {
             .map(|payload| Ok(flexbuffers::from_slice(&payload.data)?))
             .transpose()
     }
+    pub(crate) fn stream(&self, request: Vec<u8>, n: u32) -> Result<Receiver> {
+        Ok(self.socket.request_stream(Payload::new(request), n)?)
+    }
     pub(crate) async fn ask(&mut self, request: Vec<u8>) -> Result<Answer> {
         self.send(request).await?;
         self.answer().await?.context("channel ended")
@@ -723,6 +726,7 @@ fn archived(fake: &Fake, flow: &str) -> Result<Events> {
             break;
         }
         let (index, footer) = analogue::footer(&object.bytes)?;
+        assert!(object.checked, "no Content-MD5 for {key}");
         assert_eq!(
             (index.order(), &index.coordinate),
             (order, &coordinate.into())
@@ -753,7 +757,7 @@ fn appended(fake: &Fake, milestone: u64) -> Result<Option<Vec<(String, BigUint, 
     let event::Entry::Wal { deltas, .. } = event::decode_entry(&object.bytes)? else {
         bail!("not a journaled edit");
     };
-    let appends = deltas.iter().flat_map(Request::appends);
+    let appends = deltas.iter().flat_map(|(_, request)| request.appends());
     Ok(Some(
         appends
             .map(|(flow, at, events)| {
@@ -829,9 +833,9 @@ async fn check_index(bucket: &Bucket, fake: &Fake) -> Result<usize> {
     for planned in state.bulk_orders()? {
         let row = state.flow(&planned.flow)?.context("no Flow")?;
         let prefix = flow_orders::prefix(&planned.flow, &row.revision);
-        let key = planned
-            .order
-            .key(&prefix, planned.length, &planned.coordinate)?;
+        let manifest = &planned.manifest;
+        let order = manifest.order();
+        let key = order.key(&prefix, manifest.length(), &manifest.coordinate)?;
         let etag = found.remove(&key);
         if planned.etag.is_empty() {
             unfinished += 1;
@@ -844,7 +848,7 @@ async fn check_index(bucket: &Bucket, fake: &Fake) -> Result<usize> {
 }
 
 /// The Milestone that each backup covers, latest first.
-fn covered(fake: &Fake) -> Vec<u64> {
+pub(crate) fn covered(fake: &Fake) -> Vec<u64> {
     let prefix = Reservoir::Jet.epilogue();
     let store = fake.store();
     let backups = store.objects.iter().filter(|(k, _)| k.starts_with(&prefix));
@@ -1020,6 +1024,53 @@ fn backups_never_accept_another_bulk_order_as_their_own() -> Result<()> {
     })
 }
 
+/// The Jet's own BulkOrders are made of what its server has on disk.
+#[test]
+fn the_analogue_needs_no_event_from_s3() -> Result<()> {
+    with_servers(async |fake, mut one, _two| {
+        let archiving = analogue::Config {
+            target_bytes: 1,
+            max_age: Duration::from_millis(20),
+        };
+        one.start(Settings {
+            analogue: archiving,
+            ..settings()
+        })
+        .await?;
+        let mut client = one.client().await?;
+        for n in 0..3 {
+            let sent = request(&[("a", n, n, &[n + 1])]);
+            assert_eq!(client.ask(sent).await?.code(), "ok");
+        }
+        // The events that are archived, each Milestone's once.
+        let archived = || {
+            let mut found = BTreeMap::new();
+            for (key, object) in &fake.store().objects {
+                let Ok(order) = analogue::Order::from_key(&Reservoir::Jet.analogue(), key) else {
+                    continue;
+                };
+                assert!(object.checked, "no Content-MD5 for {key}");
+                let index = analogue::decode(&object.bytes, &order).unwrap();
+                for n in 0..index.ends.len() {
+                    let event = object.bytes[index.boundary(n)..index.ends[n]].to_vec();
+                    assert!(found.insert(&order.lowest + n, event).is_none());
+                }
+            }
+            found
+        };
+        until("BulkOrders", || archived().len() == 3).await?;
+        for (milestone, bytes) in archived() {
+            let key = timeline::key(Reservoir::Jet, &milestone)?;
+            let store = fake.store();
+            assert_eq!(event::trim_margins(&store.objects[&key].bytes)?, bytes);
+        }
+        let events = Reservoir::Jet.timeline();
+        let got = fake.store().got.clone();
+        assert!(!got.iter().any(|key| key.starts_with(&events)), "{got:?}");
+        Ok(())
+    })
+}
+
 /// Backups wait for every BulkOrder, though clients do not; what was planned keeps its
 /// place while later events arrive.
 #[test]
@@ -1050,6 +1101,10 @@ fn backups_wait_for_every_bulk_order() -> Result<()> {
         one.when(|_| Action::Serve);
         until("anchor", || anchors(&fake) > 0).await?;
         until("BulkOrders", || archived(&fake, "a").unwrap().len() == 4).await?;
+        // It had every event on disk.
+        let events = Reservoir::Jet.timeline();
+        let got = fake.store().got.clone();
+        assert!(!got.iter().any(|key| key.starts_with(&events)), "{got:?}");
         one.crash();
         check_readable(&fake, &all)?;
         check_index(&one.bucket, &fake).await?;

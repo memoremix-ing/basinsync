@@ -4,8 +4,8 @@
   "type": "module",
   "engines": { "node": ">=18" },
   "scripts": {
-    "test": "bun test tests/clients/*.test.ts",
-    "test:integration": "bun tests/clients/integration.ts && bun tests/clients/cancellation-integration.ts && bun tests/clients/analogue-integration.ts && bun tests/clients/bidirectional-integration.ts && bun tests/clients/crc32c-integration.ts && bun tests/clients/kernel-backup-integration.ts && bun tests/clients/kernel-promotion-integration.ts && bun tests/clients/observability-integration.ts && bun tests/clients/auth-integration.ts",
+    "test": "bun test tests/clients/*.test.ts rsocket/typescript/*.test.ts",
+    "test:integration": "bun tests/clients/integration.ts && bun tests/clients/cancellation-integration.ts && bun tests/clients/analogue-integration.ts && bun tests/clients/bidirectional-integration.ts && bun tests/clients/crc32c-integration.ts && bun tests/clients/kernel-backup-integration.ts && bun tests/clients/kernel-promotion-integration.ts && bun tests/clients/observability-integration.ts && bun tests/clients/auth-integration.ts && bun tests/clients/reads-integration.ts",
     "stress": "bun tests/clients/stress.ts",
     "check": "tsc --noEmit",
     "check:docs": "python3 docs/skills/basinsync-tutorial-dag/scripts/check_dag.py docs/diy .docs/diy && python3 docs/skills/basinsync-doc-lint/scripts/check_docs.py docs .docs",

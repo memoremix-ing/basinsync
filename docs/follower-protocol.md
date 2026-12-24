@@ -11,6 +11,7 @@
 [epilogue-protocol]: <epilogue-protocol.md>
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
+[flow-reads]: <flow-reads.md>
 [follower]: <glossary/follower.md>
 [iroh]: <glossary/iroh.md>
 [jet]: <glossary/jet.md>
@@ -218,7 +219,8 @@ API to *followers*[~][follower]. A *Basin*[~][basin] request takes one stream: a
 `channel`, then deltaflow tuples one way and a `replied` for each, in order,
 the other; after one `null`, the rest are `null` too. The *leader*[~][leader] treats
 them as its own clients', with the same limits, and the *follower*[~][follower]
-grants its clients only the credit it can hold.
+grants its clients only the credit it can hold. It answers *reads of
+Flows*[~][flow-reads] itself.
 
 A *follower*[~][follower] of the *Jet*[~][jet] whose *Basin*[~][basin] leads pushes
 *authintents*[~][authintent] over a stream of its own, which carries nothing else and

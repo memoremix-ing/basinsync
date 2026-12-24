@@ -8,5 +8,5 @@
     "types": ["bun"],
     "skipLibCheck": true
   },
-  "include": ["tests/clients/**/*.ts"]
+  "include": ["tests/clients/**/*.ts", "rsocket/typescript/**/*.ts", "rsocket/interop/typescript/**/*.ts"]
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run every RSocket client against every server: this crate, rsocket-java, and
-rsocket-go.
+rsocket-go, and the TypeScript client, which has no server.
 
 Usage: rsocket/interop/run.py [--all] [CLIENT-SERVER...]
 
@@ -105,6 +105,10 @@ def build_rust():
     return [next(path for path in found if path)]
 
 
+def build_typescript():
+    return ["bun", str(HERE / "typescript/peer.ts")]
+
+
 def outcomes(client, url):
     """Each case's outcome. Cases run in two processes at once to save time."""
     names = list(EXPECTED)
@@ -131,14 +135,15 @@ def main(args):
     verbose = "--all" in args
     chosen = [arg for arg in args if arg != "--all"]
     with ThreadPoolExecutor() as pool:
-        built = [pool.submit(build) for build in (build_rust, build_java, build_go)]
-        peers = dict(zip(("rust", "java", "go"), (b.result() for b in built)))
-    pairs = [f"{client}-{server}" for client in peers for server in peers]
+        built = [pool.submit(build) for build in (build_rust, build_java, build_go, build_typescript)]
+        peers = dict(zip(("rust", "java", "go", "typescript"), (b.result() for b in built)))
+    pairs = [f"{client}-{server}" for client in peers for server in ("rust", "java", "go")]
     if unknown := set(chosen) - set(pairs):
         sys.exit(f"unknown pairs {sorted(unknown)}; choose from {pairs}")
     servers, failures = {}, 0
     try:
-        for name, peer in peers.items():
+        for name in ("rust", "java", "go"):
+            peer = peers[name]
             servers[name] = subprocess.Popen([*peer, "serve", MTU], stdout=subprocess.PIPE,
                                              stderr=subprocess.DEVNULL, text=True)
         urls = {name: server.stdout.readline().strip() for name, server in servers.items()}

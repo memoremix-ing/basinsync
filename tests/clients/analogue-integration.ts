@@ -155,7 +155,7 @@ try{
   }
   passed("0zg4 bulk orders", "Rust/TS BulkOrder interoperability, overlapping and contained intervals, bounded recovery modes, exact images, range suffixes, corruption fallback, and nonblocking discovery");
 
-  // Hold an archive PUT while later foreground commits fill/drop the byte handoff.
+  // Commits go on while an archive PUT is held, and their events are archived from disk after it.
   {
     const b=await f.bucket(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let held=false,sources=0;
     const proxy=f.relay(async(request,next)=>{
@@ -167,7 +167,7 @@ try{
     const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"60000",BASINSYNC_BULK_TARGET_BYTES:"1"},proxy);
     assert.equal((await commit(app.url,"live",new Uint8Array([0]),0n)).status,201);await entered.promise;
     for(let n=1;n<8;n++)assert.equal((await commit(app.url,"live",new Uint8Array([n]),BigInt(n))).status,201);
-    release.resolve();await f.stop(app.process);assert(sources>0,"overflow catches up from durable Timeline");
+    release.resolve();await f.stop(app.process);assert.equal(sources,0,"a leader reads its own events from disk");
     const orders=(await committedObjects(f.s3,b,objectKeys.analogue));assert.equal(orders.length,8);
     for(const object of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const bytes=await response.Body!.transformToByteArray();const {index,events,range}=decodeBulkOrder(bytes);assert.equal(events.length,1);assert.equal(response.Metadata!["bulkmanifest-range"],`bytes=${range.start}-${range.end-1}`);assert.equal(fromKey(object.Key!).start,range.start);const original=await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(index.lowest)}));assert.deepEqual(events[0],trimMargins(await original.Body!.transformToByteArray()));}
     let puts=0;const observed=f.relay(async(request,next)=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.analogue}`))puts++;return next();});

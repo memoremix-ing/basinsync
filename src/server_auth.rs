@@ -18,6 +18,7 @@ use basinsync::{
     follower::Message as Tuple,
     json0,
 };
+use num_bigint::BigUint;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,7 +27,7 @@ use std::{
 use tokio::time::{Instant, timeout};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// How long an administrator waits for a change to take effect.
 const EFFECT: Duration = Duration::from_secs(10);
@@ -101,15 +102,22 @@ impl<W: Work> Door<W> {
         if key.is_none() {
             return Ok(false);
         }
+        self.caught_up().await?;
+        Ok(self.knows(key))
+    }
+    /// Wait until what is published here includes all that any server had published by
+    /// this call, and return its Milestone.
+    pub async fn caught_up(&self) -> Result<BigUint> {
         let arrived = Instant::now();
         timeout(LOOKUP, async {
             let mut looked = self.looked.lock().await;
+            // Whoever waits meanwhile shares the next look.
             if looked.is_none_or(|looked| looked < arrived) {
                 let began = Instant::now();
                 self.catch_up().await?;
                 *looked = Some(began);
             }
-            Ok(self.knows(key))
+            Ok(self.published.borrow().milestone().clone())
         })
         .await
         .context("no answer in time")?

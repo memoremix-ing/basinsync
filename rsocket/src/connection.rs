@@ -152,6 +152,8 @@ pub struct Connection {
     frames: VecDeque<(Bytes, usize)>,
     events: VecDeque<Event>,
     receiving: bool,
+    /// The size of the waiting frames.
+    waiting: usize,
     /// The size of the waiting frames that only answer the peer's.
     unread: usize,
 }
@@ -232,6 +234,7 @@ impl Connection {
             frames: VecDeque::new(),
             events: VecDeque::new(),
             receiving: false,
+            waiting: 0,
             unread: 0,
         })
     }
@@ -246,10 +249,14 @@ impl Connection {
     pub fn poll_frame(&mut self) -> Option<Bytes> {
         let (frame, unread) = self.frames.pop_front()?;
         self.unread -= unread;
+        self.waiting -= frame.len();
         Some(frame)
     }
     pub fn frames_waiting(&self) -> usize {
         self.frames.len()
+    }
+    pub fn bytes_waiting(&self) -> usize {
+        self.waiting
     }
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
@@ -270,6 +277,7 @@ impl Connection {
             0
         };
         self.unread += unread;
+        self.waiting += frame.len();
         self.frames.push_back((frame, unread));
         Ok(())
     }

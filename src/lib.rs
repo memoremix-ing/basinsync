@@ -9,8 +9,10 @@ pub mod epilogue;
 pub mod event;
 #[cfg(test)]
 mod fake_s3;
+mod feeds;
 pub mod flexbuffer;
 pub mod flow_orders;
+pub mod flow_reads;
 pub mod follower;
 pub mod heap;
 pub mod json0;
@@ -22,6 +24,7 @@ pub mod recovery;
 mod recovery_cache;
 pub mod reservoir;
 pub mod sequence;
+pub mod spool;
 pub mod timeline;
 
 pub mod analogue;

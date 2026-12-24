@@ -53,6 +53,8 @@ Ignore a later SETUP; answer a later RESUME with `CONNECTION_ERROR`.
   limit with `REJECTED`; a later payload past the second loses its stream.
 - Credit counts payloads, not bytes. A server that its clients could fill stops
   reading from them instead, and takes no silence of theirs as an end meanwhile.
+  It makes a payload only once there is credit for it, and closes a connection
+  whose client takes none of what waits for it for some time.
 
 ## Ending streams
 

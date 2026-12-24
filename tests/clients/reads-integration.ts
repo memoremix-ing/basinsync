@@ -1,0 +1,105 @@
+// Reads of Flows by a client that browsers can use, with links to a real S3 server.
+import assert from "node:assert/strict";
+import {PutObjectCommand} from "@aws-sdk/client-s3";
+import {RSocket,type Payload} from "../../rsocket/typescript/socket";
+import {eventually,fixture,freePort,within} from "./analogue-fixture";
+import {commit,form} from "./client";
+import {all,concat,nestedMessage,wrap,NESTED} from "./envbuf";
+import {encode,toObject} from "./flexbuffer";
+import {decode as unlex,encode as lex} from "./lexidecimal";
+import {report,scenario} from "./scenarios";
+
+const tag="0zgb",ADMIN="an administrator known to nobody else";
+type Link={url:string;headers:Record<string,string>};
+type Observed={timelines:{jet:{milestone:string}}};
+type Reply=Observed&{error:{code:string}|null;after:string;updates:Uint8Array[];events:Uint8Array|null;link:Link|null;latest:{milestone:string;update:Uint8Array}|null};
+type Range={flow:string;after?:number;through?:number|null;tail?:boolean};
+const tuple=(command:string,query:unknown):Payload=>({metadata:null,data:encode([Symbol.species,"sync.memoremix.com",`sts/0/databasin/${command}`,query])});
+const text=new TextEncoder(),none=async function*():AsyncGenerator<Payload>{};
+
+async function connect(url:string,key?:string):Promise<RSocket>{
+  const metadata=key===undefined?null:new Uint8Array([0x81,...text.encode(key)]);
+  return RSocket.connect(url,{setup:{metadataMime:"message/x.rsocket.authentication.v0",payload:{metadata,data:new Uint8Array()}}});
+}
+/** The payloads of one stream, asked for one at a time. */
+async function* stream(socket:RSocket,request:Payload):AsyncGenerator<Reply,undefined>{
+  for await(const {data} of socket.requestStream(request,1))yield toObject<Reply>(data);
+}
+const readflow=({flow,after=0,through=null,tail=false}:Range)=>tuple("readflow",{flow,after:lex(BigInt(after)),through:through===null?null:lex(BigInt(through)),tail});
+const get=(link:Link,headers=link.headers)=>fetch(link.url,{headers});
+/** The events of a payload, each as its number, wherever they are. */
+async function events(reply:Reply):Promise<number[]>{
+  let feed=reply.events??new Uint8Array();
+  if(reply.link){
+    const response=await get(reply.link);assert.equal(response.status,206,await response.clone().text());
+    feed=new Uint8Array(await response.arrayBuffer());
+  }
+  const found=all(feed).map(frame=>nestedMessage(feed.slice(frame.start,frame.end)));
+  assert.deepEqual(reply.updates.map(id=>Buffer.from(id).toString()),found.map(content=>`u${content[8]}`));
+  return found.map(content=>content[8]!);
+}
+/** Append events numbered from `from` to `to`, in one request. */
+async function append(socket:RSocket,flow:string,from:number,to:number,size=1000):Promise<void>{
+  const numbers=Array.from({length:to-from+1},(_,i)=>from+i),id=(n:number)=>text.encode(n===0?"":`u${n}`);
+  const feed=concat(numbers.map(n=>wrap(wrap(new Uint8Array(size).fill(n)),NESTED)));
+  const deltas={[flow]:{milestone:lex(BigInt(from-1)),updates:[from-1,...numbers].map(id),events:feed}};
+  const [answer]=await Array.fromAsync(socket.requestChannel(tuple("deltaflow",{deltas}),none()));
+  assert.equal(toObject<Reply>(answer!.data).error,null);
+}
+const upTo=(from:number,to:number)=>Array.from({length:to-from},(_,i)=>from+i+1);
+
+const f=await fixture("reads");
+async function served(environment:Record<string,string>={}){
+  const bucket=await f.bucket(),address=`127.0.0.1:${await freePort()}`;
+  const app=await f.server(bucket,{BASINSYNC_JET_LISTEN:address,BASINSYNC_BACKUP_INTERVAL_MS:"50",BASINSYNC_BULK_TARGET_BYTES:"3000",...environment});
+  return {...app,bucket,jet:`ws://${address}`};
+}
+try{
+  await scenario(tag,"ranges come from links and feeds alike",async()=>{
+    const app=await served();
+    assert.equal((await commit(app.url,"flow",new Uint8Array(),0n)).status,201);
+    const socket=await connect(app.jet),first=async(range:Range)=>(await stream(socket,readflow(range)).next()).value as Reply;
+    for(const from of [1,5,9])await append(socket,"flow",from,from+3);
+    const {link}=await eventually(()=>first({flow:"flow",after:1,through:2}),reply=>reply.link!==null);assert(link);
+    let links=0;
+    for(const [after,through] of [[0,null],[1,2],[2,11],[7,null],[12,null],[3,3]] as const){
+      const got:number[]=[];
+      for await(const reply of stream(socket,readflow({flow:"flow",after,through}))){
+        assert.deepEqual([reply.error,Number(unlex(reply.after))],[null,after+got.length]);
+        assert.equal(Number(unlex(reply.latest!.milestone)),12);
+        got.push(...await events(reply));links+=Number(reply.link!==null);
+      }
+      assert.deepEqual(got,upTo(after,through??12));
+    }
+    assert(links>0);
+    // The signature is for these headers alone, and for the object as it was.
+    const {Range:_,...whole}=link.headers;
+    for(const headers of [whole,{...link.headers,Range:"bytes=0-"},{...link.headers,"If-Match":"\"other\""}])assert.equal((await get(link,headers)).status,403);
+    const Key=decodeURIComponent(new URL(link.url).pathname).slice(app.bucket.length+2);
+    await f.s3.send(new PutObjectCommand({Bucket:app.bucket,Key,Body:new Uint8Array(4000)}));
+    assert.equal((await get(link)).status,412);
+    for(const [range,code] of [[{flow:"nowhere"},"flow_not_found"],[{flow:"flow",after:13},"conflict"],[{flow:"Flow"},"malformed"]] as const)
+      assert.equal((await first(range)).error?.code,code);
+    socket.close();await f.stop(app.process);
+  });
+  await scenario(tag,"a tail has each event once, until its grant goes",async()=>{
+    const app=await served({BASINSYNC_ADMIN_KEY:ADMIN}),headers={authorization:`Bearer ${ADMIN}`};
+    assert.equal((await fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("flow",new Uint8Array(),0n),headers})).status,201);
+    const keys=async(method:string,path:string,body:unknown)=>{const response=await fetch(`${app.url}/api/v0/keys${path}`,{method,headers,body:JSON.stringify(body)});assert(response.ok);return await response.json() as {key:{id:string};secret:string};};
+    const {key,secret}=await keys("POST","",{name:"a reader",grants:[{relation:"reader",object:"flow:flow"}]});
+    const writer=await connect(app.jet,ADMIN),reader=await connect(app.jet,secret);
+    const tail=stream(reader,readflow({flow:"flow",tail:true})),got:number[]=[];
+    assert.deepEqual((await tail.next()).value!.updates,[],"it says at once that there is nothing");
+    for(let from=1;from<=30;from+=3){
+      await append(writer,"flow",from,from+2,from===16?500_000:1000);
+      while(got.length<from+2)got.push(...await events((await within(tail.next(),"an event",15000)).value!));
+    }
+    assert.deepEqual(got,upTo(0,30));
+    const last=tail.next();
+    await keys("PATCH",`/${key.id.replace(/^00/,"0")}`,{grants:[]});
+    assert.equal((await within(last,"the refusal",15000)).value!.error?.code,"forbidden");
+    assert.equal((await tail.next()).done,true);
+    writer.close();reader.close();await f.stop(app.process);
+  });
+}finally{await f.close();}
+if(!report())process.exitCode=1;

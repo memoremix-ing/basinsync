@@ -44,7 +44,9 @@ async fn main() -> Result<()> {
             let mut bytes = vec![];
             std::io::stdin().read_to_end(&mut bytes)?;
             let mut next: num_bigint::BigUint = args.get(2).context("missing lowest")?.parse()?;
-            let mut builder = analogue::Builder::new(next.clone())?;
+            let first = &bytes[..basinsync::envbuf::at(&bytes, 0)?.end];
+            let coordinate = basinsync::event::coordinate(first)?.unwrap_or_default();
+            let mut builder = analogue::Builder::new(next.clone(), coordinate, 0)?;
             for event in basinsync::envbuf::all(&bytes)?
                 .into_iter()
                 .filter(|event| event.format != basinsync::envbuf::MARGIN)
@@ -52,8 +54,7 @@ async fn main() -> Result<()> {
                 builder.append(&next, &bytes[event.start..event.end])?;
                 next += 1u8;
             }
-            let (_, bytes, _) = builder.finish()?;
-            std::io::stdout().write_all(&bytes)?;
+            std::io::stdout().write_all(&builder.finish()?.body.read()?)?;
         }
         Some("--recover") => {
             let credentials = Credentials::new(

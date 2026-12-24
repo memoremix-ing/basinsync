@@ -2,8 +2,7 @@
 //! then back it up.
 use crate::object_read::Retrying;
 use crate::{
-    epilogue, event,
-    flow_orders::Archive,
+    epilogue, event, flow_orders,
     lexidecimal::Viewpoint,
     reservoir::{Reservoir, Site},
     timeline::{self, Snapshot},
@@ -14,14 +13,8 @@ use num_bigint::BigUint;
 use std::time::Duration;
 use tokio::sync::watch;
 
-/// Copy every Flow marker, and archive every event, through this immutable, durable
-/// snapshot.
-async fn replicate_flows(
-    bucket: &Site,
-    snapshot: &Snapshot,
-    queue: &tokio::sync::mpsc::Sender<crate::kernel::Request>,
-    order_bytes: usize,
-) -> Result<()> {
+/// Copy every Flow marker through this immutable, durable snapshot of the Basin.
+async fn replicate_flows(bucket: &Site, snapshot: &Snapshot) -> Result<()> {
     let previous = epilogue::latest_checkpoint(bucket).await?;
     let mut milestone = previous
         .as_ref()
@@ -30,10 +23,6 @@ async fn replicate_flows(
         return Ok(());
     }
     let conn = snapshot.view.connect()?;
-    let mut archive = match bucket.reservoir {
-        Reservoir::Basin => None,
-        Reservoir::Jet => Some(Archive::new(bucket, snapshot, queue, order_bytes)?),
-    };
     let mut parent = previous.as_ref().map(|cp| cp.digest.clone());
     while milestone < *snapshot.prefix.milestone() {
         let next = &milestone + 1u8;
@@ -50,18 +39,10 @@ async fn replicate_flows(
             event::Entry::Legacy(command) => vec![event::FlowCommand {
                 markers: command.markers,
             }],
-            event::Entry::Wal {
-                commands,
-                edit,
-                deltas,
-                ..
-            } => {
+            event::Entry::Wal { commands, edit, .. } => {
                 edit.validate_version()?;
                 edit.physical
                     .validate_binding(&milestone, parent.as_deref())?;
-                if let Some(archive) = &mut archive {
-                    archive.push(deltas).await?;
-                }
                 commands
             }
         };
@@ -96,10 +77,7 @@ async fn replicate_flows(
         parent.as_deref() == snapshot.prefix.digest(),
         "backup prefix disagrees with Timeline"
     );
-    match archive {
-        Some(archive) => archive.finish().await,
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 pub(crate) async fn internal(
@@ -216,7 +194,10 @@ async fn backup_graph(
     if thresholds.is_some_and(|t| !t.due(previous.as_ref(), snapshot)) {
         return Ok(());
     }
-    replicate_flows(bucket, snapshot, queue, order_bytes).await?;
+    match bucket.reservoir {
+        Reservoir::Basin => replicate_flows(bucket, snapshot).await?,
+        Reservoir::Jet => flow_orders::archive(bucket, snapshot, queue, order_bytes).await?,
+    }
     let auth = snapshot.auth_view.clone();
     let views = [
         (turso::ID, snapshot.view.clone()),

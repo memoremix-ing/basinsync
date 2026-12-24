@@ -32,8 +32,9 @@ impl<T> Transport for T where
 {
 }
 
-/// Frames waiting to be written before payloads are held back.
+/// Frames, and bytes of them, waiting to be written before payloads are held back.
 const PAYLOADS_WAITING: usize = 64;
+const BYTES_WAITING: usize = 256 << 10;
 /// How long to wait for the peer's side of the closing handshake.
 const CLOSING: Duration = Duration::from_secs(1);
 
@@ -382,6 +383,14 @@ impl Sender {
         Ok(())
     }
 
+    /// Wait until the peer will accept a payload, so as to make it only then. Fails
+    /// with [`Error::Canceled`] once the peer wants no more.
+    pub async fn ready(&self) -> Result<(), Error> {
+        // Dropping the permit gives it back.
+        let ready = self.credit.acquire().await;
+        ready.map(drop).map_err(|_| Error::Canceled)
+    }
+
     /// Payloads the peer will accept now.
     pub fn credit(&self) -> usize {
         self.credit.available_permits()
@@ -617,6 +626,7 @@ impl<T: Transport, R: Responder> Driver<T, R> {
         };
         let waiting = self.connection.frames_waiting();
         let writing = waiting > 0 || self.unflushed;
+        let room = waiting < PAYLOADS_WAITING && self.connection.bytes_waiting() < BYTES_WAITING;
         let (connection, sink, unflushed) =
             (&mut self.connection, &mut self.sink, &mut self.unflushed);
         let read = async {
@@ -634,7 +644,7 @@ impl<T: Transport, R: Responder> Driver<T, R> {
             result = poll_fn(|cx| write(connection, sink, unflushed, cx)), if writing => Woke::Wrote(result),
             message = read, if !deciding => Woke::Read(message),
             Some(command) = self.control.recv() => Woke::Command(command),
-            Some(command) = self.payloads.recv(), if waiting < PAYLOADS_WAITING => Woke::Payload(command),
+            Some(command) = self.payloads.recv(), if room => Woke::Payload(command),
             () = due(self.beat.map(|(_, at)| at)) => Woke::Beat,
             () = due(deadline.map(|lifetime| self.heard + lifetime)) => Woke::Expired,
         }

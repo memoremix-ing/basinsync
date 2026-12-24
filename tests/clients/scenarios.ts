@@ -16,8 +16,8 @@ const stray = (kind: string) => (reason: unknown) => {
   console.log(`STRAY [${current}] ${kind}: ${text.split("\n")[0]}`);
   for (const line of [...text.split("\n").slice(1, 12), ...(where ? [where.trim()] : [])]) console.log(`  ${line}`);
   // Outside any scenario (suites that only report progress markers), a stray
-  // means the suite itself broke; without this it could still exit 0.
-  if (current === "(setup)" && outcomes.length === 0) process.exitCode = 1;
+  // means the suite itself broke, even if parts of it had passed.
+  if (current === "(setup)") process.exitCode = 1;
 };
 process.on("unhandledRejection", stray("unhandled rejection"));
 process.on("uncaughtException", stray("uncaught exception"));

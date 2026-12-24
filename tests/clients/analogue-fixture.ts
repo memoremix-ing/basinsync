@@ -26,7 +26,7 @@ export async function eventually<T>(call:()=>Promise<T>,accept:(value:T)=>boolea
   while(Date.now()<end){try{const value=await call();if(accept(value))return value;}catch(e){error=e;}await Bun.sleep(10);}
   throw new Error(`deadline exceeded: ${error??"condition not met"}`);
 }
-async function freePort(){const server=createServer();await new Promise<void>((yes,no)=>{server.once("error",no);server.listen(0,"127.0.0.1",yes);});const address=server.address();assert(address&&typeof address!=="string");await new Promise<void>(yes=>server.close(()=>yes()));return address.port;}
+export async function freePort(){const server=createServer();await new Promise<void>((yes,no)=>{server.once("error",no);server.listen(0,"127.0.0.1",yes);});const address=server.address();assert(address&&typeof address!=="string");await new Promise<void>(yes=>server.close(()=>yes()));return address.port;}
 
 export async function fixture(label="analogue"){
   const root=resolve(import.meta.dir,"../..");mkdirSync(`${root}/.local`,{recursive:true});

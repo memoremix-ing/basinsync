@@ -13,6 +13,7 @@
 [diy/0zg8/261223-jet-deltaflow]: <diy/0zg8/261223-jet-deltaflow/README.md>
 [diy/0zg9/261223-iroh-followers]: <diy/0zg9/261223-iroh-followers/README.md>
 [diy/0zga/261223-api-keys]: <diy/0zga/261223-api-keys/README.md>
+[diy/0zgb/261223-flow-reads]: <diy/0zgb/261223-flow-reads/README.md>
 [flow]: <glossary/flow.md>
 [follower]: <glossary/follower.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -66,6 +67,8 @@ Keep servers that lose a race serving as *followers*[~][follower] with
 *iroh followers*[~][diy/0zg9/261223-iroh-followers].
 
 Say who may do what with *API keys*[~][diy/0zga/261223-api-keys].
+Serve ranges and tails of *Flows*[~][flow] with
+*Flow reads*[~][diy/0zgb/261223-flow-reads].
 
 Audit storage layouts in the *object-key reference*[~][object-keys], and stored
 messages against the *message schemas*[~][message-schemas].

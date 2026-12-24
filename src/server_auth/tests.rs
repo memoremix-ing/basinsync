@@ -20,7 +20,7 @@ use tower::ServiceExt;
 const ADMIN: &str = "the first administrator of these";
 type Answered = Result<(u16, Value)>;
 
-async fn api(server: &Server, method: &str, path: &str, body: Value) -> Answered {
+pub(crate) async fn api(server: &Server, method: &str, path: &str, body: Value) -> Answered {
     let target = format!("/api/v0/keys{path}");
     let kind = "application/json";
     server
@@ -28,7 +28,7 @@ async fn api(server: &Server, method: &str, path: &str, body: Value) -> Answered
         .await?
 }
 /// Make a key as the administrator, and return its path and itself.
-async fn create(server: &Server, grants: Value) -> Result<(String, String)> {
+pub(crate) async fn create(server: &Server, grants: Value) -> Result<(String, String)> {
     let fields = json!({ "name": "a key", "grants": grants });
     let (status, body) = api(server, "POST", "", fields).await?;
     anyhow::ensure!(status == 201, "{status} {body}");
@@ -40,7 +40,7 @@ async fn create(server: &Server, grants: Value) -> Result<(String, String)> {
     let secret = body["secret"].as_str().context("no secret")?;
     Ok((format!("/{id}"), secret.into()))
 }
-fn grants(grants: &[(&str, &str)]) -> Value {
+pub(crate) fn grants(grants: &[(&str, &str)]) -> Value {
     let grants = grants.iter();
     let grants = grants.map(|(relation, object)| json!({ "relation": relation, "object": object }));
     grants.collect()
@@ -49,7 +49,7 @@ fn grants(grants: &[(&str, &str)]) -> Value {
 fn probe(flow: &str) -> Vec<u8> {
     request(&[(flow, 99, 99, &[100])])
 }
-fn administered(servers: &mut [&mut Server]) {
+pub(crate) fn administered(servers: &mut [&mut Server]) {
     for server in servers {
         server.admin = Some(ADMIN);
         server.key = Some(ADMIN.into());

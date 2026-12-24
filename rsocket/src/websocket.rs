@@ -50,6 +50,8 @@ pub struct Policy {
     pub limits: Limits,
     /// Bounds what the connections that share it hold.
     pub memory: Memory,
+    /// How long a client may take none of what waits for it.
+    pub patience: std::time::Duration,
     /// Origins whose pages may connect. Browsers always name the page's, and
     /// other clients normally none, which is allowed.
     pub origins: std::sync::Arc<[String]>,
@@ -71,7 +73,7 @@ where
     F: Future<Output = Result<R, Failure>> + Send,
 {
     let meter = Meter::new(policy.memory.clone());
-    let stream = Metered::new(stream, meter.clone());
+    let stream = Metered::new(stream, meter.clone(), policy.patience);
     // The size of tungstenite's error is not ours to choose.
     #[allow(clippy::result_large_err)]
     let admit = |request: &Request, response: Response| match policy.admits(request) {

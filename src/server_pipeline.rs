@@ -332,7 +332,8 @@ impl Drop for Stop {
 /// Who hears of each publication.
 struct Outlets {
     backups: watch::Sender<Option<timeline::Snapshot>>,
-    orders: Option<mpsc::Sender<basinsync::analogue::DurableEvent>>,
+    /// Dropped when there will be no more.
+    _publishing: mpsc::Sender<()>,
     updates: broadcast::Sender<Update>,
 }
 
@@ -346,8 +347,8 @@ async fn publish<R: Answer>(
 ) -> Result<()> {
     let Outlets {
         backups,
-        orders,
         updates,
+        _publishing,
     } = outlets;
     let mut prefix = published.borrow().clone();
     let result = async {
@@ -379,9 +380,6 @@ async fn publish<R: Answer>(
                             Ok((next, bytes)) => {
                                 if bucket.identity.is_some() {
                                     update = Some(Update { milestone: next.milestone().clone(), event: bytes.as_slice().into() });
-                                }
-                                if let Some(orders) = &orders {
-                                    let _ = orders.try_send(basinsync::analogue::DurableEvent { milestone: next.milestone().clone(), bytes });
                                 }
                                 next
                             },
@@ -1281,20 +1279,20 @@ impl<W: Work> Worker<W> {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         self.state.open_writers()?;
-        let (orders, events) = mpsc::channel(2);
+        let (publishing, ended) = mpsc::channel(1);
         let analogue_enabled = !self.settings.analogue.max_age.is_zero();
         let coverage = basinsync::analogue::Coverage::default();
+        let targets = self.snapshots;
+        targets.send_replace(self.state.snapshot()?);
         let analogue_job = analogue_enabled.then(|| {
             tokio::spawn(basinsync::analogue::run(
                 self.bucket.clone(),
-                published.subscribe(),
+                targets.subscribe(),
                 self.settings.analogue.clone(),
-                events,
+                ended,
                 coverage.clone(),
             ))
         });
-        let targets = self.snapshots;
-        targets.send_replace(self.state.snapshot()?);
         let snapshots = targets.subscribe();
         let (kernel_queue, mut kernel_requests) = mpsc::channel::<basinsync::kernel::Request>(2);
         let maintenance = self.maintenance.clone();
@@ -1371,8 +1369,8 @@ impl<W: Work> Worker<W> {
             halted.clone(),
             Outlets {
                 backups: targets,
-                orders: analogue_enabled.then_some(orders),
                 updates: self.updates,
+                _publishing: publishing,
             },
         ));
         let coordination_queue = self.maintenance.clone();

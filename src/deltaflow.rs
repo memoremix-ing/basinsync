@@ -20,7 +20,7 @@ const SCHEMA: &str = "CREATE TABLE jet (id INTEGER PRIMARY KEY CHECK (id = 1), m
 pub fn schema() -> String {
     format!("{SCHEMA} {}", crate::flow_orders::SCHEMA)
 }
-const MAX_UPDATE_ID: usize = 64;
+pub(crate) const MAX_UPDATE_ID: usize = 64;
 /// The nested, eight-byte-aligned EnvBuf that each event must be.
 const EVENT_DESCRIPTOR: u8 = envbuf::NESTED << 5 | 3;
 
@@ -49,6 +49,8 @@ pub struct Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event<'a> {
     pub update: &'a [u8],
+    /// Where the request has it.
+    pub start: usize,
     pub bytes: &'a [u8],
 }
 
@@ -188,6 +190,7 @@ impl Request {
         self.deltas.iter().map(|(flow, delta)| {
             let events = delta.events.iter().map(|(update, range)| Event {
                 update,
+                start: range.start,
                 bytes: &self.bytes[range.clone()],
             });
             (flow, &delta.at, events)
@@ -670,7 +673,7 @@ mod tests {
                 }
                 let prepared = producer.prepare_deltaflow(&draft).unwrap();
                 let event::Entry::Wal { deltas, .. } = event::decode_entry(prepared.bytes()).unwrap() else { panic!("not a journaled edit") };
-                prop_assert_eq!(deltas.iter().map(Request::bytes).collect::<Vec<_>>(), journaled);
+                prop_assert_eq!(deltas.iter().map(|(_, request)| request.bytes()).collect::<Vec<_>>(), journaled);
                 follower.apply_entry(prepared.milestone().clone(), prepared.bytes()).unwrap();
                 prop_assert_eq!(follower.prefix(), producer.prefix());
                 let conn = follower.snapshot().unwrap().unwrap().view.connect().unwrap();

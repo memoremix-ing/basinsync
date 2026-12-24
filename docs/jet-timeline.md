@@ -15,6 +15,7 @@
 [etag]: <glossary/etag.md>
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
+[flow-reads]: <flow-reads.md>
 [follower-protocol]: <follower-protocol.md>
 [jet]: <glossary/jet.md>
 [kernelspace]: <glossary/kernelspace.md>
@@ -197,6 +198,7 @@ CREATE TABLE bulk_orders (
   bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0),
   base_crc32c TEXT NOT NULL,
   crc32c TEXT NOT NULL,
+  manifest BLOB NOT NULL,
   etag TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (flow, lowest)
 );
@@ -210,8 +212,10 @@ INSERT INTO jet VALUES (1, '0');
 *CRC32C*[~][crc32c]. A `bulk_orders` row has what its *object key*[~][object-keys]
 and metadata need: `lowest` and the exclusive `highest` as positive
 *Lexidecimal*[~][lexidecimal], and the decimal `coordinate` and the *CRC32C*[~][crc32c]
-at its start and exclusive end. An empty `etag` means that its object may not exist
-yet. Capture *state edits*[~][turso-state] as the *Basin*[~][basin] does.
+at its start and exclusive end. `manifest` is its *BulkManifest*[~][bulk-manifest], for
+*readers*[~][flow-reads]. An empty `etag`
+means that its object may not exist yet. Capture *state edits*[~][turso-state] as the
+*Basin*[~][basin] does.
 
 ## Backup
 
@@ -226,9 +230,13 @@ before they are uploaded:
    *BulkOrder*[~][bulk-order] to come. A *Flow's*[~][flow] first starts at
    *Milestone*[~][milestone] one, and each later one exactly where the previous row
    ends; none passes the *Flow's*[~][flow] *published*[~][publication]
-   *Milestone*[~][milestone]. Start another at `BASINSYNC_BULK_TARGET_BYTES`.
+   *Milestone*[~][milestone]. Start another at `BASINSYNC_BULK_TARGET_BYTES`, or at 8,192
+   events, so that no `manifest` grows large.
 2. Once the event whose `ingestturso` has those rows is *published*[~][publication],
    upload them, in any order, with *conditional creation*[~][conditional-write].
+   Take their events from *disk*[~][flow-reads], not from S3, and stream them from there
+   with a `Content-MD5` made while planning, so that neither a backup's size nor a
+   *Flow's*[~][flow] takes memory.
    An object already there must hold the same events, *update ids*[~][update-id], and
    *CRC32C*[~][crc32c].
 3. Record each object's *ETag*[~][etag] in its row.
@@ -247,7 +255,8 @@ Give each of these *BulkManifests*[~][bulk-manifest] the `updates` field.
 
 ## Reading a Flow
 
-A reader needs no server, nor any object but these:
+A *Jet*[~][jet] *serves ranges and tails*[~][flow-reads]. A reader of the bucket needs no
+server, nor any object but these:
 
 1. Take `M` from the metadata of the *Jet's*[~][jet] latest
    *recovery anchor*[~][recovery-anchor], or zero if it has none.

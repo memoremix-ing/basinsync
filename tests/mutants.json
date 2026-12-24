@@ -215,17 +215,17 @@
   },
   {
     "name": "jet: commitkernel does not wait for BulkOrders",
-    "edits": [["src/backup.rs", "Some(archive) => archive.finish().await,", "Some(archive) => {\n            drop(archive);\n            Ok(())\n        }"]],
+    "edits": [["src/backup.rs", "Reservoir::Jet => flow_orders::archive(bucket, snapshot, queue, order_bytes).await?,", "Reservoir::Jet => drop(flow_orders::archive(bucket, snapshot, queue, order_bytes)),"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
   },
   {
     "name": "jet: BulkOrders are uploaded before their plan is published",
-    "edits": [["src/flow_orders.rs", "            publish(self.queue, Change::Plan(rows)).await?;\n            self.upload(orders).await?;", "            let plan = publish(self.queue, Change::Plan(rows));\n            let (planned, uploaded) = tokio::join!(plan, self.upload(orders));\n            planned.and(uploaded)?;"]],
+    "edits": [["src/flow_orders.rs", "        publish(queue, Change::Plan(rows)).await?;\n        upload(bucket, queue, ready).await?;", "        let plan = publish(queue, Change::Plan(rows));\n        let (planned, uploaded) = tokio::join!(plan, upload(bucket, queue, ready));\n        planned.and(uploaded)?;"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
   },
   {
     "name": "jet: a later backup forgets planned BulkOrders",
-    "edits": [["src/flow_orders.rs", "self.unfinished.remove(name).unwrap_or_default(),", "self.unfinished.remove(name).map(|_| VecDeque::new()).unwrap_or_default(),"]],
+    "edits": [["src/flow_orders.rs", "    while !old.is_empty() {\n", "    while !old.is_empty() && flows.is_empty() {\n"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_wait_for_every_bulk_order"]
   },
   {
@@ -235,27 +235,27 @@
   },
   {
     "name": "jet: a BulkOrder may start at another coordinate",
-    "edits": [["src/flow_orders.rs", "                && self.coordinate == last.coordinate\n", ""]],
+    "edits": [["src/flow_orders.rs", "                && manifest.coordinate == last.coordinate\n", ""]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
     "name": "jet: BulkOrders may pass a Flow's last event",
-    "edits": [["src/flow_orders.rs", "self.order.highest <= &row.at.milestone + 1u8,", "true,"]],
+    "edits": [["src/flow_orders.rs", "self.end().milestone <= row.at.milestone,", "row.at.milestone >= BigUint::ZERO,"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
     "name": "jet: an existing BulkOrder's events are not checked",
-    "edits": [["src/flow_orders.rs", "            && existing.as_slice()[..range.start] == bytes[..footer.start]\n", "            && range.start == footer.start\n"]],
+    "edits": [["src/analogue.rs", "            && md5::compute(&existing.as_slice()[..footer.start]).0 == sealed.md5\n", "            && footer.start == sealed.footer.start\n"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_never_accept_another_bulk_order_as_their_own"]
   },
   {
     "name": "jet: the index keeps other ETags",
-    "edits": [["src/flow_orders.rs", "Ok::<_, anyhow::Error>((flow, lowest, etag))", "Ok::<_, anyhow::Error>((flow, lowest, format!(\"other {etag}\")))"]],
+    "edits": [["src/flow_orders.rs", "Ok((flow, lowest, etag))", "Ok((flow, lowest, format!(\"other {etag}\")))"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
   },
   {
     "name": "jet: BulkOrders carry no update ids",
-    "edits": [["src/flow_orders.rs", "        updates: body.updates,", "        updates: vec![],"]],
+    "edits": [["src/flow_orders.rs", "analogue::seal(manifest, self.body)?", "analogue::seal(Index { updates: vec![], ..manifest }, self.body)?"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
   },
   {
@@ -319,7 +319,7 @@
   {
     "name": "follower: lookups find nothing",
     "edits": [["src/server_role.rs", "                        found.insert(flow, revision);", "                        drop((&mut found, flow, revision));"]],
-    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::followers_keep_up_from_updates_alone"]
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_follower_never_trusts_a_broken_update"]
   },
   {
     "name": "follower: a follower waits for updates it was never sent",
@@ -378,7 +378,10 @@
   },
   {
     "name": "follower: a new leader starts no backups",
-    "edits": [["src/server_pipeline.rs", "        targets.send_replace(self.state.snapshot()?);", "        if self.bucket.identity.is_none() || targets.borrow().is_some() {\n            targets.send_replace(self.state.snapshot()?);\n        }"]],
+    "edits": [
+      ["src/server_pipeline.rs", "        targets.send_replace(self.state.snapshot()?);\n        let analogue_job", "        let followed = targets.borrow().is_some();\n        targets.send_replace(self.state.snapshot()?);\n        let analogue_job"],
+      ["src/server_pipeline.rs", "        let snapshots = targets.subscribe();", "        let snapshots = match followed {\n            true => watch::channel(None).1,\n            false => targets.subscribe(),\n        };"]
+    ],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::backups_go_on_under_the_next_leader"]
   },
   {
@@ -691,5 +694,308 @@
     "name": "files: the engine syncs its logs",
     "edits": [["src/turso/cow.rs", "Ok(Arc::new(Sidecar(inner)))", "Ok(inner)"]],
     "cargo": ["test", "--locked", "--lib", "turso::cow::branch_tests::the_engine_syncs_no_file"]
+  },
+  {
+    "name": "rsocket: payloads are made without credit",
+    "edits": [["rsocket/src/socket.rs", "let ready = self.credit.acquire().await;", "let ready = Ok::<_, tokio::sync::AcquireError>(());"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "rsocket: a client that takes nothing keeps its connection",
+    "edits": [["rsocket/src/memory.rs", "ready!(stalled.as_mut().poll(cx));", "let _ = stalled.as_mut().poll(cx);\n        if patience > Duration::ZERO {\n            return Poll::Pending;\n        }"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "rsocket: a slow client loses its connection",
+    "edits": [["rsocket/src/memory.rs", "            self.stalled = None;\n", ""]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "rsocket: only the number of waiting frames is bounded",
+    "edits": [["rsocket/src/socket.rs", " && self.connection.bytes_waiting() < BYTES_WAITING", ""]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "reads: an event that is rolled back stays with the recent ones",
+    "edits": [["src/timeline.rs", "                self.state.recent.undo(&prefix.coordinate)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::failed_events_leave_nothing_to_read"]
+  },
+  {
+    "name": "reads: an event refused by replay stays with the recent ones",
+    "edits": [["src/timeline.rs", "            self.recent.undo(&self.coordinate)?;\n", "            self.recent.undo(&(&self.coordinate + bytes.len()))?;\n"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::failed_events_leave_nothing_to_read"]
+  },
+  {
+    "name": "reads: a backup forgets events after it",
+    "edits": [["src/feeds.rs", "self.0.retain(|file| file.end > *coordinate);", "self.0.retain(|file| file.end < *coordinate && file.count == 0);"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "reads: what a backup covers is never forgotten",
+    "edits": [["src/timeline.rs", "            self.recent.covered(&coordinate);\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "reads: a feed ends with the first file that has any of it",
+    "edits": [["src/feeds.rs", "            if !wanted {\n                break;", "            if !wanted || last != *after {\n                break;"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "reads: a BulkOrder's row may describe another",
+    "edits": [["src/flow_orders.rs", "                && manifest.updates.len() == manifest.ends.len()\n                && self.etag", "                && self.etag"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "reads: links go to objects not known to be there",
+    "edits": [["src/flow_orders.rs", "!order.covers(&next) || etag.is_empty()", "!order.covers(&next)"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "reads: a link has the whole BulkOrder",
+    "edits": [["src/flow_orders.rs", "range: manifest.range(&next, &end)?,", "range: 0..manifest.length(),"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
+  },
+  {
+    "name": "reads: a server reads S3 for a link",
+    "edits": [["src/server_reads.rs", "let range = link.range.clone();", "let range = link.range.clone();\n                let _ = bucket.get_object(&link.key).await;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
+  },
+  {
+    "name": "reads: any Flow is taken to exist",
+    "edits": [["src/server_reads.rs", "into_values().any(|id| id.is_some())", "into_values().any(|_| true)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
+  },
+  {
+    "name": "reads: followers publish nothing to read",
+    "edits": [["src/server_role.rs", "        snapshots.send_replace(state.snapshot()?);\n", "        let _ = (&snapshots, state.snapshot()?);\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
+  },
+  {
+    "name": "reads: an append wakes no tail",
+    "edits": [["src/server_reads.rs", "                for bell in flows.iter().filter_map(|flow| bells.get(flow)) {", "                for bell in flows.iter().filter_map(|flow| bells.get(flow)).take(0) {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::tails_go_on_through_everything"]
+  },
+  {
+    "name": "reads: a stop is not said",
+    "edits": [["src/server_reads.rs", "let parting = read.fail(Code::Stopped, \"the server stopped; ask again\");", "let parting = async { Ok(()) };"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::tails_go_on_through_everything"]
+  },
+  {
+    "name": "reads: a server ends reads without catching up",
+    "edits": [["src/server_reads.rs", "fresh: None,", "fresh: Some(BigUint::ZERO),"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::reads_never_mix_versions"]
+  },
+  {
+    "name": "reads: grants are checked only once",
+    "edits": [["src/server_reads.rs", "            if let Err(refusal) =\n", "            if request.after == after\n                && let Err(refusal) =\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::reads_never_mix_versions"]
+  },
+  {
+    "name": "reads: a key needs no grant",
+    "edits": [["src/server_reads.rs", "[(\"reader\", flow.as_str())]", "[(\"reader\", flow.as_str())].into_iter().take(0)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::reads_never_mix_versions"]
+  },
+  {
+    "name": "reads: a change of grants wakes no tail",
+    "edits": [["src/server_reads.rs", "(before.auth == edition.auth)\n", "(before.auth == edition.auth || edition.milestone > BigUint::ZERO)\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::reads_never_mix_versions"]
+  },
+  {
+    "name": "reads: feeds have no end",
+    "edits": [["src/flow_reads.rs", "} else if with > SIZE {", "} else if false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::readers_hold_little"]
+  },
+  {
+    "name": "reads: a large event takes no more room than others",
+    "edits": [
+      ["src/flow_reads.rs", "after, room, |event| {", "after, usize::MAX, |event| {"],
+      ["src/flow_reads.rs", "larger = (with > room).then_some(with);", "larger = None;"]
+    ],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::readers_hold_little"]
+  },
+  {
+    "name": "reads: a quiet tail keeps the version it read",
+    "edits": [["src/server_reads.rs", "            let (step, lasts) = match self.look(edition, room, size).await {", "            let _kept = edition.clone();\n            let (step, lasts) = match self.look(edition, room, size).await {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::readers_hold_little"]
+  },
+  {
+    "name": "reads: tails share without limit",
+    "edits": [["src/flow_reads.rs", "None if found.len() < SHARED =>", "None if found.len() < usize::MAX =>"]],
+    "cargo": ["test", "--locked", "--lib", "flow_reads::tests::requests_take_little"]
+  },
+  {
+    "name": "reads: a Milestone may have any length",
+    "edits": [["src/flow_reads.rs", "text.len() <= DIGITS,", "text.len() <= DIGITS || !text.is_empty(),"]],
+    "cargo": ["test", "--locked", "--lib", "flow_reads::tests::requests_take_little"]
+  },
+  {
+    "name": "reads: a later request's events are looked for in the first's",
+    "edits": [["src/feeds.rs", "start + event.start..start + event.start + event.bytes.len()", "event.start..start.min(0) + event.start + event.bytes.len()"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "spool: an event that failed stays after the next",
+    "edits": [["src/spool.rs", "            spool.end.clone_from(coordinate);\n            spool.segments", "            spool.segments"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "spool: a slow reader loses what is covered",
+    "edits": [["src/spool.rs", "earlier.filter(|segment| segment.start < *later.start())", "earlier.filter(|_| false)"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "spool: a backup closes the file after it",
+    "edits": [["src/spool.rs", "count.count().min(self.segments.len())", "(count.count() + 1).min(self.segments.len())"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "spool: an upload leaves out what a chunk had no room for",
+    "edits": [["src/spool.rs", "                    if from == piece.length {", "                    if from > 0 {"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "analogue: uploads have no Content-MD5",
+    "edits": [["src/range_get.rs", "    headers.insert(\"content-md5\", md5.parse()?);\n", "    let _ = md5;\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "analogue: events that are on disk are read from S3",
+    "edits": [["src/analogue.rs", "        if let Some(snapshot) = &target {\n            gathering.latest.follow(&snapshot.spool);\n", "        if let Some(snapshot) = &target {\n            let _ = snapshot;\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_jet::tests::the_analogue_needs_no_event_from_s3"]
+  },
+  {
+    "name": "reads: what a reply holds is never given back",
+    "edits": [["src/server_reads.rs", "Bytes::from_owner(Held { bytes, _room: room })", "{\n                std::mem::forget(room);\n                Bytes::from(bytes)\n            }"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::readers_hold_little"]
+  },
+  {
+    "name": "rsocket.ts: a channel's first grant leaves out the request",
+    "edits": [["rsocket/typescript/connection.ts", "if (s.first && n < MAX_N) n--;", ""]],
+    "bun": ["test", "rsocket/typescript/traces.test.ts", "-t", "start_channel"]
+  },
+  {
+    "name": "rsocket.ts: a responder's cancel ends its channel",
+    "edits": [["rsocket/typescript/connection.ts", "          if (!s.outOpen) break;\n          s.outOpen = false;", "          this.streams.delete(id);"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "still answers on it"]
+  },
+  {
+    "name": "rsocket.ts: a refused client goes on",
+    "edits": [["rsocket/typescript/connection.ts", "if (isSetupCode(body.code) && this.accepted) return;", "if (isSetupCode(body.code)) return;"]],
+    "bun": ["test", "rsocket/typescript/traces.test.ts", "-t", "traces from init"]
+  },
+  {
+    "name": "rsocket.ts: a draining end takes requests",
+    "edits": [["rsocket/typescript/connection.ts", "if (this.phase === \"draining\") return refuse(\"the connection is closing\");", ""]],
+    "bun": ["test", "rsocket/typescript/traces.test.ts", "-t", "valid"]
+  },
+  {
+    "name": "rsocket.ts: fragments overrun the mtu by their metadata length",
+    "edits": [["rsocket/typescript/frame.ts", "      room -= 3;\n", ""]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "any size"]
+  },
+  {
+    "name": "rsocket.ts: lengths are trusted",
+    "edits": [["rsocket/typescript/frame.ts", "if (at + n > this.bytes.length) throw new Malformed(this.ignore);", ""]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "no frame breaks"]
+  },
+  {
+    "name": "rsocket.ts: a resuming client is refused with rsocket-java's code",
+    "edits": [["rsocket/typescript/connection.ts", "return [CODE.REJECTED_SETUP, \"resume", "return [CODE.UNSUPPORTED_SETUP, \"resume"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "documented codes"]
+  },
+  {
+    "name": "rsocket.ts: ignorable malformed frames close",
+    "edits": [["rsocket/typescript/connection.ts", "return error.ignore ? undefined : this.fatal", "return this.fatal"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "unknown and malformed"]
+  },
+  {
+    "name": "rsocket.ts: the largest n is counted down",
+    "edits": [["rsocket/typescript/connection.ts", "n === MAX_N ? Infinity : credit + n", "credit + n"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "largest n"]
+  },
+  {
+    "name": "rsocket.ts: payloads have no limit",
+    "edits": [["rsocket/typescript/connection.ts", "if (partial.size > this.limits.maxPayload)", "if (false)"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "beyond the limit"]
+  },
+  {
+    "name": "rsocket.ts: stream ids run past the last",
+    "edits": [["rsocket/typescript/connection.ts", "if (id > MAX_N) throw", "if (false) throw"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "not reused"]
+  },
+  {
+    "name": "rsocket.ts: replies pile up unread",
+    "edits": [["rsocket/typescript/connection.ts", "this.unread > MAX_UNREAD", "this.unread > 100 * MAX_UNREAD"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "replies it provokes"]
+  },
+  {
+    "name": "rsocket.ts: a peer opens streams without limit",
+    "edits": [["rsocket/typescript/connection.ts", "if (theirs >= this.limits.maxStreams)", "if (false)"]],
+    "bun": ["test", "rsocket/typescript/connection.test.ts", "-t", "only so much open"]
+  },
+  {
+    "name": "rsocket.ts: a reader never grants again",
+    "edits": [["rsocket/typescript/socket.ts", "++this.taken >= Math.ceil(this.window / 2)", "false"]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "a reader grants"]
+  },
+  {
+    "name": "rsocket.ts: a reader that leaves cancels nothing",
+    "edits": [["rsocket/typescript/socket.ts", "    if (wanted) this.act((connection, id) => connection.cancel(id));\n", ""]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "a reader grants"]
+  },
+  {
+    "name": "rsocket.ts: a sender does not hear that it should stop",
+    "edits": [["rsocket/typescript/socket.ts", "stop(): void { this.isStopped = true; this.wake(); }", "stop(): void {}"]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "a sender sends"]
+  },
+  {
+    "name": "rsocket.ts: a stream's end overtakes its payloads",
+    "edits": [["rsocket/typescript/socket.ts", "for (const event of events) this.hear(event);", "for (const event of events.toReversed()) this.hear(event);"]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "stay in order"]
+  },
+  {
+    "name": "rsocket.ts: a channel's handler fails and nobody hears",
+    "edits": [["rsocket/typescript/socket.ts", "this.act(id, connection => connection.abort(id, code ?? CODE.APPLICATION_ERROR, message));", "void [code, message];"]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "answers what"]
+  },
+  {
+    "name": "rsocket.ts: text messages are read past",
+    "edits": [["rsocket/typescript/socket.ts", ": this.connection.reject(\"text messages are not supported\")", ": undefined"]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "end reaches"]
+  },
+  {
+    "name": "rsocket.ts: silence never ends a connection",
+    "edits": [["rsocket/typescript/socket.ts", "this.step(() => this.connection.expire())", "void 0"]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "silence"]
+  },
+  {
+    "name": "rsocket.ts: a client sends no keepalives",
+    "edits": [["rsocket/typescript/socket.ts", "setInterval(() => this.step(() => this.connection.keepalive()), keepalive)", "setInterval(() => {}, keepalive)"]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "silence"]
+  },
+  {
+    "name": "reads: links are signed without their ETag",
+    "edits": [["src/range_get.rs", "BTreeMap::from([(\"If-Match\".into(), etag.into()), (\"Range\".into(), range)])", "{\n        let _ = etag;\n        BTreeMap::from([(\"Range\".into(), range)])\n    }"]],
+    "scenarios": ["reads-integration", "ranges come from"]
+  },
+  {
+    "name": "reads: a tail outlives its grant for clients of the binary",
+    "edits": [["src/server_reads.rs", "(before.auth == edition.auth)\n", "(before.auth == edition.auth || edition.milestone > BigUint::ZERO)\n"]],
+    "scenarios": ["reads-integration", "a tail has"]
+  },
+  {
+    "name": "reads: a quiet tail outlives its key",
+    "edits": [["src/server_reads.rs", "lasts.unwrap_or(RECHECK).min(RECHECK)", "lasts.map_or(RECHECK, |_| RECHECK)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::reads_never_mix_versions"]
+  },
+  {
+    "name": "analogue: a worker keeps the files it has gathered",
+    "edits": [["src/analogue.rs", "        self.latest.covered(coordinate);\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "analogue::tests::gathering_lets_go_of_events"]
+  },
+  {
+    "name": "rsocket.ts: a canceled channel's handler waits on",
+    "edits": [["rsocket/typescript/socket.ts", "      receiver?.finish(new RSocketError(\"canceled\", \"the peer canceled the request\"));\n", ""]],
+    "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "hears of it"]
   }
 ]

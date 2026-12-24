@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
@@ -702,14 +702,75 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 /// Where this server keeps files that it may lose.
-fn local_directory() -> Result<tempfile::TempDir> {
+fn local_root() -> Result<std::path::PathBuf> {
     let root = std::env::var_os("BASINSYNC_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(".local/state"));
     std::fs::create_dir_all(&root)?;
+    Ok(root)
+}
+fn local_directory() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .prefix("basinsync-")
-        .tempdir_in(root)?)
+        .tempdir_in(local_root()?)?)
+}
+/// A file there without a name.
+pub(crate) fn scratch_file() -> Result<std::fs::File> {
+    Ok(tempfile::tempfile_in(local_root()?)?)
+}
+
+/// One version of a database's rows, read as needed.
+pub(crate) struct Rows {
+    conn: Arc<Connection>,
+    prepared: Mutex<HashMap<String, turso_core::Statement>>,
+}
+impl Rows {
+    /// Those that `conn` sees.
+    pub(crate) fn of(conn: Arc<Connection>) -> Self {
+        Self {
+            conn,
+            prepared: Mutex::default(),
+        }
+    }
+    pub(crate) fn select<T>(
+        &self,
+        sql: &str,
+        values: impl IntoIterator<Item = Value>,
+        mut read: impl FnMut(&turso_core::Row) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut found = vec![];
+        self.each(sql, values, |row| {
+            found.push(read(row)?);
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+    /// Read rows for as long as `read` returns `true`.
+    pub(crate) fn each(
+        &self,
+        sql: &str,
+        values: impl IntoIterator<Item = Value>,
+        mut read: impl FnMut(&turso_core::Row) -> Result<bool>,
+    ) -> Result<()> {
+        let mut prepared = self.prepared.lock().unwrap();
+        // One that fails is prepared anew.
+        let mut statement = match prepared.remove(sql) {
+            Some(statement) => statement,
+            None => self.conn.prepare(sql)?,
+        };
+        for (index, value) in values.into_iter().enumerate() {
+            statement.bind_at((index + 1).try_into()?, value)?;
+        }
+        let mut wanted = Ok(true);
+        while let Ok(true) = wanted
+            && let Some(row) = statement.run_one_step_blocking(|| Ok(()), || Ok(()))?
+        {
+            wanted = read(row);
+        }
+        statement.reset()?;
+        prepared.insert(sql.to_owned(), statement);
+        wanted.map(drop)
+    }
 }
 
 /// A branch of a database that no event or backup has, so nothing captures it.

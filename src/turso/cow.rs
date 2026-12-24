@@ -76,7 +76,11 @@ impl Incoming {
         ensure!(
             matches!(
                 name,
-                "default.turso" | "kernel.turso" | crate::auth::ID | crate::auth::PREVIEW
+                "default.turso"
+                    | "kernel.turso"
+                    | crate::feeds::ID
+                    | crate::auth::ID
+                    | crate::auth::PREVIEW
             ),
             "invalid database filename"
         );

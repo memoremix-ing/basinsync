@@ -5,15 +5,22 @@
 //! on Flows of their own. Each argument is one run, `name=value` pairs joined by
 //! commas over the defaults below; each prints one JSON line. `follower=1` measures
 //! through a second server, and `takeover` that server's succession. `keys=1` turns
-//! authorization on, and `changes` times changes to it.
+//! authorization on, and `changes` times changes to it. `tails` reads the clients'
+//! Flows meanwhile, and `scans` reads the first from its start afterwards. `drain`
+//! times a backup of everything, and `restart` recovery.
 use anyhow::{Context, Result, ensure};
 use basinsync::{
     deltaflow::{Append, Position, encode},
-    envbuf, event,
+    envbuf, event, flow_reads,
     reservoir::Site,
     timeline,
 };
-use basinsync_rsocket::{Payload, Setup, connection::Limits, socket::NoResponder, websocket};
+use basinsync_rsocket::{
+    Payload, Setup,
+    connection::Limits,
+    socket::{NoResponder, RSocket},
+    websocket,
+};
 use fake_s3::Fake;
 use sha2::Digest;
 use std::{
@@ -21,12 +28,15 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::JoinSet,
+};
 
 #[path = "../src/fake_s3.rs"]
 mod fake_s3;
 
-const DEFAULTS: [(&str, u64); 16] = [
+const DEFAULTS: [(&str, u64); 20] = [
     ("batch", 256),
     ("wait_ms", 2),
     ("latency_ms", 30),
@@ -49,6 +59,14 @@ const DEFAULTS: [(&str, u64); 16] = [
     ("grants", 0),
     // Instead of throughput, time this many keys being made one after another.
     ("changes", 0),
+    // Reads that follow the clients' Flows, shared out evenly.
+    ("tails", 0),
+    // Clients that then read all of the first Flow at once.
+    ("scans", 0),
+    // 1: then wait for a backup of all of it, and time that.
+    ("drain", 0),
+    // 1: then kill the server, and time how long another takes to be ready.
+    ("restart", 0),
 ];
 
 struct Server(Child);
@@ -141,10 +159,13 @@ async fn client(
     start: Instant,
     end: Instant,
 ) -> Result<Vec<Duration>> {
-    let event = envbuf::nest(&envbuf::wrap(&vec![7; run["bytes"] as usize])?)?;
     let mut last = Position::default();
     let mut sent = 0u64;
     let mut next = || {
+        // Each event says when it was made.
+        let mut content = vec![7; (run["bytes"] as usize).max(8)];
+        content[..8].copy_from_slice(&now().to_le_bytes());
+        let event = envbuf::nest(&envbuf::wrap(&content)?)?;
         let events: Vec<_> = (0..run["events"])
             .map(|_| {
                 sent += 1;
@@ -195,6 +216,89 @@ async fn client(
     Ok(latencies)
 }
 
+/// Nanoseconds since some time that every task of this process shares.
+fn now() -> u64 {
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+#[derive(Default)]
+struct Read {
+    /// Milliseconds from when each event was made until it arrived.
+    delays: Vec<f64>,
+    events: usize,
+    replies: usize,
+    links: usize,
+}
+/// Read a Flow, until `end` if it is a tail, without following links.
+async fn read(socket: RSocket, flow: String, tail: Option<(Instant, Instant)>) -> Result<Read> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        error: Option<serde_json::Value>,
+        updates: Vec<serde_bytes::ByteBuf>,
+        events: Option<serde_bytes::ByteBuf>,
+    }
+    let request = flow_reads::Request {
+        flow,
+        after: 0u8.into(),
+        through: None,
+        tail: tail.is_some(),
+    };
+    let mut receiver = socket
+        .request_stream(Payload::new(request.encode()?), 16)?
+        .refill(16);
+    let mut read = Read::default();
+    let end = tail.map_or_else(|| Instant::now() + Duration::from_secs(600), |(_, end)| end);
+    while let Ok(Some(reply)) = tokio::time::timeout_at(end.into(), receiver.recv()).await {
+        let reply = reply?;
+        let arrived = now();
+        let reply: Reply = flexbuffers::from_slice(&reply.data)?;
+        ensure!(reply.error.is_none(), "{:?}", reply.error);
+        read.replies += 1;
+        read.events += reply.updates.len();
+        let Some(feed) = reply.events else {
+            read.links += usize::from(!reply.updates.is_empty());
+            continue;
+        };
+        if tail.is_some_and(|(start, _)| Instant::now() >= start) {
+            for event in envbuf::all(&feed)? {
+                // After the two envelopes' descriptors and lengths.
+                let made = u64::from_le_bytes(feed[event.start + 16..][..8].try_into()?);
+                read.delays.push((arrived - made) as f64 / 1e6);
+            }
+        }
+    }
+    Ok(read)
+}
+/// Start `count` reads of `flows`, at most 64 on each connection.
+async fn reads(
+    url: &str,
+    key: Option<&str>,
+    flows: &[String],
+    count: u64,
+    tail: Option<(Instant, Instant)>,
+) -> Result<JoinSet<Result<Read>>> {
+    let mut reads = JoinSet::new();
+    let mut socket = None;
+    for index in 0..count as usize {
+        if index % 64 == 0 {
+            let limits = Limits::default();
+            socket = Some(websocket::connect(url, &setup(key), limits, NoResponder).await?);
+        }
+        let socket = socket.clone().context("just connected")?;
+        reads.spawn(read(socket, flows[index % flows.len()].clone(), tail));
+    }
+    Ok(reads)
+}
+
+/// The most memory that a server has had resident, in MiB.
+fn peak_memory(server: &Server) -> Result<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", server.0.id()))?;
+    let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let kib = line.and_then(|line| line.split_whitespace().next());
+    Ok(kib.context("no VmHWM")?.parse::<u64>()? / 1024)
+}
+
 async fn ready(jet: &str) -> Result<()> {
     for attempt in 0.. {
         match tokio::net::TcpStream::connect(jet).await {
@@ -243,6 +347,10 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
         let jet = format!("127.0.0.1:{}", free_port()?);
         let server = std::env::var("BASINSYNC_SERVER").context("set BASINSYNC_SERVER")?;
         let mut command = Command::new(server);
+        if run["drain"] != 0 {
+            // However little is left.
+            command.env("BASINSYNC_BACKUP_MIN_BYTES", "0");
+        }
         command.envs([
             ("S3_ENDPOINT", fake.endpoint()),
             ("S3_BUCKET", &name),
@@ -317,7 +425,12 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
         runtime.shutdown_background();
         return Ok(serde_json::json!({"run": run, "result": result}));
     }
-    let grant = |object: String| serde_json::json!({"relation": "appender", "object": object});
+    let relation = if run["tails"] + run["scans"] == 0 {
+        "appender"
+    } else {
+        "writer"
+    };
+    let grant = |object: String| serde_json::json!({"relation": relation, "object": object});
     let everything = [grant("datashed:default".into())];
     if run["changes"] != 0 {
         let mut taken = vec![];
@@ -356,10 +469,15 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
         create_key(&http, grants).await.map(Some)
     })?;
     let url = format!("ws://{jet}");
-    let mut latencies: Vec<f64> = runtime.block_on(async {
+    let followed: Vec<_> = (0..run["clients"])
+        .flat_map(|id| (0..run["flows"]).map(move |i| flow(id, i)))
+        .collect();
+    let (mut latencies, tailed): (Vec<f64>, Vec<Read>) = runtime.block_on(async {
         // Leave out the first second, while Flows are looked up and credit grows.
         let start = Instant::now() + Duration::from_secs(1);
         let end = start + Duration::from_secs(run["seconds"]);
+        let window = Some((start, end));
+        let mut tails = reads(&url, key.as_deref(), &followed, run["tails"], window).await?;
         let mut clients = tokio::task::JoinSet::new();
         for id in 0..run["clients"] {
             clients.spawn(client(
@@ -375,40 +493,120 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
         while let Some(done) = clients.join_next().await {
             all.extend(done??.iter().map(|taken| taken.as_secs_f64() * 1e3));
         }
-        Ok::<_, anyhow::Error>(all)
+        let mut tailed = vec![];
+        while let Some(done) = tails.join_next().await {
+            tailed.push(done??);
+        }
+        Ok::<_, anyhow::Error>((all, tailed))
+    })?;
+    let mut delays: Vec<f64> = tailed.iter().flat_map(|read| read.delays.clone()).collect();
+    delays.sort_by(f64::total_cmp);
+    let delay = |q: f64| {
+        let index = (delays.len().saturating_sub(1) as f64 * q) as usize;
+        delays.get(index).map(|delay| (delay * 10.0).round() / 10.0)
+    };
+    let scanned = runtime.block_on(async {
+        let began = Instant::now();
+        let mut scans = reads(&url, key.as_deref(), &followed[..1], run["scans"], None).await?;
+        let mut all = Read::default();
+        while let Some(done) = scans.join_next().await {
+            let read = done??;
+            all.events += read.events;
+            all.replies += read.replies;
+            all.links += read.links;
+        }
+        let events_per_second = (all.events as f64 / began.elapsed().as_secs_f64()) as u64;
+        Ok::<_, anyhow::Error>(serde_json::json!({
+            "events": all.events, "replies": all.replies, "links": all.links,
+            "events_per_second": events_per_second,
+        }))
     })?;
     ensure!(!latencies.is_empty(), "nothing was answered");
+    let jet = basinsync::reservoir::Reservoir::Jet;
+    // The last event that a backup covers. The latest backup sorts first.
+    let covered = || {
+        let store = fake.store();
+        let mut backups =
+            (store.objects.iter()).filter(|(key, _)| key.starts_with(&jet.epilogue()));
+        backups.find_map(|(_, object)| {
+            let mut meta = object.meta.iter();
+            let found = meta.find(|(name, _)| name == "x-amz-meta-milestone");
+            found.and_then(|(_, value)| value.parse::<usize>().ok())
+        })
+    };
+    let drained = if run["drain"] == 0 {
+        None
+    } else {
+        // Backups add events of their own, which need no other.
+        let last = {
+            let store = fake.store();
+            let mut events = store.objects.iter();
+            let found = events.find(|(key, object)| {
+                // The latest sorts first.
+                key.starts_with(&jet.timeline())
+                    && matches!(event::decode_entry(&object.bytes),
+                        Ok(event::Entry::Wal { deltas, .. }) if !deltas.is_empty())
+            });
+            let (key, _) = found.context("nothing was appended")?;
+            timeline::from_key(jet, key)?.try_into()?
+        };
+        let began = Instant::now();
+        while covered().unwrap_or(0) < last {
+            ensure!(began.elapsed() < Duration::from_secs(60), "no backup");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some((began.elapsed().as_secs_f64() * 10.0).round() / 10.0)
+    };
     latencies.sort_by(f64::total_cmp);
     let at = |q: f64| {
         let index = ((latencies.len() - 1) as f64 * q) as usize;
         (latencies[index] * 10.0).round() / 10.0
     };
-    let (timelines, flow_objects, covered) = {
-        let prefix = basinsync::reservoir::Reservoir::Jet.timeline();
+    let covered = covered();
+    let (timelines, flow_objects) = {
+        let prefix = jet.timeline();
         let store = fake.store();
         let count =
             |wanted: &dyn Fn(&str) -> bool| store.objects.keys().filter(|key| wanted(key)).count();
-        let milestone = |(name, value): &(String, String)| {
-            (name == "x-amz-meta-milestone").then(|| value.clone())
-        };
-        let backups = store.objects.iter();
-        let mut backups = backups
-            .filter(|(key, _)| key.starts_with(&basinsync::reservoir::Reservoir::Jet.epilogue()));
         (
             count(&|key| key.starts_with(&prefix)),
             count(&|key| key.starts_with("userspace/") && !key.contains("/epilogue/")),
-            // The latest backup sorts first.
-            backups.find_map(|(_, object)| object.meta.iter().find_map(milestone)),
         )
+    };
+    let peak = peak_memory(&leader)?;
+    let (gets, backups) = {
+        let store = fake.store();
+        let backups = store.objects.keys();
+        let backups = backups.filter(|key| key.starts_with(&jet.epilogue()));
+        let events = |key: &&String| key.starts_with(&jet.timeline());
+        (store.got.iter().filter(events).count(), backups.count())
+    };
+    let restarted = if run["restart"] == 0 {
+        None
+    } else {
+        leader.0.kill()?;
+        leader.0.wait()?;
+        let began = Instant::now();
+        let (after, _) = start(paired, &format!("127.0.0.1:{}", free_port()?))?;
+        let taken = (began.elapsed().as_secs_f64() * 1e3).round();
+        drop(after);
+        Some(taken)
     };
     let requests = latencies.len() as u64 / run["seconds"];
     let result = serde_json::json!({
         "requests_per_second": requests,
         "events_per_second": requests * run["events"] * run["flows"],
         "p50_ms": at(0.5), "p99_ms": at(0.99),
+        "tail_p50_ms": delay(0.5), "tail_p99_ms": delay(0.99),
+        "tail_events_per_second": delays.len() as u64 / run["seconds"],
+        "scans": scanned,
         "jet_events": timelines,
+        "jet_bytes": fake.store().objects.iter().filter(|(key, _)| key.starts_with(&basinsync::reservoir::Reservoir::Jet.timeline())).map(|(_, o)| o.bytes.len()).sum::<usize>(),
         // What backups wrote for Flows, and the last event they cover.
         "flow_objects": flow_objects, "covered": covered,
+        // The Jet's events that the server read from S3, and its backups.
+        "gets": gets, "backups": backups, "drain_seconds": drained,
+        "peak_mib": peak, "restart_ms": restarted,
     });
     runtime.shutdown_background();
     Ok(serde_json::json!({"run": run, "result": result}))

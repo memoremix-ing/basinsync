@@ -5,34 +5,32 @@
 use crate::{
     analogue::{self, Index},
     checksum::{self, Run},
-    deltaflow::{Event, Request, Row, positive},
-    event, kernel, lexidecimal,
-    object_read::Retrying,
+    deltaflow::{Request, Row, positive},
+    event,
+    feeds::{self, Found},
+    kernel, lexidecimal,
     reservoir::Site,
-    sequence,
+    spool::{Body, Spool},
     timeline::Snapshot,
+    turso::Rows,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use s3::Bucket;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    num::NonZeroUsize,
-    sync::Arc,
-};
+use std::{collections::VecDeque, num::NonZeroUsize, ops::Range, sync::Arc};
 use tokio::{sync::mpsc, task::JoinSet};
 use turso_core::{Connection, Value};
 use uuid::Uuid;
 
-/// Bytes of the Jet's events to read before archiving them.
-const WINDOW: usize = 32 << 20;
-/// BulkOrders that one event of the Jet's plans or completes.
+/// BulkOrders that one event of the Jet's plans or completes, and events in those that
+/// it plans.
 const CHANGES: usize = 1024;
+const PLANNED: usize = 65536;
 const UPLOADS: usize = 16;
+/// Events at which to end a BulkOrder, so that its row stays small.
+const EVENTS: usize = 8192;
 
-pub const SCHEMA: &str = "CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest);";
-const COLUMNS: &str =
-    "flow, lowest, highest, coordinate, bulkmanifest_start, base_crc32c, crc32c, etag";
+pub const SCHEMA: &str = "CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest);";
 
 pub fn prefix(flow: &str, revision: &Uuid) -> String {
     format!("userspace/flows/{flow}/{revision}/analogue/")
@@ -64,10 +62,8 @@ struct End {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
     pub flow: String,
-    pub order: analogue::Order,
-    pub coordinate: BigUint,
-    /// The length of its events, where its BulkManifest starts.
-    pub length: usize,
+    /// What its object ends with.
+    pub manifest: Index,
     pub run: Run,
     /// Empty until its object is known to be there.
     pub etag: String,
@@ -81,46 +77,33 @@ pub enum Change {
     Complete(Vec<(String, BigUint, String)>),
 }
 
-fn bound(conn: &Arc<Connection>, sql: &str, values: Vec<Value>) -> Result<Vec<Planned>> {
-    let mut query = conn.prepare(sql)?;
-    for (index, value) in values.into_iter().enumerate() {
-        query.bind_at(NonZeroUsize::new(index + 1).unwrap(), value)?;
-    }
-    let mut rows = vec![];
-    query.run_with_row_callback(|row| {
-        let text = |n| row.get::<String>(n);
-        rows.push((
-            [text(0)?, text(1)?, text(2)?, text(3)?],
-            row.get::<i64>(4)?,
-            [text(5)?, text(6)?, text(7)?],
-        ));
-        Ok(())
-    })?;
-    let milestone = |text: &str| {
-        lexidecimal::decode(text)?
-            .to_biguint()
-            .context("negative Milestone in a BulkOrder's row")
-    };
-    rows.into_iter()
-        .map(
-            |([flow, lowest, highest, coordinate], length, [before, after, etag])| {
-                Ok(Planned {
-                    flow,
-                    order: analogue::Order {
-                        lowest: milestone(&lowest)?,
-                        highest: milestone(&highest)?,
-                    },
-                    coordinate: coordinate.parse()?,
-                    length: length.try_into()?,
-                    run: Run {
-                        before: checksum::parse(&before)?,
-                        after: checksum::parse(&after)?,
-                    },
-                    etag,
-                })
+fn load(conn: &Arc<Connection>, condition: &str) -> Result<Vec<Planned>> {
+    let sql = format!(
+        "SELECT flow, manifest, base_crc32c, crc32c, etag FROM bulk_orders {condition} ORDER BY flow, lowest"
+    );
+    Rows::of(conn.clone()).select(&sql, [], |row| {
+        Ok(Planned {
+            flow: row.get(0)?,
+            manifest: manifest(row.get_value(1))?,
+            run: Run {
+                before: checksum::parse(row.get::<&str>(2)?)?,
+                after: checksum::parse(row.get::<&str>(3)?)?,
             },
-        )
-        .collect()
+            etag: row.get(4)?,
+        })
+    })
+}
+fn manifest(value: &Value) -> Result<Index> {
+    let Value::Blob(message) = value else {
+        anyhow::bail!("a manifest must be a blob");
+    };
+    Index::decode(message)
+}
+
+fn milestone(text: &str) -> Result<BigUint> {
+    lexidecimal::decode(text)?
+        .to_biguint()
+        .context("negative Milestone in a BulkOrder's row")
 }
 
 fn text(value: impl Into<String>) -> Value {
@@ -128,60 +111,134 @@ fn text(value: impl Into<String>) -> Value {
 }
 
 fn end(conn: &Arc<Connection>, flow: &str) -> Result<End> {
-    let sql =
-        format!("SELECT {COLUMNS} FROM bulk_orders WHERE flow = ?1 ORDER BY lowest DESC LIMIT 1");
-    let last = bound(conn, &sql, vec![text(flow)])?.pop();
-    Ok(last.map(|last| last.end()).unwrap_or_default())
+    // Its manifest may be long, and nothing here needs it.
+    let mut query = conn.prepare("SELECT highest, coordinate, bulkmanifest_start, crc32c FROM bulk_orders WHERE flow = ?1 ORDER BY lowest DESC LIMIT 1")?;
+    query.bind_at(NonZeroUsize::MIN, text(flow))?;
+    let mut last = None;
+    query.run_with_row_callback(|row| {
+        let text = |n| row.get::<String>(n);
+        last = Some((text(0)?, text(1)?, row.get::<i64>(2)?, text(3)?));
+        Ok(())
+    })?;
+    let Some((highest, coordinate, length, crc32c)) = last else {
+        return Ok(End::default());
+    };
+    Ok(End {
+        milestone: milestone(&highest)? - 1u8,
+        coordinate: coordinate.parse::<BigUint>()? + usize::try_from(length)?,
+        crc32c: checksum::parse(&crc32c)?,
+    })
 }
 
 pub(crate) fn all(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
-    let sql = format!("SELECT {COLUMNS} FROM bulk_orders ORDER BY flow, lowest");
-    bound(conn, &sql, vec![])
+    load(conn, "")
+}
+
+/// Part of a BulkOrder that is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub key: String,
+    pub etag: String,
+    pub range: Range<usize>,
+    pub updates: Vec<Vec<u8>>,
+}
+
+/// Where the Flow's events after `after` and up to `through` are, as far as the
+/// BulkOrder that has the first of them goes.
+pub(crate) fn find(
+    rows: &Rows,
+    (flow, revision): (&str, &Uuid),
+    after: &BigUint,
+    through: Option<&BigUint>,
+) -> Result<Option<Part>> {
+    let next = after + 1u8;
+    let sql = "SELECT lowest, highest, etag FROM bulk_orders WHERE flow = ?1 AND lowest <= ?2 ORDER BY lowest DESC LIMIT 1";
+    let found = rows.select(sql, [text(flow), text(positive(&next))], |row| {
+        Ok((
+            row.get::<String>(0)?,
+            row.get::<String>(1)?,
+            row.get::<String>(2)?,
+        ))
+    })?;
+    let Some((lowest, highest, etag)) = found.into_iter().next() else {
+        return Ok(None);
+    };
+    let order = analogue::Order {
+        lowest: milestone(&lowest)?,
+        highest: milestone(&highest)?,
+    };
+    if !order.covers(&next) || etag.is_empty() {
+        return Ok(None);
+    }
+    let sql = "SELECT manifest FROM bulk_orders WHERE flow = ?1 AND lowest = ?2";
+    let manifests = rows.select(sql, [text(flow), text(lowest)], |row| {
+        manifest(row.get_value(0))
+    })?;
+    let mut manifest = manifests.into_iter().next().context("no BulkOrder")?;
+    ensure!(
+        manifest.order() == order && manifest.updates.len() == manifest.ends.len(),
+        "a BulkOrder of Flow {flow:?} has another's manifest"
+    );
+    let end = match through {
+        Some(through) if *through < order.highest => through + 1u8,
+        _ => order.highest.clone(),
+    };
+    let place = |milestone: &BigUint| usize::try_from(milestone - &order.lowest);
+    let (first, last) = (place(&next)?, place(&end)?);
+    Ok(Some(Part {
+        key: order.key(
+            &prefix(flow, revision),
+            manifest.length(),
+            &manifest.coordinate,
+        )?,
+        etag,
+        range: manifest.range(&next, &end)?,
+        updates: manifest.updates.drain(first..last).collect(),
+    }))
 }
 
 /// Every BulkOrder whose object is not known to be there.
 pub fn unfinished(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
-    let sql = format!("SELECT {COLUMNS} FROM bulk_orders WHERE etag = '' ORDER BY flow, lowest");
-    bound(conn, &sql, vec![])
+    load(conn, "WHERE etag = ''")
 }
 
 impl Planned {
     fn end(&self) -> End {
         End {
-            milestone: &self.order.highest - 1u8,
-            coordinate: &self.coordinate + self.length,
+            milestone: self.manifest.order().highest - 1u8,
+            coordinate: &self.manifest.coordinate + self.manifest.length(),
             crc32c: self.run.after,
         }
     }
 
     /// Index it where the Flow's last one ends, within its published events.
     fn insert(&self, conn: &Arc<Connection>) -> Result<()> {
-        let flow = &self.flow;
+        let (flow, manifest) = (&self.flow, &self.manifest);
         let last = end(conn, flow)?;
         ensure!(
-            self.order.lowest == &last.milestone + 1u8
-                && self.order.highest > self.order.lowest
-                && self.coordinate == last.coordinate
+            manifest.lowest == &last.milestone + 1u8
+                && !manifest.ends.is_empty()
+                && manifest.coordinate == last.coordinate
                 && self.run.before == last.crc32c
+                && manifest.updates.len() == manifest.ends.len()
                 && self.etag.is_empty(),
             "a BulkOrder of Flow {flow:?} does not follow its last"
         );
         let row = Row::load(conn, flow)?.with_context(|| format!("no Flow {flow:?}"))?;
         ensure!(
-            self.order.highest <= &row.at.milestone + 1u8,
+            self.end().milestone <= row.at.milestone,
             "a BulkOrder of Flow {flow:?} passes its last event"
         );
-        let sql =
-            format!("INSERT INTO bulk_orders ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '')");
-        let mut query = conn.prepare(&sql)?;
+        let mut query = conn.prepare("INSERT INTO bulk_orders (flow, lowest, highest, coordinate, bulkmanifest_start, base_crc32c, crc32c, manifest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
         for (index, value) in [
             text(flow),
-            text(positive(&self.order.lowest)),
-            text(positive(&self.order.highest)),
-            text(self.coordinate.to_string()),
-            Value::from_i64(self.length.try_into()?),
+            text(positive(&manifest.lowest)),
+            text(positive(&manifest.order().highest)),
+            text(manifest.coordinate.to_string()),
+            Value::from_i64(manifest.length().try_into()?),
             text(checksum::format(self.run.before)),
             text(checksum::format(self.run.after)),
+            Value::from_blob(manifest.encode()?),
         ]
         .into_iter()
         .enumerate()
@@ -216,311 +273,237 @@ pub(crate) fn apply(conn: &Arc<Connection>, change: &Change) -> Result<()> {
     }
 }
 
-/// A BulkOrder's events, gathered from the Jet's.
-#[derive(Default)]
-struct Body {
-    bytes: Vec<u8>,
-    ends: Vec<usize>,
-    updates: Vec<Vec<u8>>,
-}
-impl Body {
-    fn push(&mut self, event: &Event) {
-        self.bytes.extend_from_slice(event.bytes);
-        self.ends.push(self.bytes.len());
-        self.updates.push(event.update.to_vec());
-    }
-}
-
-/// Create a planned BulkOrder, or find it there, and return its ETag.
-async fn upload(bucket: Bucket, revision: Uuid, planned: Planned, body: Body) -> Result<String> {
-    ensure!(
-        body.bytes.len() == planned.length
-            && checksum::append(planned.run.before, &body.bytes) == planned.run.after,
-        "the Jet's events are not what the BulkOrder was planned from"
-    );
-    let index = Index {
-        lowest: planned.order.lowest.clone(),
-        coordinate: planned.coordinate.clone(),
-        ends: body.ends,
-        updates: body.updates,
-    };
-    let (order, bytes, footer) = analogue::seal(index.clone(), body.bytes)?;
-    ensure!(order == planned.order, "BulkOrder events missing");
-    let key = order.key(
-        &prefix(&planned.flow, &revision),
-        footer.start,
-        &planned.coordinate,
-    )?;
-    let headers = analogue::headers(&footer, &planned.coordinate, planned.run)?;
-    let etag = |headers: &std::collections::HashMap<String, String>| {
-        let found = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag"));
-        found
-            .map(|(_, etag)| etag.clone())
-            .filter(|e| !e.is_empty())
-    };
-    let result = sequence::put_feed(&bucket, &key, &bytes, headers).await;
-    if let Ok(response) = &result
-        && (200..300).contains(&response.status_code())
-        && let Some(etag) = etag(&response.headers())
-    {
-        return Ok(etag);
-    }
-    // An earlier attempt, or an earlier leader, may have written it.
-    ensure!(
-        sequence::present(&bucket, &key).await?,
-        "BulkOrder not uploaded: {result:?}"
-    );
-    let existing = crate::object_read::if_present(&bucket)?
-        .get_retrying(&key)
-        .await?;
-    ensure!(
-        existing.status_code() == 200,
-        "existing BulkOrder GET returned HTTP {}",
-        existing.status_code()
-    );
-    let (found, range) = analogue::footer(existing.as_slice())?;
-    ensure!(
-        found == index
-            && existing.as_slice()[..range.start] == bytes[..footer.start]
-            && Run::from_headers(&existing.headers())? == Some(planned.run),
-        "conflicting BulkOrder at {key}"
-    );
-    etag(&existing.headers()).context("BulkOrder has no ETag")
-}
-
 /// Has a Jet index changes, and waits until they are published.
 async fn publish(queue: &mpsc::Sender<kernel::Request>, change: Change) -> Result<()> {
     crate::backup::internal(queue, kernel::Operation::Orders(change)).await?;
     Ok(())
 }
 
-struct Flow {
-    revision: Uuid,
-    /// The last event pushed so far.
-    at: BigUint,
-    /// Where its indexed BulkOrders end.
-    end: End,
-    /// Indexed BulkOrders to upload, and what is gathered of the first.
-    unfinished: VecDeque<Planned>,
+/// A BulkOrder in the making.
+struct Draft {
+    manifest: Index,
     body: Body,
 }
-
-/// Makes the Flows' Analogues cover a snapshot, before it is backed up.
-pub struct Archive<'a> {
-    bucket: &'a Site,
-    index: Arc<Connection>,
-    queue: &'a mpsc::Sender<kernel::Request>,
-    /// Bytes at which to end a BulkOrder.
-    target: usize,
-    flows: BTreeMap<String, Flow>,
-    unfinished: BTreeMap<String, VecDeque<Planned>>,
-    waiting: Vec<Request>,
-    waiting_bytes: usize,
+impl Draft {
+    fn new(start: End) -> Self {
+        Self {
+            manifest: Index {
+                lowest: start.milestone + 1u8,
+                coordinate: start.coordinate,
+                ends: vec![],
+                updates: vec![],
+            },
+            body: Body::new(start.crc32c),
+        }
+    }
+    fn push(&mut self, event: Found) {
+        self.body.push(event.piece, event.bytes);
+        self.manifest.ends.push(self.body.len());
+        self.manifest.updates.push(event.update.to_vec());
+    }
+    fn close(self, flow: &str, revision: Uuid) -> Ready {
+        let planned = Planned {
+            flow: flow.into(),
+            manifest: self.manifest,
+            run: self.body.run,
+            etag: String::new(),
+        };
+        Ready {
+            revision,
+            planned,
+            body: self.body,
+        }
+    }
 }
 
-impl<'a> Archive<'a> {
-    /// No other server's or task's changes to the index may be under way.
-    pub fn new(
-        bucket: &'a Site,
-        snapshot: &Snapshot,
-        queue: &'a mpsc::Sender<kernel::Request>,
-        target: usize,
-    ) -> Result<Self> {
-        let index = snapshot.view.connect()?;
-        let mut unfinished = BTreeMap::<String, VecDeque<Planned>>::new();
-        for planned in self::unfinished(&index)? {
-            unfinished
-                .entry(planned.flow.clone())
-                .or_default()
-                .push_back(planned);
-        }
-        Ok(Self {
-            bucket,
-            index,
-            queue,
-            target,
-            flows: BTreeMap::new(),
-            unfinished,
-            waiting: vec![],
-            waiting_bytes: 0,
-        })
+/// A BulkOrder that may be uploaded once the index has it.
+struct Ready {
+    revision: Uuid,
+    planned: Planned,
+    body: Body,
+}
+impl Ready {
+    /// Create it, or find it there, and return its ETag.
+    async fn upload(self, bucket: Bucket) -> Result<(String, BigUint, String)> {
+        let Planned { flow, manifest, .. } = self.planned;
+        let lowest = manifest.lowest.clone();
+        let sealed = analogue::seal(manifest, self.body)?;
+        let etag = analogue::create(&bucket, &prefix(&flow, &self.revision), &sealed).await?;
+        Ok((flow, lowest, etag))
     }
+}
 
-    /// Archive the events of these requests, now or by `finish`. The first pushed
-    /// follow the last backup, whose events are all archived.
-    pub async fn push(&mut self, requests: Vec<Request>) -> Result<()> {
-        for request in requests {
-            self.waiting_bytes += request.bytes().len();
-            self.waiting.push(request);
-        }
-        if self.waiting_bytes >= WINDOW {
-            self.settle().await?;
-        }
-        Ok(())
-    }
-
+/// What a snapshot has for its Flows' BulkOrders.
+struct Source {
+    index: Arc<Connection>,
+    feeds: feeds::Index,
+    spool: Spool,
+}
+impl Source {
     fn row(&self, flow: &str) -> Result<Row> {
         Row::load(&self.index, flow)?.with_context(|| format!("the Jet has not recorded {flow:?}"))
     }
-
-    async fn settle(&mut self) -> Result<()> {
-        self.waiting_bytes = 0;
-        let mut planned = vec![];
+    /// Read again what a planned BulkOrder was planned from.
+    fn again(&self, planned: Planned) -> Result<Ready> {
+        let after = &planned.manifest.lowest - 1u8;
+        let last = planned.end().milestone;
+        let mut draft = Draft::new(End {
+            milestone: after.clone(),
+            coordinate: planned.manifest.coordinate.clone(),
+            crc32c: planned.run.before,
+        });
+        (self.feeds).walk(&self.spool, &planned.flow, &after, usize::MAX, |event| {
+            let more = *event.milestone < last;
+            draft.push(event);
+            Ok(more)
+        })?;
+        let ready = draft.close(&planned.flow, self.row(&planned.flow)?.revision);
+        ensure!(
+            ready.planned == planned,
+            "the Jet's events are not what a BulkOrder of Flow {:?} was planned from",
+            planned.flow
+        );
+        Ok(ready)
+    }
+    /// Plan BulkOrders of all that the Flow has and the index does not.
+    fn plan(&self, flow: &str, target: usize) -> Result<Vec<Ready>> {
+        let row = self.row(flow)?;
+        let mut end = end(&self.index, flow)?;
         let mut ready = vec![];
-        let mut drafts = BTreeMap::<String, (End, Body)>::new();
-        for request in std::mem::take(&mut self.waiting) {
-            for (name, before, events) in request.appends() {
-                let mut events = events.peekable();
-                // A null feed may name a Flow that has no row.
-                if events.peek().is_none() {
-                    continue;
+        let mut draft = None;
+        if end.milestone < row.at.milestone {
+            let after = end.milestone.clone();
+            (self.feeds).walk(&self.spool, flow, &after, usize::MAX, |event| {
+                let more = *event.milestone < row.at.milestone;
+                let drafted = draft.get_or_insert_with(|| Draft::new(end.clone()));
+                drafted.push(event);
+                if (drafted.body.len() >= target || drafted.manifest.ends.len() >= EVENTS || !more)
+                    && let Some(full) = draft.take()
+                {
+                    let full = full.close(flow, row.revision);
+                    end = full.planned.end();
+                    ready.push(full);
                 }
-                if !self.flows.contains_key(name) {
-                    let flow = Flow {
-                        revision: self.row(name)?.revision,
-                        at: before.milestone.clone(),
-                        end: end(&self.index, name)?,
-                        unfinished: self.unfinished.remove(name).unwrap_or_default(),
-                        body: Body::default(),
-                    };
-                    ensure!(
-                        flow.at <= flow.end.milestone,
-                        "events of Flow {name:?} before its deltaflow are not archived"
-                    );
-                    self.flows.insert(name.clone(), flow);
-                }
-                let flow = self.flows.get_mut(name).expect("just inserted");
-                ensure!(
-                    flow.at == before.milestone,
-                    "Flow {name:?} is not where its deltaflow was"
-                );
-                for event in events {
-                    flow.at += 1u8;
-                    if flow.at > flow.end.milestone {
-                        let (_, body) = drafts
-                            .entry(name.clone())
-                            .or_insert_with(|| (flow.end.clone(), Body::default()));
-                        body.push(&event);
-                        if body.bytes.len() >= self.target
-                            && let Some((start, body)) = drafts.remove(name)
-                        {
-                            let (order, end) = close(name, start, &body);
-                            flow.end = end;
-                            planned.push((flow.revision, order, body));
-                        }
-                        continue;
-                    }
-                    let Some(first) = flow.unfinished.front() else {
-                        continue;
-                    };
-                    if first.order.covers(&flow.at) {
-                        flow.body.push(&event);
-                        if &flow.at + 1u8 == first.order.highest
-                            && let Some(order) = flow.unfinished.pop_front()
-                        {
-                            ready.push((flow.revision, order, std::mem::take(&mut flow.body)));
-                        }
-                    }
-                }
-            }
+                Ok(more)
+            })?;
         }
-        for (name, (start, body)) in drafts {
-            let flow = self.flows.get_mut(&name).expect("drafted above");
-            let (order, end) = close(&name, start, &body);
-            flow.end = end;
-            planned.push((flow.revision, order, body));
-        }
-        self.upload(ready).await?;
-        let mut planned = planned.into_iter();
-        loop {
-            let orders: Vec<_> = planned.by_ref().take(CHANGES).collect();
-            if orders.is_empty() {
-                return Ok(());
-            }
-            let rows = orders.iter().map(|(_, order, _)| order.clone()).collect();
-            publish(self.queue, Change::Plan(rows)).await?;
-            self.upload(orders).await?;
-        }
-    }
-
-    /// Upload BulkOrders that the published index has, and record their ETags.
-    async fn upload(&self, orders: Vec<(Uuid, Planned, Body)>) -> Result<()> {
-        let mut uploads = JoinSet::new();
-        let mut done = vec![];
-        for (revision, planned, body) in orders {
-            if uploads.len() >= UPLOADS {
-                done.push(uploads.join_next().await.context("missing upload")???);
-            }
-            let bucket = Bucket::clone(self.bucket);
-            uploads.spawn(async move {
-                let (flow, lowest) = (planned.flow.clone(), planned.order.lowest.clone());
-                let etag = upload(bucket, revision, planned, body).await?;
-                Ok::<_, anyhow::Error>((flow, lowest, etag))
-            });
-        }
-        while let Some(uploaded) = uploads.join_next().await {
-            done.push(uploaded??);
-        }
-        for done in done.chunks(CHANGES) {
-            publish(self.queue, Change::Complete(done.to_vec())).await?;
-        }
-        Ok(())
-    }
-
-    /// Finish, and check that every Flow's BulkOrders end where the snapshot has it.
-    pub async fn finish(mut self) -> Result<()> {
-        self.settle().await?;
-        if let Some(flow) = self.unfinished.keys().next() {
-            bail!("events of Flow {flow:?}'s planned BulkOrders are gone");
-        }
-        for (name, flow) in &self.flows {
-            let row = self.row(name)?;
-            let end = End {
-                milestone: row.at.milestone,
-                coordinate: row.coordinate,
-                crc32c: row.crc32c,
-            };
-            ensure!(
-                flow.unfinished.is_empty() && flow.end == end,
-                "BulkOrders of Flow {name:?} end elsewhere than its events"
-            );
-        }
-        Ok(())
+        let last = End {
+            milestone: row.at.milestone,
+            coordinate: row.coordinate,
+            crc32c: row.crc32c,
+        };
+        ensure!(
+            end == last,
+            "BulkOrders of Flow {flow:?} would end elsewhere than its events"
+        );
+        Ok(ready)
     }
 }
 
-/// The BulkOrder that `body` makes from `start`, and where it ends.
-fn close(flow: &str, start: End, body: &Body) -> (Planned, End) {
-    let lowest = start.milestone + 1u8;
-    let planned = Planned {
-        flow: flow.into(),
-        order: analogue::Order {
-            highest: &lowest + body.ends.len(),
-            lowest,
-        },
-        coordinate: start.coordinate,
-        length: body.bytes.len(),
-        run: Run {
-            before: start.crc32c,
-            after: checksum::append(start.crc32c, &body.bytes),
-        },
-        etag: String::new(),
-    };
-    let end = planned.end();
-    (planned, end)
+/// Upload BulkOrders that the published index has, and record their ETags.
+async fn upload(
+    bucket: &Site,
+    queue: &mpsc::Sender<kernel::Request>,
+    ready: Vec<Ready>,
+) -> Result<()> {
+    let mut uploads = JoinSet::new();
+    let mut done = vec![];
+    for ready in ready {
+        if uploads.len() >= UPLOADS {
+            done.push(uploads.join_next().await.context("missing upload")???);
+        }
+        uploads.spawn(ready.upload(Bucket::clone(bucket)));
+    }
+    while let Some(uploaded) = uploads.join_next().await {
+        done.push(uploaded??);
+    }
+    for done in done.chunks(CHANGES) {
+        publish(queue, Change::Complete(done.to_vec())).await?;
+    }
+    Ok(())
+}
+
+/// Make the Flows' Analogues cover a snapshot, before it is backed up. BulkOrders end at
+/// `target` bytes. No other server's or task's changes to the index may be under way.
+pub async fn archive(
+    bucket: &Site,
+    snapshot: &Snapshot,
+    queue: &mpsc::Sender<kernel::Request>,
+    target: usize,
+) -> Result<()> {
+    let source = Arc::new(Source {
+        index: snapshot.view.connect()?,
+        feeds: snapshot.feeds.clone(),
+        spool: snapshot.spool.clone(),
+    });
+    let from = source.clone();
+    let (mut old, flows) = tokio::task::spawn_blocking(move || {
+        let old = VecDeque::from(unfinished(&from.index)?);
+        Ok::<_, anyhow::Error>((old, from.feeds.flows()?))
+    })
+    .await??;
+    while !old.is_empty() {
+        let count = old.len().min(CHANGES);
+        let some: Vec<_> = old.drain(..count).collect();
+        let from = source.clone();
+        let again = move || {
+            let again = some.into_iter().map(|planned| from.again(planned));
+            again.collect::<Result<Vec<_>>>()
+        };
+        let ready = tokio::task::spawn_blocking(again).await??;
+        upload(bucket, queue, ready).await?;
+    }
+    let mut flows = flows.into_iter();
+    let mut planned = VecDeque::<Ready>::new();
+    loop {
+        // Read enough for the next change.
+        let from = source.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let mut events: usize = planned.iter().map(|r| r.planned.manifest.ends.len()).sum();
+            while planned.len() < CHANGES
+                && events < PLANNED
+                && let Some(flow) = flows.next()
+            {
+                for ready in from.plan(&flow, target)? {
+                    events += ready.planned.manifest.ends.len();
+                    planned.push_back(ready);
+                }
+            }
+            Ok::<_, anyhow::Error>((flows, planned))
+        });
+        (flows, planned) = read.await??;
+        let (mut ready, mut events) = (vec![], 0);
+        while ready.len() < CHANGES
+            && events < PLANNED
+            && let Some(next) = planned.pop_front()
+        {
+            events += next.planned.manifest.ends.len();
+            ready.push(next);
+        }
+        if ready.is_empty() {
+            return Ok(());
+        }
+        let rows = ready.iter().map(|ready| ready.planned.clone()).collect();
+        publish(queue, Change::Plan(rows)).await?;
+        upload(bucket, queue, ready).await?;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        deltaflow::{Append, Draft, Position, encode},
+        deltaflow::{Append, Position, encode},
         envbuf,
         kernel::{Commit, Graph, Node, Operation},
         reservoir::Reservoir,
         timeline::{Prepared, Stager, State},
         turso,
     };
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const REVISION: Uuid = uuid::uuid!("00000000-0000-4000-8000-000000000007");
 
     /// Append `events` equal events to an empty Flow.
     fn append(stager: &mut Stager, events: usize) -> Result<(Vec<u8>, Prepared)> {
@@ -528,10 +511,24 @@ mod tests {
         let events = vec![(b"id".to_vec(), event.clone()); events];
         let at = Position::default();
         let request = encode(&BTreeMap::from([("a".into(), Append { at, events })]))?;
-        let revision = uuid::uuid!("00000000-0000-4000-8000-000000000007");
-        let mut draft = Draft::default();
-        draft.decide(Request::decode(request)?, |_| Ok(Some(Row::new(revision))))?;
+        let mut draft = crate::deltaflow::Draft::default();
+        draft.decide(Request::decode(request)?, |_| Ok(Some(Row::new(REVISION))))?;
         Ok((event, stager.prepare_deltaflow(&draft)?))
+    }
+
+    /// A backup of this, with what it needs to be accepted.
+    fn graph(snapshot: &Snapshot) -> Result<Graph> {
+        let nodes = [turso::ID, kernel::ID].map(|id| {
+            let node = Node::new(turso::PAGE_SIZE as u64, event::digest(id.as_bytes()));
+            (id.into(), node)
+        });
+        Graph::new(&snapshot.prefix, nodes.into())
+    }
+    fn commit(viewpoint: String, graph: Graph) -> Result<Operation> {
+        let etags = graph.databases.values();
+        let etags = etags.map(|n| (n.id.clone(), "verified".into())).collect();
+        let command = Commit::new(viewpoint, graph)?;
+        Ok(Operation::Commit { command, etags })
     }
 
     /// The index refuses gaps, overlaps, events that do not exist, and a backup while
@@ -547,46 +544,39 @@ mod tests {
         let snapshot = appended.snapshot().context("no snapshot")?;
         let mut journal = vec![appended];
         let planned = |start: &End, events: usize| {
-            let body = Body {
-                bytes: event.repeat(events),
-                ends: vec![0; events],
-                updates: vec![],
-            };
-            close("a", start.clone(), &body)
+            let mut draft = Draft::new(start.clone());
+            for _ in 0..events {
+                draft.push(Found {
+                    milestone: &BigUint::ZERO,
+                    update: b"id",
+                    piece: event.clone().into(),
+                    bytes: &event,
+                });
+            }
+            let planned = draft.close("a", Uuid::nil()).planned;
+            let end = planned.end();
+            (planned, end)
         };
         let (first, end) = planned(&End::default(), 2);
         let (second, last) = planned(&end, 2);
         let (beyond, _) = planned(&last, 1);
         let (long, _) = planned(&End::default(), 5);
-        let misplaced = Planned {
-            coordinate: &second.coordinate + 8u8,
-            ..second.clone()
-        };
+        let mut mislabeled = second.clone();
+        mislabeled.manifest.updates.pop();
+        let mut misplaced = second.clone();
+        misplaced.manifest.coordinate += 8u8;
         let plan = |orders: &[&Planned]| Change::Plan(orders.iter().copied().cloned().collect());
         let complete = |order: &Planned| {
             Change::Complete(vec![(
                 "a".into(),
-                order.order.lowest.clone(),
+                order.manifest.lowest.clone(),
                 "\"e\"".into(),
             )])
         };
-        let graph = Graph::new(
-            &snapshot.prefix,
-            [turso::ID, kernel::ID]
-                .map(|id| {
-                    let node = Node::new(turso::PAGE_SIZE as u64, event::digest(id.as_bytes()));
-                    (id.into(), node)
-                })
-                .into(),
-        )?;
-        let etags = graph.databases.values();
-        let etags = etags.map(|n| (n.id.clone(), "verified".into())).collect();
+        let graph = graph(&snapshot)?;
         let (reserved, viewpoint) = stager.prepare_kernel(Operation::Reserve(graph.clone()))?;
         journal.push(reserved);
-        let backup = Operation::Commit {
-            command: Commit::new(viewpoint.decimal(), graph)?,
-            etags,
-        };
+        let backup = commit(viewpoint.decimal(), graph)?;
 
         let steps = [
             (plan(&[&second]), false),
@@ -595,6 +585,7 @@ mod tests {
             (plan(&[&first]), true),
             (plan(&[&first]), false),
             (plan(&[&misplaced]), false),
+            (plan(&[&mislabeled]), false),
             (complete(&first), true),
             // All of a change, or none of it.
             (plan(&[&second, &beyond]), false),
@@ -611,9 +602,20 @@ mod tests {
         }
 
         let mut replayed = jet();
+        let mut shown = vec![];
         for prepared in &journal {
             replayed.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
+            // A reader is shown an object once it is known to be there.
+            let rows = Rows::of(prepared.snapshot().context("no snapshot")?.view.connect()?);
+            let found = find(&rows, ("a", &uuid::Uuid::nil()), &1u8.into(), None)?;
+            shown.push(found.map(|part| part.range));
+            let known = replayed
+                .bulk_orders()?
+                .first()
+                .map(|order| order.etag.len());
+            assert_eq!(shown.last().unwrap().is_some(), known > Some(0));
         }
+        assert_eq!(shown.last().unwrap(), &Some(event.len()..2 * event.len()));
         let done = |order: Planned| Planned {
             etag: "\"e\"".into(),
             ..order
@@ -623,5 +625,243 @@ mod tests {
         let last = replayed.snapshot()?.context("no snapshot")?;
         assert_eq!(last.activity, snapshot.activity);
         Ok(())
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// Requests in one event, each with how many events it appends to which Flow.
+        Append(Vec<(usize, usize)>),
+        /// The same, but it fails.
+        Fail(Vec<(usize, usize)>),
+        /// Plan BulkOrders of all that a Flow has.
+        Plan(usize),
+        /// Upload one of those that were not.
+        Complete(usize),
+        /// Back up all that there is, appending this before the backup commits.
+        Backup(Vec<(usize, usize)>),
+        /// Its parts: plan and upload everything, then commit.
+        Archive,
+        Commit,
+    }
+    const FLOWS: [&str; 2] = ["a", "b"];
+    #[derive(Clone, Default)]
+    struct Flow {
+        /// Update ids and events.
+        events: Vec<(Vec<u8>, Vec<u8>)>,
+        orders: Vec<Planned>,
+    }
+    impl Flow {
+        /// Events before the first that is in no BulkOrder known to be there.
+        fn archived(&self) -> usize {
+            let first = self.orders.iter().find(|order| order.etag.is_empty());
+            let end = match first {
+                Some(order) => order.manifest.lowest.clone(),
+                None => match self.orders.last() {
+                    Some(last) => last.manifest.order().highest,
+                    None => return 0,
+                },
+            };
+            usize::try_from(end - 1u8).unwrap()
+        }
+    }
+    type Model = [Flow; 2];
+
+    fn source(snapshot: &Snapshot) -> Result<Source> {
+        Ok(Source {
+            index: snapshot.view.connect()?,
+            feeds: snapshot.feeds.clone(),
+            spool: snapshot.spool.clone(),
+        })
+    }
+    /// A snapshot finds every event that no BulkOrder has, from any on, and can read again
+    /// what those to be uploaded were planned from.
+    fn check(snapshot: &Snapshot, model: &Model) -> Result<()> {
+        let source = source(snapshot)?;
+        for (name, flow) in FLOWS.iter().zip(model) {
+            let count = flow.events.len();
+            for after in flow.archived()..=count {
+                let mut found = vec![];
+                (source.feeds).walk(&source.spool, name, &after.into(), usize::MAX, |event| {
+                    assert_eq!(*event.milestone, (after + found.len() + 1).into());
+                    assert_eq!(event.piece.read()?, event.bytes);
+                    found.push((event.update.to_vec(), event.bytes.to_vec()));
+                    Ok(after + found.len() < count)
+                })?;
+                assert!(found == flow.events[after..], "{name} after {after}");
+            }
+            for planned in flow.orders.iter().filter(|order| order.etag.is_empty()) {
+                let bytes = source.again(planned.clone())?.body.read()?;
+                let first = usize::try_from(&planned.manifest.lowest - 1u8)?;
+                let events = &flow.events[first..first + planned.manifest.ends.len()];
+                let events: Vec<_> = events.iter().flat_map(|(_, bytes)| bytes.clone()).collect();
+                assert_eq!(bytes, events);
+            }
+        }
+        // Those are to be archived. Others may be named until a backup covers their file.
+        let left = FLOWS.iter().zip(model);
+        let left = left.filter(|(_, flow)| flow.archived() < flow.events.len());
+        let left: BTreeSet<_> = left.map(|(name, _)| name.to_string()).collect();
+        assert!(source.feeds.flows()?.is_superset(&left));
+        Ok(())
+    }
+    fn append_all(
+        stager: &mut Stager,
+        model: &mut Model,
+        n: usize,
+        sent: &[(usize, usize)],
+    ) -> Result<Prepared> {
+        let mut draft = crate::deltaflow::Draft::default();
+        for &(flow, count) in sent {
+            let had = &mut model[flow].events;
+            let at = Position {
+                milestone: had.len().into(),
+                update: had.last().map(|last| last.0.clone()).unwrap_or_default(),
+            };
+            let events: Vec<_> = (0..count)
+                .map(|i| {
+                    let content = vec![n as u8; 8 * (had.len() + i) % 90];
+                    let event = envbuf::nest(&envbuf::wrap(&content)?)?;
+                    Ok((format!("{n} {}", had.len() + i).into_bytes(), event))
+                })
+                .collect::<Result<_>>()?;
+            had.extend(events.iter().cloned());
+            let append = Append { at, events };
+            let request = encode(&BTreeMap::from([(FLOWS[flow].into(), append)]))?;
+            draft.decide(Request::decode(request)?, |flow| {
+                let row = stager.flow(flow)?;
+                Ok(Some(row.unwrap_or_else(|| Row::new(REVISION))))
+            })?;
+        }
+        stager.prepare_deltaflow(&draft)
+    }
+    fn play(steps: Vec<Step>) -> Result<()> {
+        let jet = || State {
+            reservoir: Reservoir::Jet,
+            ..Default::default()
+        };
+        let mut stager = jet().into_stager();
+        let mut model = Model::default();
+        let mut journal: Vec<(Prepared, Model)> = vec![];
+        let mut archived: Option<(Snapshot, usize)> = None;
+        let mut steps: VecDeque<_> = steps.into();
+        let count = |model: &Model| model.iter().map(|flow| flow.events.len()).sum::<usize>();
+        let mut n = 0;
+        while let Some(step) = steps.pop_front() {
+            n += 1;
+            let prepared = match step {
+                Step::Append(sent) => append_all(&mut stager, &mut model, n, &sent)?,
+                Step::Fail(sent) => {
+                    let failed = stager
+                        .fail(|stager| append_all(stager, &mut model.clone(), n, &sent).map(drop));
+                    assert!(failed.is_err());
+                    continue;
+                }
+                Step::Plan(flow) => {
+                    let Some((last, _)) = journal.last() else {
+                        continue;
+                    };
+                    if model[flow].events.is_empty() {
+                        continue;
+                    }
+                    let snapshot = last.snapshot().context("no snapshot")?;
+                    let ready = source(&snapshot)?.plan(FLOWS[flow], 200)?;
+                    let planned: Vec<_> = ready.into_iter().map(|ready| ready.planned).collect();
+                    if planned.is_empty() {
+                        continue;
+                    }
+                    model[flow].orders.extend(planned.iter().cloned());
+                    let change = Operation::Orders(Change::Plan(planned));
+                    stager.prepare_kernel(change)?.0
+                }
+                Step::Complete(which) => {
+                    let orders = model.iter_mut().flat_map(|flow| &mut flow.orders);
+                    let mut left: Vec<_> = orders.filter(|order| order.etag.is_empty()).collect();
+                    if left.is_empty() {
+                        continue;
+                    }
+                    let which = which % left.len();
+                    let order = &mut left[which];
+                    order.etag = "\"e\"".into();
+                    let (flow, lowest) = (order.flow.clone(), order.manifest.lowest.clone());
+                    let done = Change::Complete(vec![(flow, lowest, order.etag.clone())]);
+                    stager.prepare_kernel(Operation::Orders(done))?.0
+                }
+                Step::Backup(sent) => {
+                    steps.push_front(Step::Commit);
+                    if !sent.is_empty() {
+                        steps.push_front(Step::Append(sent));
+                    }
+                    steps.push_front(Step::Archive);
+                    continue;
+                }
+                Step::Archive => {
+                    let orders = model.iter().flat_map(|flow| &flow.orders);
+                    let left = orders.filter(|order| order.etag.is_empty()).count();
+                    if left > 0 {
+                        steps.push_front(Step::Archive);
+                        steps.push_front(Step::Complete(0));
+                    } else if let Some(flow) = (0..2).find(|&n| {
+                        let flow = &model[n];
+                        flow.archived() < flow.events.len()
+                    }) {
+                        steps.push_front(Step::Archive);
+                        steps.push_front(Step::Plan(flow));
+                    } else if let Some((last, _)) = journal.last() {
+                        archived = last.snapshot().map(|last| (last, count(&model)));
+                    }
+                    continue;
+                }
+                Step::Commit => {
+                    let mut orders = model.iter().flat_map(|flow| &flow.orders);
+                    if orders.any(|order| order.etag.is_empty()) {
+                        continue;
+                    }
+                    let Some((snapshot, events)) = archived.take() else {
+                        continue;
+                    };
+                    let graph = graph(&snapshot)?;
+                    let reserve = Operation::Reserve(graph.clone());
+                    let (reserved, viewpoint) = stager.prepare_kernel(reserve)?;
+                    journal.push((reserved, model.clone()));
+                    let backup = commit(viewpoint.decimal(), graph)?;
+                    let committed = stager.prepare_kernel(backup)?.0;
+                    // If it has every event, nothing is kept for longer.
+                    if events == count(&model) {
+                        let after = committed.snapshot().context("no snapshot")?;
+                        assert!(after.feeds.flows()?.is_empty());
+                    }
+                    committed
+                }
+            };
+            journal.push((prepared, model.clone()));
+        }
+        let mut follower = jet();
+        for (prepared, model) in &journal {
+            // Later events have not changed what an earlier snapshot has.
+            check(&prepared.snapshot().context("no snapshot")?, model)?;
+            follower.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
+            check(&follower.snapshot()?.context("no snapshot")?, model)?;
+        }
+        Ok(())
+    }
+    fn steps() -> impl Strategy<Value = Vec<Step>> {
+        let requests = |least| prop::collection::vec((0..2usize, 1..6usize), least..4);
+        let step = prop_oneof![
+            4 => requests(1).prop_map(Step::Append),
+            1 => requests(1).prop_map(Step::Fail),
+            2 => (0..2usize).prop_map(Step::Plan),
+            4 => any::<usize>().prop_map(Step::Complete),
+            3 => requests(0).prop_map(Step::Backup),
+        ];
+        prop::collection::vec(step, 1..16)
+    }
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(
+            std::env::var("PROPTEST_CASES").ok().and_then(|n| n.parse().ok()).unwrap_or(24)
+        ))]
+        #[test]
+        fn every_event_is_in_a_bulk_order_or_on_disk(steps in steps()) {
+            play(steps).unwrap();
+        }
     }
 }

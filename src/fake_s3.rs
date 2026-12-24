@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -78,6 +79,8 @@ pub struct Object {
     pub meta: Vec<(String, String)>,
     /// The bucket that stored it, or empty for the test's own writes.
     pub writer: String,
+    /// Whether it came with a `Content-MD5`, which was right.
+    pub checked: bool,
 }
 
 #[derive(Default)]
@@ -86,7 +89,11 @@ pub struct Store {
     etags: u64,
     /// The status of each bucket's last released gated request.
     pub last: BTreeMap<String, u16>,
+    /// Keys that servers got, but not their clients, which say that they are.
+    pub got: Vec<String>,
 }
+/// The header that a client says so with.
+pub const CLIENT: &str = "x-client";
 
 impl Store {
     pub fn fresh(&mut self) -> String {
@@ -106,6 +113,7 @@ impl Store {
             etag,
             meta: vec![],
             writer: String::new(),
+            checked: false,
         };
         self.objects.insert(key, object);
     }
@@ -166,6 +174,10 @@ impl Store {
                 });
             let meta = meta.collect();
             let mut bytes = body.to_vec();
+            let md5 = header("content-md5");
+            if md5.is_some_and(|sent| sent != STANDARD.encode(md5::compute(&bytes).0)) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
             let copied = header("x-amz-copy-source");
             if let Some(source) = copied {
                 let source = source.trim_start_matches('/');
@@ -189,6 +201,7 @@ impl Store {
                 etag: etag.clone(),
                 meta,
                 writer: bucket.to_owned(),
+                checked: md5.is_some(),
             };
             self.objects.insert(key.to_owned(), object);
             return if fail.is_some() {
@@ -207,14 +220,23 @@ impl Store {
         let Some(object) = current else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let mut response = if method == Method::HEAD {
-            StatusCode::OK.into_response()
-        } else {
-            (StatusCode::OK, object.bytes.clone()).into_response()
+        let part = header("range").and_then(|range| {
+            let (start, last) = range.strip_prefix("bytes=")?.split_once('-')?;
+            let last: usize = last.parse().ok()?;
+            object.bytes.get(start.parse().ok()?..=last)
+        });
+        let length = part.map_or(object.bytes.len(), <[u8]>::len);
+        if method == Method::GET && header(CLIENT).is_none() {
+            self.got.push(key.to_owned());
+        }
+        let mut response = match part {
+            _ if method == Method::HEAD => StatusCode::OK.into_response(),
+            Some(part) => (StatusCode::PARTIAL_CONTENT, part.to_vec()).into_response(),
+            None => (StatusCode::OK, object.bytes.clone()).into_response(),
         };
         let headers = response.headers_mut();
         headers.insert("etag", object.etag.parse().unwrap());
-        headers.insert(header::CONTENT_LENGTH, object.bytes.len().into());
+        headers.insert(header::CONTENT_LENGTH, length.into());
         for (name, value) in &object.meta {
             headers.insert(
                 header::HeaderName::from_bytes(name.as_bytes()).unwrap(),

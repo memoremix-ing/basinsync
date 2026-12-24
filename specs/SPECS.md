@@ -25,6 +25,9 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   and confirmed by the Basin, following `../docs/auth-protocol.md`, with servers that
   stop and pushes that are lost, late, or repeated. It leaves what a key may do to
   the server's own tests, and has no driver or clean room yet;
+- `reads.qnt`: reading a Flow from any server, following `../docs/flow-reads.md`:
+  links and what a server's own disk has, with backups, grants that change, servers
+  that are behind, and recovery. It has no driver or clean room yet;
 - `mutants.json`: the safety and trace mutants `check.py` and `compare-specs.py`
   apply.
 

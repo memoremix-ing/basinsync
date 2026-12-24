@@ -2,6 +2,7 @@
 use super::{
     server_auth::{Door, Half},
     server_pipeline::{Answer, Batch, Preparation, Publication, Work, answer_kernel},
+    server_reads::{self, Reads, UNTAKEN_REPLIES},
     server_role::{Desk, Lookup, Peers, Post, Report, Role, Route, Station, Term},
     *,
 };
@@ -49,6 +50,8 @@ const INTENTS: usize = 1024;
 /// How long a client may take to open its connection, and to leave a closing one.
 const OPENING: Duration = Duration::from_secs(10);
 const CLOSING: Duration = Duration::from_secs(10);
+/// How long a client may take none of what waits for it.
+const UNTAKEN: Duration = Duration::from_secs(30);
 /// How long requests wait for a leader once their Jet is told to stop.
 const SEEKING: Duration = Duration::from_secs(1);
 
@@ -82,7 +85,7 @@ pub struct Basin {
 }
 impl Basin {
     /// Each Flow's revision, or `None` once the Basin has caught up without it.
-    async fn revisions(&self, flows: Vec<String>) -> Result<BTreeMap<String, Option<Uuid>>> {
+    pub async fn revisions(&self, flows: Vec<String>) -> Result<BTreeMap<String, Option<Uuid>>> {
         let snapshot = self.published.borrow().clone();
         // A revision never changes, so any published state that has one will do.
         let mut found = tokio::task::spawn_blocking(move || {
@@ -442,17 +445,22 @@ async fn deltaflow(
 #[derive(Clone)]
 pub struct Endpoint {
     route: Route<Message>,
-    published: watch::Receiver<timeline::Prefix>,
-    stop: watch::Receiver<bool>,
+    pub published: watch::Receiver<timeline::Prefix>,
+    pub stop: watch::Receiver<bool>,
     channels: Arc<Semaphore>,
     credit: Arc<Semaphore>,
     /// Shared by clients and followers.
     pub memory: Memory,
     /// The most requests one channel may have unanswered.
     window: usize,
-    door: Arc<Door<Message>>,
+    pub door: Arc<Door<Message>>,
     /// What this connection's client presented.
-    key: Option<Presented>,
+    pub key: Option<Presented>,
+    pub reads: Arc<Reads>,
+    /// This connection's turns to make replies to reads.
+    pub untaken: Arc<Semaphore>,
+    pub basin: Basin,
+    pub bucket: Site,
 }
 
 /// A request handed on, and how its answer comes back.
@@ -729,11 +737,14 @@ fn refusable<T>(result: Result<T>) -> Result<T, Refusal> {
     result.map_err(|error| Refusal::application(error.to_string()))
 }
 
-async fn stopped_by(stop: &mut watch::Receiver<bool>) {
+pub async fn stopped_by(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
 impl Responder for Endpoint {
+    async fn request_stream(&self, request: Payload, output: &mut Sender) -> Result<(), Refusal> {
+        server_reads::serve(self, request, output).await
+    }
     async fn request_channel(&self, input: Receiver, output: &mut Sender) -> Result<(), Refusal> {
         let mut stop = self.stop.clone();
         let Ok(_channel) = self.channels.try_acquire() else {
@@ -926,6 +937,7 @@ fn policy(origins: Arc<[String]>, memory: Memory) -> Policy {
     Policy {
         limits,
         memory,
+        patience: UNTAKEN,
         origins,
     }
 }
@@ -959,7 +971,12 @@ async fn connection(
             }
         }
         let _ = open.send(socket);
-        Ok(Endpoint { key, ..endpoint })
+        let untaken = Arc::new(Semaphore::new(UNTAKEN_REPLIES));
+        Ok(Endpoint {
+            key,
+            untaken,
+            ..endpoint
+        })
     });
     tokio::pin!(serving);
     let socket = tokio::select! {
@@ -1045,13 +1062,20 @@ pub async fn start(
     let (closing, closed) = watch::channel(false);
     let (shutdown, shutdown_rx) = watch::channel(false);
     let snapshots = watch::Sender::new(None);
+    let reads = Arc::new(Reads::default());
+    let following = tokio::spawn(reads.hub.clone().follow(snapshots.subscribe()));
     let gate = basin.gate.clone();
     let place = site.clone();
+    let beside = basin.clone();
     let station = Station::new(site, settings, basin, snapshots, &state, peers);
-    let door = Door::new(gate, place, station.route(), station.published());
+    let door = Door::new(gate, place.clone(), station.route(), station.published());
     let endpoint = Endpoint {
         door: Arc::new(door),
         key: None,
+        reads,
+        untaken: Arc::new(Semaphore::new(UNTAKEN_REPLIES)),
+        basin: beside,
+        bucket: place,
         route: station.route(),
         published: station.published(),
         stop: closed,
@@ -1083,6 +1107,7 @@ pub async fn start(
             Some(ended) => ended,
             None => worker.await,
         };
+        following.abort();
         if let Err(error) = ended.context("Jet worker panicked").and_then(|r| r) {
             tracing::error!(%error, "Jet stopped");
         }

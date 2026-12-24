@@ -205,7 +205,8 @@ pub enum Entry {
         edit: Box<crate::turso::wal::Edit>,
         kernel: Option<Box<crate::turso::wal::Edit>>,
         kernels: Vec<crate::kernel::Commit>,
-        deltas: Vec<crate::deltaflow::Request>,
+        /// Each after where the event has it.
+        deltas: Vec<(usize, crate::deltaflow::Request)>,
         auth: Option<Box<crate::turso::wal::Edit>>,
         intents: Vec<crate::auth::Intent>,
     },
@@ -426,9 +427,11 @@ impl FlowChunks {
     pub fn ranges(&self) -> &[BlobRange] {
         &self.ranges
     }
-    /// Journal a client's deltaflow tuple as it sent it.
-    pub fn append_deltaflow(&mut self, request: &crate::deltaflow::Request) -> Result<()> {
-        self.append_tuple(crate::deltaflow::COMMAND, request.bytes())
+    /// Journal a client's deltaflow tuple as it sent it, and return where.
+    pub fn append_deltaflow(&mut self, request: &crate::deltaflow::Request) -> Result<usize> {
+        let start = self.bytes.len();
+        self.append_tuple(crate::deltaflow::COMMAND, request.bytes())?;
+        Ok(crate::envbuf::at(&self.bytes, start)?.content_start)
     }
     pub fn append_intent(&mut self, intent: &crate::auth::Intent) -> Result<()> {
         self.append_tuple(crate::auth::COMMAND, intent.bytes())
@@ -680,9 +683,8 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
             Viewpoint::parse(&body.viewpoint)?;
             kernels.push(body);
         } else if path == crate::deltaflow::COMMAND {
-            deltas.push(crate::deltaflow::Request::decode(
-                envelope.content.to_vec(),
-            )?);
+            let request = crate::deltaflow::Request::decode(envelope.content.to_vec())?;
+            deltas.push((envelope.content_start + 8, request));
         } else if path == crate::auth::COMMAND {
             intents.push(crate::auth::Intent::decode(envelope.content.to_vec())?);
         } else {

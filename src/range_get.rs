@@ -29,6 +29,19 @@ pub async fn presign(bucket: &Bucket, key: &str, offset: u64, length: u64) -> Re
     .await
 }
 
+/// Part of the object that has this ETag.
+pub async fn presign_exact(
+    bucket: &Bucket,
+    key: &str,
+    etag: &str,
+    range: std::ops::Range<usize>,
+) -> Result<Access> {
+    ensure!(!range.is_empty(), "an empty HTTP byte range");
+    let range = format!("bytes={}-{}", range.start, range.end - 1);
+    let headers = BTreeMap::from([("If-Match".into(), etag.into()), ("Range".into(), range)]);
+    signed_get(bucket, key, headers).await
+}
+
 pub async fn presign_whole(bucket: &Bucket, key: &str) -> Result<Access> {
     signed_get(
         bucket,
@@ -60,6 +73,41 @@ pub async fn presign_write(
         headers.insert(name.to_string(), value.to_str()?.to_owned());
     }
     signed_request(bucket, key, "PUT", headers).await
+}
+
+/// Upload `body` from where it is, and return its ETag.
+pub(crate) async fn put_stream(
+    bucket: &Bucket,
+    key: &str,
+    mut headers: HeaderMap,
+    body: &crate::spool::Body,
+) -> Result<String> {
+    use base64::Engine;
+    let md5 = base64::engine::general_purpose::STANDARD.encode(body.md5());
+    headers.insert("content-md5", md5.parse()?);
+    headers.insert("content-length", body.len().into());
+    let headers = headers.iter();
+    let headers = headers.map(|(k, v)| Ok((k.to_string(), v.to_str()?.to_owned())));
+    let access = signed_request(bucket, key, "PUT", headers.collect::<Result<_>>()?).await?;
+    let mut request = bucket.http_client().put(&access.url);
+    for (name, value) in access.headers {
+        request = request.header(name, value);
+    }
+    if let Some(timeout) = bucket.request_timeout {
+        request = request.timeout(timeout);
+    }
+    let body = reqwest::Body::wrap_stream(body.clone().stream());
+    let sent = request.body(body).send().await;
+    let response = sent.map_err(|error| error.without_url())?;
+    ensure!(
+        response.status().is_success(),
+        "PUT returned HTTP {}",
+        response.status()
+    );
+    let etag = response.headers().get("etag").context("no ETag")?;
+    let etag = etag.to_str()?;
+    ensure!(!etag.is_empty(), "an empty ETag");
+    Ok(etag.to_owned())
 }
 
 // Sort by header name, not by the concatenated `name:value`: prefix names such
