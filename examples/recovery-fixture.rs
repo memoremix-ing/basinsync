@@ -16,6 +16,7 @@ async fn main() -> Result<()> {
             for n in 0..count {
                 let blob = vec![(n % 251) as u8; length];
                 let marker = basinsync::event::Marker {
+                    covers: None,
                     viewpoint: (n + 1).to_string(),
                     sha384: basinsync::event::digest(&blob),
                     blob,

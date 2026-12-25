@@ -6,6 +6,8 @@ struct World {
     writer: timeline::Stager,
     replay: timeline::State,
     snapshot: Option<timeline::Snapshot>,
+    /// Every event so far.
+    log: Vec<Vec<u8>>,
 }
 impl World {
     fn new() -> Self {
@@ -13,7 +15,17 @@ impl World {
             writer: timeline::State::default().into_stager(),
             replay: timeline::State::default(),
             snapshot: None,
+            log: vec![],
         }
+    }
+    /// Go on as a server that recovers from every event.
+    fn restart(&mut self) -> Result<()> {
+        let mut state = timeline::State::default();
+        for (n, bytes) in self.log.iter().enumerate() {
+            state.apply_entry((n + 1).into(), bytes)?;
+        }
+        self.writer = state.into_stager();
+        Ok(())
     }
     fn apply(&mut self, prepared: timeline::Prepared) -> Result<()> {
         let event::Entry::Wal { edit, .. } = event::decode_entry(prepared.bytes())? else {
@@ -27,6 +39,7 @@ impl World {
             .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
         let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
         self.snapshot = prepared.snapshot();
+        self.log.push(prepared.bytes().to_vec());
         self.replay
             .apply_entry(prepared.milestone().clone(), prepared.bytes())?;
         assert_eq!(self.db().image()?, logical.image()?);
@@ -36,12 +49,7 @@ impl World {
         self.replay.database.as_ref().unwrap()
     }
     fn request(flow: &str, nodes: Vec<heap::Node>) -> heap::Request {
-        heap::Request {
-            flow: flow.into(),
-            viewpoint: Viewpoint::first().next(),
-            nodes: nodes.into_iter().map(Ok).collect(),
-            proofs: BTreeMap::new(),
-        }
+        heap::tests::held(heap::tests::stage(flow, Viewpoint::first().next()), nodes)
     }
     fn inspect(&mut self, request: &mut heap::Request) -> Result<()> {
         self.writer.inspect_heap(request)?;
@@ -66,6 +74,7 @@ impl World {
             markers: BTreeMap::from([(
                 flow.into(),
                 event::Marker {
+                    covers: None,
                     context: Default::default(),
                     edges: Default::default(),
                     verified: Default::default(),
@@ -79,17 +88,21 @@ impl World {
     }
     fn maintenance(
         &mut self,
-        tasks: Vec<cleanup::Task>,
+        tasks: Vec<cleanup::Due>,
         detaching: Vec<cleanup::Freed>,
         erased: Vec<cleanup::Freed>,
     ) -> Result<bool> {
+        let tasks = tasks.into_iter().map(|due| due.task);
         let command = cleanup::Command {
-            tasks,
+            tasks: tasks.map(cleanup::Sweep::ending).collect(),
             detaching,
             erased,
             freed_at: cleanup::now()?,
             edge_limit: 1,
         };
+        self.clean(command)
+    }
+    fn clean(&mut self, command: cleanup::Command) -> Result<bool> {
         let before = State::from_image(&self.db().image()?)?;
         let prepared = self.writer.prepare_cleanup(command.clone())?;
         if let Some(prepared) = prepared {
@@ -300,6 +313,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         markers: BTreeMap::from([(
             "graph".into(),
             event::Marker {
+                covers: None,
                 context: Default::default(),
                 viewpoint: "2".into(),
                 sha384: event::digest(&[]),
@@ -431,6 +445,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         markers: BTreeMap::from([(
             "other".into(),
             event::Marker {
+                covers: None,
                 context: Default::default(),
                 viewpoint: "1".into(),
                 sha384: event::digest(&[]),
@@ -477,4 +492,321 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     assert!(work.marking.marked.is_empty());
     assert!(w.db().marking_task(&empty)?);
     Ok(())
+}
+
+/// A Flow's events and leases, as clients, the Jet and the bucket have them.
+#[derive(Default)]
+struct Leased {
+    /// The nodes that each event relies on, and the strength it leaves its Flow at.
+    events: Vec<(BTreeSet<u8>, u8)>,
+    /// How many of them are in BulkOrders.
+    flushed: usize,
+    /// How many some CommitMarker's state includes, and how many its sweeps may act on.
+    covered: usize,
+    /// What clients were told is leased, whether or not it still is.
+    told: BTreeSet<(u8, u8)>,
+}
+impl Leased {
+    fn strength_at(&self, count: usize) -> u8 {
+        count.checked_sub(1).map_or(0, |last| self.events[last].1)
+    }
+    fn strength(&self) -> u8 {
+        self.strength_at(self.events.len())
+    }
+}
+/// Zero stands for the empty strength, and each is a prefix of the next.
+fn strength(level: u8) -> Vec<u8> {
+    match level {
+        0 => vec![],
+        _ => vec![1; usize::from(level)],
+    }
+}
+/// A Milestone that no Flow here reaches.
+const NEVER: usize = 1000;
+
+#[derive(Clone, Debug)]
+enum Step {
+    /// Lease nodes `above` the least strength there is, and stage them too or not.
+    Lease {
+        nodes: BTreeSet<u8>,
+        above: u8,
+        staged: bool,
+    },
+    /// Append events that rely on what of `nodes` is leased, and raise the strength.
+    Deliver {
+        nodes: BTreeSet<u8>,
+        count: usize,
+        raise: u8,
+    },
+    /// Upload BulkOrders of all events.
+    Flush,
+    /// Commit a marker that retains what of `nodes` is retained, and covers all events but
+    /// the last few, nothing, or an event that never comes.
+    Commit {
+        nodes: BTreeSet<u8>,
+        covers: Option<usize>,
+    },
+    Sweep(usize),
+    Restart,
+}
+
+struct Leases {
+    world: World,
+    flows: [Leased; 2],
+}
+impl Leases {
+    const FLOWS: [&str; 2] = ["f", "g"];
+    fn node(n: u8) -> heap::Node {
+        node(0, n, &[])
+    }
+    fn live(&self, n: u8) -> Result<bool> {
+        let row = self.world.replay.database.as_ref();
+        let row = row.map(|db| db.heap_node(&Self::node(n).id)).transpose()?;
+        Ok(row.flatten().is_some_and(|row| row.freed.is_empty()))
+    }
+    fn strength(&self, flow: &str) -> Result<Option<Vec<u8>>> {
+        let db = self.world.replay.database.as_ref();
+        Ok(db.map(|db| db.strength(flow)).transpose()?.flatten())
+    }
+    fn lease(&mut self, at: usize, nodes: &BTreeSet<u8>, level: u8, staged: bool) -> Result<()> {
+        let flow = Self::FLOWS[at];
+        let least = self.strength(flow)?;
+        let next = self.world.writer.expected(flow)?;
+        let mut request = heap::tests::held(
+            heap::Retainer::Lease {
+                flow: flow.into(),
+                strength: strength(level),
+            },
+            nodes.iter().copied().map(Self::node).collect(),
+        );
+        request.retainers.push(heap::tests::stage(flow, next));
+        if staged {
+            for node in &mut request.nodes {
+                node.as_mut().unwrap().roots.insert(1);
+            }
+        }
+        let (prepared, outcome) = self.world.writer.prepare_heap(&request)?;
+        let refusal = outcome.retainers.get(&0).map(|refusal| refusal.code);
+        let expected = match &least {
+            None => Some("flow_not_found"),
+            Some(least) if strength(level) < *least => Some("lease_too_weak"),
+            Some(_) => None,
+        };
+        assert_eq!(refusal, expected);
+        if let Some(prepared) = prepared {
+            self.world.apply(prepared)?;
+        }
+        for (index, n) in nodes.iter().enumerate() {
+            if outcome.results.contains_key(&index) {
+                self.flows[at].told.insert((*n, level));
+            } else {
+                assert!(expected.is_some() || !self.live(*n)?);
+            }
+        }
+        Ok(())
+    }
+    fn commit(&mut self, at: usize, nodes: &BTreeSet<u8>, covers: Option<usize>) -> Result<()> {
+        let mut verified = BTreeMap::new();
+        for n in nodes {
+            if self.live(*n)? {
+                let id = Self::node(*n).id;
+                let row = self.world.db().heap_node(&id)?.unwrap();
+                let child = heap::Child {
+                    revision: row.revision,
+                    length: row.length,
+                    etag: "\"verified\"".into(),
+                };
+                verified.insert(id, child);
+            }
+        }
+        let flow = &mut self.flows[at];
+        let covers = match covers {
+            Some(NEVER) => Some(NEVER),
+            // Clients cover no less than before.
+            Some(back) => Some(flow.events.len().saturating_sub(back).max(flow.covered)),
+            None => None,
+        };
+        let covers = covers.filter(|covers| *covers > 0);
+        if let Some(covers) = covers.filter(|covers| *covers != NEVER) {
+            flow.covered = covers;
+        }
+        let marker = event::Marker {
+            covers: covers.map(|covers| covers.to_string()),
+            context: Default::default(),
+            edges: verified.keys().cloned().collect(),
+            verified,
+            viewpoint: self.world.writer.expected(Self::FLOWS[at])?.decimal(),
+            sha384: event::digest(&[]),
+            blob: vec![],
+        };
+        let markers = [(Self::FLOWS[at].into(), marker)].into();
+        let prepared = (self.world.writer).prepare(vec![event::FlowCommand { markers }])?;
+        self.world.apply(prepared)
+    }
+    /// Sweep once, as a server does, and tell whether anything was due. `limit` bounds
+    /// the tasks and the edges.
+    fn sweep(&mut self, limit: usize) -> Result<bool> {
+        let Some(snapshot) = &self.world.snapshot else {
+            return Ok(false);
+        };
+        let due = cleanup::scan(snapshot, limit, 1)?.tasks;
+        let later = cleanup::after(std::time::Duration::from_secs(3600))?;
+        let tasks = due.into_iter().map(|due| {
+            let at = Self::FLOWS.iter().position(|flow| *flow == due.task.flow);
+            let flow = &self.flows[at.unwrap()];
+            let covers = due.covers.map(|covers| usize::try_from(covers).unwrap());
+            let then = match covers {
+                None => cleanup::Then::End,
+                Some(covers) if covers > flow.flushed => cleanup::Then::Wait(later.clone()),
+                Some(covers) => cleanup::Then::Raise(strength(flow.strength_at(covers))),
+            };
+            let task = due.task;
+            cleanup::Sweep { task, then }
+        });
+        let command = cleanup::Command {
+            tasks: tasks.collect(),
+            detaching: vec![],
+            erased: vec![],
+            freed_at: cleanup::now()?,
+            edge_limit: limit,
+        };
+        if command.tasks.is_empty() {
+            return Ok(false);
+        }
+        self.world.clean(command)
+    }
+    fn step(&mut self, at: usize, step: Step) -> Result<()> {
+        match step {
+            Step::Lease {
+                nodes,
+                above,
+                staged,
+            } => {
+                let level = self.flows[at].strength().saturating_sub(1) + above;
+                self.lease(at, &nodes, level, staged)?;
+            }
+            Step::Deliver {
+                nodes,
+                count,
+                raise,
+            } => {
+                let flow = &mut self.flows[at];
+                let weakness = flow.strength();
+                let usable = |n: &u8| flow.told.iter().any(|(m, s)| m == n && *s >= weakness);
+                let uses: BTreeSet<_> = nodes.into_iter().filter(usable).collect();
+                // Only the last event of a delta raises.
+                for left in (0..count).rev() {
+                    let strength = weakness + if left == 0 { raise } else { 0 };
+                    flow.events.push((uses.clone(), strength));
+                }
+            }
+            Step::Flush => self.flows[at].flushed = self.flows[at].events.len(),
+            Step::Commit { nodes, covers } => self.commit(at, &nodes, covers)?,
+            Step::Sweep(limit) => {
+                self.sweep(limit)?;
+            }
+            Step::Restart => self.world.restart()?,
+        }
+        self.check()
+    }
+    /// What an event relies on stays until a CommitMarker's state includes the event, and
+    /// the Basin releases nothing that the Jet would still accept.
+    fn check(&self) -> Result<()> {
+        for (name, flow) in Self::FLOWS.iter().zip(&self.flows) {
+            for (uses, _) in &flow.events[flow.covered..] {
+                for n in uses {
+                    assert!(self.live(*n)?, "an event of {name} lost node {n}");
+                }
+            }
+            let known = self.strength(name)?.unwrap_or_default();
+            assert!(known <= strength(flow.strength_at(flow.flushed)));
+        }
+        Ok(())
+    }
+    fn settle(&mut self) -> Result<()> {
+        for _ in 0..300 {
+            if !self.sweep(2)? {
+                return Ok(());
+            }
+            self.check()?;
+        }
+        panic!("sweeps never end");
+    }
+    /// Once a marker covers every event, nothing waits any more, and no lease is left
+    /// that is weaker than its Flow.
+    fn finish(mut self) -> Result<()> {
+        // What waits for an event that never comes is not always due.
+        self.settle()?;
+        for at in [0, 1] {
+            let (none, count, raise) = (BTreeSet::new(), 1, 1);
+            let nodes = none.clone();
+            self.step(
+                at,
+                Step::Deliver {
+                    nodes,
+                    count,
+                    raise,
+                },
+            )?;
+            self.step(at, Step::Flush)?;
+            self.commit(at, &none, Some(0))?;
+        }
+        self.settle()?;
+        let db = self.world.db();
+        assert_eq!(db.heap_counts()?["sweeping_tasks"], 0);
+        let staged = "SELECT retainer FROM userspace_edges WHERE retainer>='_a_' AND retainer<'_b'";
+        let staged = super::cleanup::strings(&db.native.conn, staged, &[])?;
+        assert!(staged.is_empty(), "{staged:?}");
+        for (flow, leased) in Self::FLOWS.iter().zip(&self.flows) {
+            let level = leased.strength();
+            assert_eq!(db.strength(flow)?, Some(strength(level)));
+            for (n, lease) in &leased.told {
+                let window = heap::leasing_window(flow, &strength(*lease));
+                assert_eq!(db.heap_edge(&Self::node(*n).id, &window)?, *lease >= level);
+            }
+        }
+        Ok(())
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(24)))]
+    #[test]
+    fn leases_last_until_a_marker_covers_their_events(
+        steps in proptest::collection::vec((0..2usize, steps()), 1..32)
+    ) {
+        let run = || {
+            let flows = Default::default();
+            let mut leases = Leases { world: World::new(), flows };
+            for (at, step) in steps {
+                leases.step(at, step)?;
+            }
+            leases.finish()
+        };
+        run().unwrap();
+    }
+}
+fn steps() -> impl proptest::strategy::Strategy<Value = Step> {
+    use proptest::prelude::*;
+    let nodes = || proptest::collection::btree_set(0..8u8, 0..4);
+    prop_oneof![
+        4 => (nodes(), 0..4u8, any::<bool>()).prop_map(|(nodes, above, staged)| Step::Lease {
+            nodes,
+            above,
+            staged,
+        }),
+        3 => (nodes(), 1..4usize, 0..2u8).prop_map(|(nodes, count, raise)| Step::Deliver {
+            nodes,
+            count,
+            raise,
+        }),
+        1 => Just(Step::Flush),
+        3 => (nodes(), prop_oneof![
+            Just(None),
+            Just(Some(NEVER)),
+            (0..3usize).prop_map(Some),
+        ]).prop_map(|(nodes, covers)| Step::Commit { nodes, covers }),
+        3 => (1..4usize).prop_map(Step::Sweep),
+        1 => Just(Step::Restart),
+    ]
 }

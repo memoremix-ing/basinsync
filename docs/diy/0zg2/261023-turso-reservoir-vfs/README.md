@@ -58,6 +58,7 @@ CREATE TABLE basin (
 CREATE TABLE flows (
   id TEXT PRIMARY KEY NOT NULL,
   viewpoint TEXT NOT NULL,
+  strength BLOB NOT NULL DEFAULT x'',
   revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK (revision <> '')
 );
 CREATE TABLE marker_ranges (
@@ -78,6 +79,7 @@ The first successful commit, at *Viewpoint*[~][viewpoint] one, inserts the
 *revision*[~][revision] from *Turso's*[~][turso] `uuid` extension. Later commits
 update only `viewpoint`. Recovery restores the *revision*[~][revision] from captured frames.
 Include it in the *Flow object-key patterns*[~][object-keys].
+`strength` stays empty until a later tutorial uses it.
 
 Materialize *Basin Timeline race's*[~][diy/0zg1/261023-basin-timeline-race] blob locations in `marker_ranges`
 in the commit transaction. Its *upstream*[~][upstream] *Milestones*[~][milestone]

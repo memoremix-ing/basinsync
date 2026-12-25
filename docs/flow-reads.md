@@ -19,6 +19,7 @@
 [publication]: <glossary/publication.md>
 [range-get]: <glossary/range-get.md>
 [rsocket]: <rsocket.md>
+[strength]: <glossary/strength.md>
 [timeline]: <glossary/timeline.md>
 [turso-state]: <turso-state.md>
 [update-id]: <glossary/update-id.md>
@@ -67,10 +68,10 @@ ended:
 type ReadflowReply = {
   error: null | { code: string; message: string };
   after: PositiveLexidecimal;
-  updates: Uint8Array[];      // each event's update id
+  through: PositiveLexidecimal;  // the last event's Milestone; after for none
   events: Uint8Array | null;  // a feed of them
   link: null | { url: string; headers: { [name: string]: string } };  // or where it is
-  latest: null | { milestone: PositiveLexidecimal; update: Uint8Array };
+  latest: null | { milestone: PositiveLexidecimal; update: Uint8Array; strength: Uint8Array };
   timelines: { jet: { milestone: PositiveLexidecimal } };
 };
 ```
@@ -79,18 +80,19 @@ type ReadflowReply = {
 readflow-reply = {
   error: { code: tstr, message: tstr } / null,
   after: positive-lexidecimal,
-  updates: [* bstr],                                  ; each event's update id
+  through: positive-lexidecimal,                      ; the last event's Milestone; after for none
   events: bstr / null,                                ; a feed of them
   link: { url: tstr, headers: { * tstr => tstr } } / null,  ; or where it is
-  latest: { milestone: positive-lexidecimal, update: bstr } / null,
+  latest: { milestone: positive-lexidecimal, update: bstr, strength: bstr } / null,
   timelines: { jet: { milestone: positive-lexidecimal } },
 }
 ```
 
-An event's *Milestone*[~][milestone] is `after` plus its place in `updates`, from one.
-`latest` is the *Flow's*[~][flow] last event at `timelines.jet.milestone`, the
+An event's *Milestone*[~][milestone] is `after` plus its place among the events, from one.
+`latest` is the *Flow's*[~][flow] last event, and its *strength*[~][strength], at `timelines.jet.milestone`, the
 *published*[~][publication] prefix that the reply was made from; a client that has it is caught
-up. Without events, `updates` is empty, and `events` and `link` are null. The first reply
+up, and names that event and *strength*[~][strength] to append. Without events, `through`
+is `after`, and `events` and `link` are null. The first reply
 always comes, even so, before a tail waits, but then only from a prefix probed since the
 request arrived.
 
@@ -101,7 +103,7 @@ which ask again from `after`. A browser also needs the bucket to allow its origi
 
 Send a payload only when the client has credit for it, choosing its events then. So a slow
 client delays no other, and one that falls far behind gets links instead of a backlog.
-End a feed before it passes 1 MiB of events and *update ids*[~][update-id], unless its only
+End a feed before it passes 1 MiB of events, unless its only
 event is larger, and a link at the end of its *BulkOrder*[~][bulk-order] or at `through`.
 Close a connection whose client takes nothing that waits for it for 30 seconds.
 
@@ -145,8 +147,8 @@ disk*[~][turso-state], in two parts that it writes as it prepares or replays an 
   *byte coordinates*[~][byte-coordinate] find them, which both kinds of
   *BulkOrder*[~][bulk-order] are *made from*[~][jet-timeline] too;
 - `recent.turso`, an index of them: for each *Flow*[~][flow] that an event appends to, which
-  *Milestones*[~][milestone] it has, their *update ids*[~][update-id], and where in the event
-  they are.
+  *Milestones*[~][milestone] it has, where in the event they are, the *update
+  id*[~][update-id] of each delta, and the *strength*[~][strength] after each event.
 
 No event or backup has the index. Journaling it in `default.turso` would add to every event of
 the *Timeline*[~][timeline] what *deltaflows*[~][jet-timeline] already say. Recovery makes both again

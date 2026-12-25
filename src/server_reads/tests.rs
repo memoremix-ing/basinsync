@@ -4,7 +4,9 @@ use super::*;
 use crate::{
     fake_s3::CLIENT,
     server_auth::tests::{administered, api, create, grants},
-    server_jet::tests::{Client, PATIENCE, at, backing_up, covered, event, request},
+    server_jet::tests::{
+        Client, PATIENCE, STRENGTH, at, backing_up, covered, event, id, request, settings,
+    },
     server_role::tests::{Server, until, with_servers},
 };
 use basinsync::{
@@ -29,6 +31,7 @@ struct Problem {
 struct Latest {
     milestone: String,
     update: serde_bytes::ByteBuf,
+    strength: serde_bytes::ByteBuf,
 }
 #[derive(Debug, Deserialize)]
 struct Link {
@@ -43,7 +46,7 @@ struct Observed {
 struct Payloaded {
     error: Option<Problem>,
     after: String,
-    updates: Vec<serde_bytes::ByteBuf>,
+    through: String,
     events: Option<serde_bytes::ByteBuf>,
     link: Option<Link>,
     latest: Option<Latest>,
@@ -58,7 +61,7 @@ fn number(lexidecimal: &str) -> u64 {
 /// What a client has got of a Flow, and how its read ended.
 #[derive(Debug, Default)]
 struct Got {
-    events: Vec<(Vec<u8>, Vec<u8>)>,
+    events: Vec<Vec<u8>>,
     /// Payloads with links, with feeds, and with neither.
     by: [usize; 3],
     /// The code of its error, "end" if it completed, or "open".
@@ -139,13 +142,16 @@ impl Reading {
         };
         assert_eq!(self.got.end, "open", "a payload after an error");
         let reply: Payloaded = flexbuffers::from_slice(&payload.data)?;
-        self.got.latest = reply
-            .latest
-            .map(|l| (number(&l.milestone), l.update.into_vec()));
+        self.got.latest = reply.latest.map(|latest| {
+            let milestone = number(&latest.milestone);
+            let strength = if milestone > 0 { STRENGTH } else { b"" };
+            assert_eq!(latest.strength, strength);
+            (milestone, latest.update.into_vec())
+        });
         self.got.milestone = number(&reply.timelines["jet"].milestone);
         if let Some(error) = reply.error {
             self.got.end = error.code;
-            assert!(reply.updates.is_empty());
+            assert_eq!(reply.through, reply.after);
             return Ok(true);
         }
         assert_eq!(number(&reply.after), self.after);
@@ -157,15 +163,15 @@ impl Reading {
         };
         self.got.by[kind] += 1;
         let events = envbuf::all(&feed)?;
-        assert_eq!(
-            (events.len(), events.is_empty()),
-            (reply.updates.len(), kind == 2)
-        );
         self.after += events.len() as u64;
-        for (event, update) in events.iter().zip(reply.updates) {
-            let bytes = feed[event.start..event.end].to_vec();
-            self.got.events.push((update.into_vec(), bytes));
-        }
+        assert_eq!(
+            (number(&reply.through), events.is_empty()),
+            (self.after, kind == 2)
+        );
+        let events = events
+            .iter()
+            .map(|event| feed[event.start..event.end].to_vec());
+        self.got.events.extend(events);
         Ok(true)
     }
     async fn finish(mut self) -> Result<Got> {
@@ -202,7 +208,7 @@ async fn append(client: &mut Client, flow: &str, from: u64, to: u64, each: usize
     }
     Ok(milestone)
 }
-fn sent(from: u64, to: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn sent(from: u64, to: u64) -> Vec<Vec<u8>> {
     (from..=to).map(event).collect()
 }
 /// Wait for a backup through the Jet's event `milestone`.
@@ -214,7 +220,7 @@ async fn backed_up(server: &Server, milestone: u64) -> Result<()> {
 fn archiving() -> Settings {
     Settings {
         analogue: analogue::Config {
-            target_bytes: event(80).1.len() * 2,
+            target_bytes: event(80).len() * 2,
             ..backing_up().analogue
         },
         ..backing_up()
@@ -237,10 +243,10 @@ fn every_range_is_whole_everywhere() -> Result<()> {
             backed_up(&one, last).await?;
         }
         one.crash();
-        // The next events stay out of any backup.
+        // The next events stay out of any BulkOrder.
         one.settings = Settings {
             backup_interval: Duration::ZERO,
-            ..archiving()
+            ..settings()
         };
         one.start().await?;
         until("a leader", || one.leads()).await?;
@@ -263,10 +269,7 @@ fn every_range_is_whole_everywhere() -> Result<()> {
                     let last = through.unwrap_or(14).min(14);
                     let range = format!("({after}, {through:?}]: {got:?}");
                     assert_eq!(got.events, sent(after + 1, last), "{range}");
-                    assert_eq!(
-                        (got.end.as_str(), got.latest),
-                        ("end", Some((14, event(14).0)))
-                    );
+                    assert_eq!((got.end.as_str(), got.latest), ("end", Some((14, id(14)))));
                     by = [0, 1, 2].map(|kind| by[kind] + got.by[kind]);
                 }
             }
@@ -429,30 +432,33 @@ fn reads_never_mix_versions() -> Result<()> {
 #[test]
 fn readers_hold_little() -> Result<()> {
     with_servers(async |[mut one, _, _]| {
+        // Nothing gets a BulkOrder, so every reply has its events.
+        one.settings.analogue.target_bytes = 1 << 30;
         one.start().await?;
         let mut client = one.client().await?;
         let large = |n: u64, length: usize| {
-            let bytes = envbuf::nest(&envbuf::wrap(&vec![n as u8; length]).unwrap()).unwrap();
-            (event(n).0, bytes)
+            envbuf::nest(&envbuf::wrap(&vec![n as u8; length]).unwrap()).unwrap()
         };
         let events: Vec<_> = (1..=8)
             .map(|n| large(n, 400_000))
             .chain([large(9, 3 << 20)])
             .collect();
         // Events that take less than what comes with them.
-        let small = (0..60_000).map(|n| (vec![1 + (n % 7) as u8], large(1, 1).1));
-        let small: Vec<_> = small.collect();
+        let small = vec![large(1, 1); 60_000];
         let requests = events.iter().map(|some| ("a", vec![some.clone()]));
         for (n, (flow, events)) in requests.chain([("b", small.clone())]).enumerate() {
             let n = if flow == "a" { n as u64 } else { 0 };
             let append = Append {
                 at: at(n, n),
+                update: id(n + 1),
                 events,
+                weakness: STRENGTH.into(),
+                strength: STRENGTH.into(),
             };
             let request = encode(&BTreeMap::from([(flow.into(), append)]))?;
             assert_eq!(client.ask(request).await?.code(), "ok");
         }
-        let reads = one.process().running.reads.clone().context("no Jet")?;
+        let reads = one.process().running.reads.clone();
         let held = || HELD_REPLIES - reads.held.available_permits();
         let got = read(&client, "a", 0, None).await?;
         assert!(got.events == events && got.by == [0, 5, 0], "{:?}", got.by);

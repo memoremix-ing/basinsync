@@ -13,6 +13,7 @@
 [heap]: <glossary/heap.md>
 [jet]: <glossary/jet.md>
 [kernelspace]: <glossary/kernelspace.md>
+[leasing-window]: <glossary/leasing-window.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
 [milestone]: <glossary/milestone.md>
@@ -23,6 +24,7 @@
 [retainer]: <glossary/retainer.md>
 [revision]: <glossary/revision.md>
 [sha384]: <glossary/sha384.md>
+[strength]: <glossary/strength.md>
 [tombstone]: <glossary/tombstone.md>
 [userspace]: <glossary/userspace.md>
 [viewpoint]: <glossary/viewpoint.md>
@@ -86,15 +88,16 @@ These are *retainer*[~][retainer] identifiers, not additional S3 objects:
 ```text
 _a_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # staging area
 _m_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # CommitMarker
+_w_${flow}/v.${lex(version)}/s.${hex(strength)}    # leasing window
 ```
 
 For *KernelSpace*[~][kernelspace], replace `${flow}` with the internal owner,
-`basin` or `jet`.
+`basin` or `jet`. It has no *leasing windows*[~][leasing-window]. Lowercase hexadecimal
+orders them as their *strengths*[~][strength] are.
 
 An outgoing *node*[~][node] edge uses the parent's `node_id` as its
-*retainer*[~][retainer]. Require `retainer < node`; `_a_`/`_m_` precede `n-`,
+*retainer*[~][retainer]. Require `retainer < node`; `_a_`/`_m_`/`_w_` precede `n-`,
 and complemented *heights*[~][node-height] order parents before children.
-Reserve `_r_` for future *retainers*[~][retainer].
 
 ## Object bodies
 

@@ -12,6 +12,7 @@
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
 [follower-protocol]: <follower-protocol.md>
+[lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
 [message-schemas]: <message-schemas.md>
@@ -55,7 +56,7 @@ Commitflow tuples begin with `Symbol.species`, using the
 *FlexBuffers*[~][flexbuffers] extension encoding, and carry a `markers` map
 keyed by *Flow*[~][flow] id.
 Each entry contains decimal `viewpoint`, hexadecimal *SHA-384*[~][sha384] in
-`sha384`, binary `blob`, *context*[~][context] as `Record<string, string>`, and required `edges` (`[]` for an empty graph) containing derived child *node*[~][node] ids.
+`sha384`, binary `blob`, *context*[~][context] as `Record<string, string>`, required `edges` (`[]` for an empty graph) containing derived child *node*[~][node] ids, and `covers`, the decimal *Milestone*[~][milestone] of the *Flow*[~][flow] that it *covers*[~][lease-protocol] or `null`.
 Write one commitflow tuple per accepted commit, with a single-entry `markers`
 map; readers accept any grouping that keeps each *Flow's*[~][flow]
 *Viewpoints*[~][viewpoint] in order. *Conditional creation*[~][conditional-write] of a

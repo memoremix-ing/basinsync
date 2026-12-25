@@ -97,7 +97,9 @@
     ["plans while another plan is open", "      workerIdle(s),\n", ""],
     ["plans from the last uploaded BulkOrder", "lowest: endOf(plannedBy(timeline, applied.get(s)), f)", "lowest: endOf(uploadedBy(timeline, applied.get(s)), f)"],
     ["plans events that are not published", " and o.highest <= latest.get(o.flow).milestone + 1)", ")"],
-    ["records BulkOrders it has not found", "      .filter(o => objects.keys().contains(o))\n", ""]
+    ["records BulkOrders it has not found", "      .filter(o => objects.keys().contains(o))\n", ""],
+    ["ends a BulkOrder inside a delta", " and a.milestone == o.highest - 1 and a.last))\n    all {", " and a.milestone == o.highest - 1))\n    all {"],
+    ["gives a BulkOrder its first update id", "a.milestone == cuts.get(f) - 1).fold(0", "a.milestone == endOf(plannedBy(timeline, applied.get(s)), f)).fold(0"]
   ],
   "follower": [
     ["overwrites an event", "    not(batch.get(s).landed),\n    not(isEvent(timeline, applied(s) + 1)),\n", "    not(batch.get(s).landed),\n"],
@@ -137,5 +139,31 @@
     ["links to a whole BulkOrder from its middle", "state.flow.slice(read.after, state.orders[n - 1].highest)", "state.flow.slice(if (n > 1) state.orders[n - 2].highest else 0, state.orders[n - 1].highest)"],
     ["gives more than was asked for", "min(most, read.through - read.after) else most", "most else most"],
     ["a tail ends once caught up", "state.flow.length() < read.after or not(read.tail)", "state.flow.length() <= read.after"]
+  ],
+  "leases": [
+    ["releases what later events rely on", "basin' = max(basin, strengthAt(events, coversOf(vp))),", "basin' = max(basin, jet),"],
+    ["releases leases as strong as the Flow", "      l.strength < basin,\n", "      l.strength <= basin,\n"],
+    ["a delta's first event raises the strength", "strength: if (a.length() == count - 1) strength else jet }", "strength: strength }"],
+    ["ignores weakness", "      jet <= weakness,\n", ""],
+    ["ignores a strength below the Flow's", "      jet <= strength,\n", ""],
+    ["reserves by a lease that is too weak", "    s >= basin,\n", ""],
+    ["covers an event before it is accepted", "covers <= events.length() or", "covers <= events.length() + 1 or"],
+    ["ends a sweep that isn't done", "      leases.forall(l => l.strength >= basin),\n", ""],
+    ["sweeps without finding the event", "coversOf(vp) <= flushed,", "coversOf(vp) <= events.length(),"],
+    ["plans BulkOrders by size alone", "pending >= TARGET or (pending > 0 and aged)", "pending >= TARGET"],
+    ["frees a node that is still leased", "if (gone) freed", "if (true) freed"]
+  ],
+  "orders": [
+    ["plans BulkOrders by size alone", "def due: bool = aged or pending >= TARGET", "def due: bool = pending >= TARGET"],
+    ["leaves what another server planned", "    leader != \"\", planned != uploaded,\n", "    leader == \"s1\", planned != uploaded,\n"],
+    ["nobody takes over from a leader that is gone", "leader == \"\" or not(calm),", "leader != \"\" and not(calm),"],
+    ["plans whole BulkOrders only", "    ends.contains(through), through > last(planned),\n", "    ends.contains(through), through >= last(planned) + TARGET,\n"]
+  ],
+  "sweeps": [
+    ["a task without a BulkOrder keeps its place", "due' = due.slice(1, due.length()),", "due' = due,"],
+    ["reserves by a lease that is too weak", "    strength >= basin,\n", ""],
+    ["leaves tasks that never end", "tasks.filter(t => t < vp and coversOf(t) > flushed)", "Set()"],
+    ["ends a sweep that isn't done", "covers == 0 or weak.size() <= 1)", "covers == 0 or weak.size() <= 2)", "with", "leases.exclude(weak),", "leases.exclude(Set(last(weak))),"],
+    ["leaves the Basin's strength as it was", "        basin' = raised,\n", "        basin' = basin,\n", "with", "basin' = if (covers == 0) basin else raised,", "basin' = basin,"]
   ]
 }

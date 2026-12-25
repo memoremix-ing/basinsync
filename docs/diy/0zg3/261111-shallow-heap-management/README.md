@@ -32,9 +32,11 @@ with a *DAG*[~][dag] of opaque *nodes*[~][node]. Introduce *Heap reservations*[~
 so clients can upload before publication, while the *Basin*[~][basin]
 counts incoming edges for eventual collection in *UserSpace*[~][userspace].
 
-Implement the *staging endpoint*[~][heap-protocol]. Require the *Flow's*[~][flow]
+Implement the *staging endpoint*[~][heap-protocol] with `stage` retainers alone; a later
+tutorial adds the other kind. Each must name its *Flow's*[~][flow]
 expected next *Viewpoint*[~][viewpoint]: one, for a Flow with no commit yet. If the
-*Flow*[~][flow] has no row in `flows`, insert it in the same transaction, with
+*Flow*[~][flow] of one that an accepted *node*[~][node] names has no row in `flows`,
+insert it in the same transaction, with
 `viewpoint` zero: it has no *CommitMarker*[~][commit-marker] yet. Status still
 answers `latest: null`. The first commit updates that row and keeps its
 *revision*[~][revision].
@@ -79,7 +81,7 @@ CREATE INDEX staging_areas_heartbeat ON staging_areas(heartbeat, flow);
 
 A *Flow*[~][flow] has at most one staging area: what is reserved for its next
 *Viewpoint*[~][viewpoint]. The first *reservation*[~][heap-reservation] that accepts a
-*node*[~][node] inserts its row, and each one that is published sets `heartbeat` to the
+*node*[~][node] in it inserts its row, and each one that is published sets `heartbeat` to the
 current time. A commit deletes the row in its own transaction if the `viewpoint` is the
 one committed. When a batch commits several *Viewpoints*[~][viewpoint] of a
 *Flow*[~][flow], check each, since the area belongs to the first. `staging_areas_heartbeat`
@@ -87,13 +89,13 @@ then finds the areas that have been inactive longest, across all *Flows*[~][flow
 
 For each valid *node*[~][node], insert its id, length, current reservation time,
 and empty etag/promotion values (server-written times are UTC RFC 3339 text;
-`''` means unset), then its staging *retainer*[~][retainer] edge.
+`''` means unset), then a staging *retainer*[~][retainer] edge for each of its `roots`.
 Each row draws a random UUIDv4 *revision*[~][revision] from Turso's `uuid` extension;
 nothing reads it until a later tutorial puts it in object keys. Create it with the
 table: `ADD COLUMN` accepts only a constant default, and adding a `CHECK` later
 means rebuilding the table.
 On collision, require matching length, *context*[~][context], and edges, and add the
-staging edge idempotently; never report success for edges that differ from the
+staging edges idempotently; never report success for edges that differ from the
 reserved *node's*[~][node]. In this tutorial every edge list is empty: a request
 with edges fails validation, and a reserved *node*[~][node] that retains any `n-` *node*[~][node]
 fails with `edges_collision`. A later tutorial admits edges between *nodes*[~][node];
@@ -109,9 +111,10 @@ is over an hour old. Return actions
 only after ordered publication; recover through captured frames.
 
 Test staging and uploading before a *Flow's*[~][flow] first commit, and that this commit
-keeps the *Flow's*[~][flow] *revision*[~][revision]. A request at another
-*Viewpoint*[~][viewpoint], or with no valid *node*[~][node], must create no
-*Flow*[~][flow].
+keeps the *Flow's*[~][flow] *revision*[~][revision]. A retainer at another
+*Viewpoint*[~][viewpoint], or that no accepted *node*[~][node] names, must create no
+*Flow*[~][flow]. Test *nodes*[~][node] staged in several *Flows*[~][flow] at once, with no
+roots, and with one invalid root among valid ones.
 
 Test that commits leave no staging area behind, also when one batch commits its
 *Viewpoint*[~][viewpoint] and the next, and that repeats publish at most hourly.

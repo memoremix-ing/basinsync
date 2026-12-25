@@ -25,8 +25,7 @@ connections they append on, from any server and without a read of S3 by it. Foll
    and *grants*[~][grant] that change. A reader gets each event once, in order, and only what
    its *grant*[~][grant] covered; nothing is linked to that isn't uploaded; what a
    server can't link to, it has; and a refusal or an end is never told from an old prefix.
-2. Record where each event ends, and its update id, with every
-   *BulkOrder*[~][bulk-order] planned.
+2. Record where each event ends with every *BulkOrder*[~][bulk-order] planned.
 3. Keep recent events *on disk*[~][turso-state] on every server, and an index of them,
    through failed transactions, replay, backups, and recovery. *Measure*[~][benchmark] the
    index in a database of its own against journaling it in `default.turso`.

@@ -1113,7 +1113,7 @@ async fn redirect(connection: &Connection, leader: Option<String>) -> Result<()>
 pub async fn receive<B: Desk, J: Desk>(
     endpoint: iroh::Endpoint,
     basin: (Post<B::Work>, B),
-    jet: Option<(Post<J::Work>, J)>,
+    jet: (Post<J::Work>, J),
     mut stop: watch::Receiver<bool>,
 ) {
     let mut followers = JoinSet::new();
@@ -1133,8 +1133,7 @@ pub async fn receive<B: Desk, J: Desk>(
                 if connection.alpn() == alpn(Reservoir::Basin) {
                     basin.0.attend(connection, basin.1).await
                 } else {
-                    let (post, desk) = jet.context("this server runs no Jet")?;
-                    post.attend(connection, desk).await
+                    jet.0.attend(connection, jet.1).await
                 }
             };
             if let Err(error) = attend.await {

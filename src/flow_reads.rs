@@ -2,7 +2,7 @@
 //! databases has for it, and replies. Nothing here reads S3.
 use crate::{
     auth::{Auth, Refusal},
-    deltaflow::{self, Position, positive},
+    deltaflow::{Latest, Position, Told, positive},
     event::{self, NAMESPACE},
     feeds::{self, Touched},
     flexbuffer::{self, Extension},
@@ -27,8 +27,6 @@ pub const COMMAND: &str = "sts/0/databasin/readflow";
 pub const SIZE: usize = 1 << 20;
 /// Bytes that the rest of a reply may take, such as its URL.
 pub const REST: usize = 16 << 10;
-/// Bytes that an event's update id may take beyond its own, in memory or in a reply.
-const ID: usize = 32;
 /// Bytes of events that are kept for others who want them, and how many such replies.
 const SHORT: usize = 16 << 10;
 const SHARED: usize = 1024;
@@ -114,15 +112,9 @@ impl Request {
 /// Consecutive events of one Flow.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Feed {
-    pub updates: Vec<Vec<u8>>,
+    /// The last of them.
+    pub through: BigUint,
     pub events: Vec<u8>,
-}
-impl Feed {
-    /// Bytes that it takes, at most, once encoded.
-    fn size(&self) -> usize {
-        let ids = self.updates.iter().map(|update| update.len() + ID);
-        ids.sum::<usize>() + self.events.len()
-    }
 }
 
 /// Consecutive events, or where they are.
@@ -133,12 +125,13 @@ pub enum Part {
 }
 impl Part {
     fn is_short(&self) -> bool {
-        matches!(self, Self::Feed(feed) if feed.size() <= SHORT)
+        matches!(self, Self::Feed(feed) if feed.events.len() <= SHORT)
     }
-    pub fn updates(&self) -> &[Vec<u8>] {
+    /// The last Milestone that it has.
+    pub fn through(&self) -> &BigUint {
         match self {
-            Self::Feed(feed) => &feed.updates,
-            Self::Link(part) => &part.updates,
+            Self::Feed(feed) => &feed.through,
+            Self::Link(part) => &part.through,
         }
     }
 }
@@ -146,8 +139,8 @@ impl Part {
 /// What a Jet has of a Flow for a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
-    /// The Flow's last event, or Milestone zero.
-    pub last: Position,
+    /// The Flow as it is, with its last event or Milestone zero.
+    pub last: Latest,
     /// The next events, or none if it has no more that are wanted.
     pub part: Option<Part>,
 }
@@ -228,15 +221,19 @@ impl Edition {
         }
         let rows = self.rows.get().context("just set")?;
         let flow = request.flow.as_str();
-        let sql = "SELECT revision, milestone, update_id FROM flows WHERE id = ?1";
+        let sql = "SELECT revision, milestone, update_id, strength FROM flows WHERE id = ?1";
         let found = rows.select(sql, [Value::build_text(flow.to_owned())], |row| {
-            let Value::Blob(update) = row.get_value(2) else {
-                anyhow::bail!("an update id must be a blob");
+            let (Value::Blob(update), Value::Blob(strength)) = (row.get_value(2), row.get_value(3))
+            else {
+                anyhow::bail!("an update id and a strength must be blobs");
             };
             let milestone = lexidecimal::decode(row.get::<&str>(1)?)?;
-            let last = Position {
-                milestone: milestone.to_biguint().context("negative Milestone")?,
-                update: update.clone(),
+            let last = Latest {
+                at: Position {
+                    milestone: milestone.to_biguint().context("negative Milestone")?,
+                    update: update.clone(),
+                },
+                strength: strength.clone(),
             };
             Ok((turso::revision(row.get::<&str>(0)?)?, last))
         })?;
@@ -245,18 +242,20 @@ impl Edition {
         };
         let found = |last, part| Ok(Look::Found(Arc::new(Found { last, part })));
         let through = request.through.as_ref();
-        if *after >= last.milestone || through.is_some_and(|through| after >= through) {
+        if *after >= last.at.milestone || through.is_some_and(|through| after >= through) {
             return found(last, None);
         }
         if let Some(part) = flow_orders::find(rows, (flow, &revision), after, through)? {
             return found(last, Some(Part::Link(part)));
         }
-        let end = through.map_or(&last.milestone, |through| through.min(&last.milestone));
-        let (mut feed, mut length) = (Feed::default(), 0);
+        let end = through.map_or(&last.at.milestone, |through| {
+            through.min(&last.at.milestone)
+        });
+        let mut feed = Feed::default();
         let mut larger = None;
         let next = (self.feeds).walk(&self.spool, flow, after, room, |event| {
-            let with = length + event.update.len() + ID + event.bytes.len();
-            if feed.updates.is_empty() {
+            let with = feed.events.len() + event.bytes.len();
+            if feed.events.is_empty() {
                 larger = (with > room).then_some(with);
             } else if with > SIZE {
                 return Ok(false);
@@ -264,18 +263,15 @@ impl Edition {
             if larger.is_some() {
                 return Ok(false);
             }
-            length = with;
-            feed.updates.push(event.update.to_vec());
+            feed.through.clone_from(event.milestone);
             feed.events.extend_from_slice(event.bytes);
             Ok(event.milestone < end)
         })?;
-        // The walk does not say how long its update id is.
-        let larger = larger.or(next.map(|length| length + deltaflow::MAX_UPDATE_ID + ID));
-        if let (true, Some(larger)) = (feed.updates.is_empty(), larger) {
+        if let (true, Some(larger)) = (feed.events.is_empty(), larger.or(next)) {
             return Ok(Look::Larger(larger));
         }
         ensure!(
-            !feed.updates.is_empty(),
+            !feed.events.is_empty(),
             "event {} of Flow {flow:?} is neither in a BulkOrder nor on disk",
             after + 1u8
         );
@@ -317,8 +313,8 @@ pub struct Reply<'a> {
     pub part: Option<&'a Part>,
     /// Where `part` is, if it is a link.
     pub access: Option<Access>,
-    /// The Flow's last event, if it has one.
-    pub latest: Option<&'a Position>,
+    /// The Flow as it is.
+    pub latest: Option<&'a Latest>,
     pub milestone: BigUint,
 }
 impl Reply<'_> {
@@ -327,11 +323,6 @@ impl Reply<'_> {
         struct Problem {
             code: &'static str,
             message: String,
-        }
-        #[derive(Serialize)]
-        struct Latest<'a> {
-            milestone: String,
-            update: &'a serde_bytes::Bytes,
         }
         #[derive(Serialize)]
         struct Link {
@@ -347,12 +338,11 @@ impl Reply<'_> {
             after: String,
             error: Option<Problem>,
             events: Option<&'a serde_bytes::Bytes>,
-            latest: Option<Latest<'a>>,
+            latest: Option<Told<'a>>,
             link: Option<Link>,
+            through: String,
             timelines: BTreeMap<&'a str, Observed>,
-            updates: Vec<&'a serde_bytes::Bytes>,
         }
-        let updates = self.part.map(Part::updates).unwrap_or_default();
         let milestone = positive(&self.milestone);
         Ok(flexbuffers::to_vec(Fields {
             after: positive(&self.after),
@@ -365,20 +355,14 @@ impl Reply<'_> {
                 _ => None,
             },
             latest: (self.latest)
-                .filter(|last| last.milestone > BigUint::ZERO)
-                .map(|last| Latest {
-                    milestone: positive(&last.milestone),
-                    update: serde_bytes::Bytes::new(&last.update),
-                }),
+                .filter(|last| last.at.milestone > BigUint::ZERO)
+                .map(Into::into),
             link: self.access.map(|access| Link {
                 headers: access.headers,
                 url: access.url,
             }),
+            through: positive(self.part.map_or(&self.after, Part::through)),
             timelines: BTreeMap::from([("jet", Observed { milestone })]),
-            updates: updates
-                .iter()
-                .map(|id| serde_bytes::Bytes::new(id))
-                .collect(),
         })?)
     }
 }

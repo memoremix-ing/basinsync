@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 
 pub const COMMAND: &str = "sts/0/databasin/bulkmanifest";
 pub const RANGE_HEADER: &str = "x-amz-meta-bulkmanifest-range";
+pub const UPDATE_HEADER: &str = "x-amz-meta-update-id";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Order {
@@ -102,8 +103,9 @@ pub struct Index {
     pub lowest: BigUint,
     /// Exclusive event ends, shared by logical coordinates and physical offsets.
     pub ends: Vec<usize>,
-    /// Each event's update id, in a Flow's; otherwise none.
-    pub updates: Vec<Vec<u8>>,
+    /// How many events in a row leave their Flow at each strength, in a Flow's; otherwise
+    /// none.
+    pub strengths: Vec<(usize, Vec<u8>)>,
 }
 impl Index {
     pub fn order(&self) -> Order {
@@ -111,6 +113,33 @@ impl Index {
             lowest: self.lowest.clone(),
             highest: &self.lowest + self.ends.len(),
         }
+    }
+    /// Add what the next event leaves its Flow at.
+    pub fn strengthen(&mut self, strength: &[u8]) {
+        match self.strengths.last_mut() {
+            Some((count, last)) if last == strength => *count += 1,
+            _ => self.strengths.push((1, strength.to_vec())),
+        }
+    }
+    /// Whether it says what each event leaves its Flow at.
+    pub fn has_strengths(&self) -> bool {
+        let counts = self.strengths.iter().map(|(count, _)| count);
+        counts.sum::<usize>() == self.ends.len()
+    }
+    /// What its Flow was at after one of its events.
+    pub fn strength_at(&self, milestone: &BigUint) -> Option<&[u8]> {
+        if *milestone < self.lowest {
+            return None;
+        }
+        let place = milestone - &self.lowest;
+        let mut left = usize::try_from(place).ok()?;
+        for (count, strength) in &self.strengths {
+            match left.checked_sub(*count) {
+                Some(rest) => left = rest,
+                None => return Some(strength),
+            }
+        }
+        None
     }
     /// Where its last event ends.
     pub fn length(&self) -> usize {
@@ -144,7 +173,7 @@ impl Index {
                 .iter()
                 .map(|end| Ok(i64::try_from(*end)?))
                 .collect::<Result<_>>()?,
-            updates: self.updates.iter().cloned().map(Into::into).collect(),
+            strengths: Runs::of(&self.strengths)?,
         };
         let extensions = [("lowest", &self.lowest), ("coordinate", &self.coordinate)];
         flexbuffer::command(COMMAND, &query, &extensions)
@@ -164,7 +193,7 @@ impl Index {
         ensure!(
             matches!(
                 fields[..],
-                ["coordinate", "ends", "lowest"] | ["coordinate", "ends", "lowest", "updates"]
+                ["coordinate", "ends", "lowest"] | ["coordinate", "ends", "lowest", "strengths"]
             ),
             "invalid BulkOrder query"
         );
@@ -194,26 +223,90 @@ impl Index {
             ends.push(end);
         }
         ensure!(!ends.is_empty(), "empty BulkOrder ends");
-        let mut updates = vec![];
-        if fields.contains(&"updates") {
-            for update in query.index("updates")?.get_vector()?.iter() {
-                ensure!(
-                    update.flexbuffer_type() == flexbuffers::FlexBufferType::Blob,
-                    "an update id must be a blob"
-                );
-                updates.push(update.get_blob()?.0.to_vec());
-            }
-            ensure!(
-                updates.len() == ends.len() && updates.iter().all(|update| !update.is_empty()),
-                "each event needs one update id"
-            );
-        }
-        Ok(Self {
+        let mut index = Self {
             lowest,
             coordinate,
             ends,
-            updates,
-        })
+            strengths: vec![],
+        };
+        if fields.contains(&"strengths") {
+            index.strengths = Runs::read(query.index("strengths")?)?;
+            ensure!(index.has_strengths(), "each event needs one strength");
+        }
+        Ok(index)
+    }
+}
+
+/// Strengths, each without what it has in common with the one before.
+#[derive(Serialize)]
+struct Runs {
+    counts: Vec<i64>,
+    shared: Vec<i64>,
+    suffixes: Vec<serde_bytes::ByteBuf>,
+}
+impl Runs {
+    fn of(strengths: &[(usize, Vec<u8>)]) -> Result<Option<Self>> {
+        let mut runs = Self {
+            counts: vec![],
+            shared: vec![],
+            suffixes: vec![],
+        };
+        let mut last: &[u8] = &[];
+        for (count, strength) in strengths {
+            let common = strength.iter().zip(last).take_while(|(a, b)| a == b);
+            let shared = common.count();
+            runs.counts.push(i64::try_from(*count)?);
+            runs.shared.push(i64::try_from(shared)?);
+            runs.suffixes.push(strength[shared..].to_vec().into());
+            last = strength;
+        }
+        Ok((!strengths.is_empty()).then_some(runs))
+    }
+    fn read(reader: flexbuffers::Reader<&[u8]>) -> Result<Vec<(usize, Vec<u8>)>> {
+        use flexbuffers::FlexBufferType;
+        let map = reader.get_map()?;
+        ensure!(
+            map.iter_keys().eq(["counts", "shared", "suffixes"]),
+            "invalid strengths"
+        );
+        let numbers = |field| {
+            let vector = map.index(field)?;
+            ensure!(
+                vector.flexbuffer_type() != FlexBufferType::VectorUInt,
+                "`{field}` must not use the reserved extension type"
+            );
+            let numbers = vector.get_vector()?;
+            let numbers = numbers.iter().map(|n| Ok(usize::try_from(n.get_i64()?)?));
+            numbers.collect::<Result<Vec<_>>>()
+        };
+        let (counts, shared) = (numbers("counts")?, numbers("shared")?);
+        let suffixes = map.index("suffixes")?.get_vector()?;
+        ensure!(
+            counts.len() == suffixes.len() && shared.len() == suffixes.len(),
+            "strengths of different lengths"
+        );
+        let mut runs: Vec<(usize, Vec<u8>)> = vec![];
+        for ((count, shared), suffix) in counts.into_iter().zip(shared).zip(suffixes.iter()) {
+            ensure!(
+                suffix.flexbuffer_type() == FlexBufferType::Blob,
+                "a strength must be a blob"
+            );
+            let suffix = suffix.get_blob()?.0;
+            let last = runs.last().map(|(_, last)| last.as_slice());
+            let common = (last.unwrap_or_default().get(..shared))
+                .context("more in common than there is to have")?;
+            let strength = [common, suffix].concat();
+            ensure!(
+                count > 0
+                    && strength.len() <= crate::deltaflow::MAX_STRENGTH
+                    && last.is_none_or(|last| {
+                        *last < strength[..] && last.get(shared) != suffix.first()
+                    }),
+                "invalid run of strengths"
+            );
+            runs.push((count, strength));
+        }
+        Ok(runs)
     }
 }
 
@@ -222,8 +315,8 @@ struct Query {
     coordinate: Vec<u8>,
     lowest: Vec<u8>,
     ends: Vec<i64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    updates: Vec<serde_bytes::ByteBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strengths: Option<Runs>,
 }
 
 /// A BulkOrder in the making.
@@ -240,7 +333,7 @@ impl Builder {
                 lowest,
                 coordinate,
                 ends: vec![],
-                updates: vec![],
+                strengths: vec![],
             },
             body: Body::new(crc32c),
         })
@@ -277,7 +370,7 @@ impl Builder {
         Ok(())
     }
     pub fn finish(self) -> Result<Sealed> {
-        seal(self.index, self.body)
+        seal(self.index, self.body, None)
     }
 }
 
@@ -289,10 +382,12 @@ pub struct Sealed {
     pub footer: Range<usize>,
     /// Of its events.
     md5: [u8; 16],
+    /// The last event's, in a Flow's.
+    update: Option<Vec<u8>>,
 }
 
 /// Add the footer that indexes these events.
-pub fn seal(index: Index, mut body: Body) -> Result<Sealed> {
+pub fn seal(index: Index, mut body: Body, update: Option<Vec<u8>>) -> Result<Sealed> {
     let start = body.len();
     ensure!(
         start > 0 && index.ends.last() == Some(&start),
@@ -309,6 +404,7 @@ pub fn seal(index: Index, mut body: Body) -> Result<Sealed> {
         footer: start..body.len(),
         body,
         md5,
+        update,
     })
 }
 
@@ -373,6 +469,10 @@ pub async fn create(bucket: &Bucket, prefix: &str, sealed: &Sealed) -> Result<St
         "x-amz-meta-coordinate",
         index.coordinate.to_string().parse()?,
     );
+    let update = sealed.update.as_deref().map(lexidecimal::hex);
+    if let Some(update) = &update {
+        headers.insert(UPDATE_HEADER, update.parse()?);
+    }
     body.run.headers(&mut headers)?;
     let sent = crate::range_get::put_stream(bucket, &key, headers, body).await;
     let failure = match sent {
@@ -394,14 +494,18 @@ pub async fn create(bucket: &Bucket, prefix: &str, sealed: &Sealed) -> Result<St
     );
     let (found, footer) = footer(existing.as_slice())?;
     let headers = existing.headers();
+    let header = |name: &str| {
+        let found = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value.clone())
+    };
     ensure!(
         found == *index
+            && header(UPDATE_HEADER) == update
             && md5::compute(&existing.as_slice()[..footer.start]).0 == sealed.md5
             && crate::checksum::Run::from_headers(&headers)? == Some(body.run),
         "conflicting BulkOrder at {key}"
     );
-    let etag = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag"));
-    etag.map(|(_, etag)| etag.clone())
+    header("etag")
         .filter(|etag| !etag.is_empty())
         .context("BulkOrder has no ETag")
 }
@@ -764,7 +868,9 @@ mod tests {
             lowest: String,
             coordinate: String,
             ends: Vec<usize>,
-            updates: Vec<String>,
+            /// How many events in a row left the Flow at which strength.
+            #[serde(default)]
+            strengths: Vec<(usize, String)>,
         }
         #[derive(serde::Deserialize)]
         struct Invalid {
@@ -784,13 +890,17 @@ mod tests {
                 lowest: vector.lowest.parse()?,
                 coordinate: vector.coordinate.parse()?,
                 ends: vector.ends,
-                updates: vector.updates.iter().map(|id| bytes(id)).collect(),
+                strengths: vector
+                    .strengths
+                    .iter()
+                    .map(|(count, strength)| (*count, bytes(strength)))
+                    .collect(),
             };
             assert_eq!(Index::decode(&bytes(&vector.message))?, index);
             let events = vec![0; *index.ends.last().unwrap()];
             let mut body = Body::new(0);
             body.push(events.clone().into(), &events);
-            let sealed = seal(index.clone(), body)?;
+            let sealed = seal(index.clone(), body, None)?;
             let bytes = sealed.body.read()?;
             let frame = envbuf::before(&bytes, sealed.footer.end)?;
             assert_eq!(Index::decode(frame.content)?, index);
@@ -814,6 +924,7 @@ mod tests {
         let mut starts = vec![];
         for n in 0..8 {
             let marker = event::Marker {
+                covers: None,
                 viewpoint: (n + 1).to_string(),
                 sha384: event::digest(&[n]),
                 blob: vec![n],

@@ -62,7 +62,7 @@ type CommitflowCommand = Command<"sync.memoremix.com", "sts/0/databasin/commitfl
 }>;
 type CommitMarker = {
   viewpoint: Decimal; sha384: Hex384; blob: Uint8Array;
-  context: Record<string, string>; edges: string[];
+  context: Record<string, string>; edges: string[]; covers: Decimal | null;
 };
 ```
 
@@ -72,7 +72,7 @@ commitflow-command = command<"sync.memoremix.com", "sts/0/databasin/commitflow",
 }>
 commit-marker = {
   viewpoint: decimal, sha384: hex384, blob: bstr,
-  context: { * tstr => tstr }, edges: [* tstr],
+  context: { * tstr => tstr }, edges: [* tstr], covers: decimal / null,
 }
 ```
 
@@ -80,6 +80,7 @@ Shared definitions such as `command` and `decimal`, and TypeScript ones such as
 `Command` and `Decimal`, are in the *message schemas*[~][message-schemas].
 
 Preserve *context*[~][context] for later *CommitMarker*[~][commit-marker] replication.
+`covers` is `null` until a later tutorial uses it.
 
 Use format `101` for commands and pad each complete envelope to a multiple of eight bytes
 to preserve stable, *FlexBuffers-friendly*[~][flexbuffers] alignment.

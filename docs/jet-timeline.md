@@ -20,6 +20,7 @@
 [heap-reservation]: <glossary/heap-reservation.md>
 [jet]: <glossary/jet.md>
 [kernelspace]: <glossary/kernelspace.md>
+[lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
 [message-schemas]: <message-schemas.md>
@@ -30,14 +31,16 @@
 [reservoir]: <glossary/reservoir.md>
 [revision]: <glossary/revision.md>
 [rsocket]: <rsocket.md>
+[strength]: <glossary/strength.md>
 [timeline]: <glossary/timeline.md>
 [turso-state]: <turso-state.md>
 [update-id]: <glossary/update-id.md>
 
 # Jet Timeline
 
-A *Jet*[~][jet] appends clients' *DeltaEvents*[~][delta-event] to one or more
-*Flows*[~][flow] atomically, and arranges them in each *Flow's*[~][flow]
+Every server runs a *Jet*[~][jet] beside its *Basin*[~][basin], at
+`BASINSYNC_JET_LISTEN` (`127.0.0.1:3001`). A *Jet*[~][jet] appends clients'
+*DeltaEvents*[~][delta-event] to one or more *Flows*[~][flow] atomically, and arranges them in each *Flow's*[~][flow]
 *Analogue*[~][analogue]. It follows the
 *Basin Timeline*[~][basin-timeline] and *Basin backup*[~][basin-backup]
 protocols, with its own *Timeline*[~][timeline], *Analogue*[~][analogue],
@@ -54,8 +57,10 @@ type DeltaflowCommand = Command<"sync.memoremix.com", "sts/0/databasin/deltaflow
 }>;
 type FlowDelta = {
   milestone: PositiveLexidecimal;           // the Flow's latest; 0zg0 for none
-  updates: [Uint8Array, ...Uint8Array[]];   // its update id, then one per event
+  updates: [Uint8Array] | [Uint8Array, Uint8Array];  // its update id, then this delta's
   events: Uint8Array | null;                // a feed of DeltaEvents; null for none
+  weakness: Uint8Array;                     // the weakest lease the events rely on
+  strength: Uint8Array;                     // the Flow's from now on
 };
 ```
 
@@ -65,8 +70,10 @@ deltaflow-command = command<"sync.memoremix.com", "sts/0/databasin/deltaflow", {
 }>
 flow-delta = {
   milestone: positive-lexidecimal,  ; the Flow's latest; 0zg0 for none
-  updates: [+ bstr],                ; its update id, then one per event
+  updates: [1*2 bstr],              ; its update id, then this delta's
   events: bstr / null,              ; a feed of DeltaEvents; null for none
+  weakness: bstr .size (0..64),     ; the weakest lease the events rely on
+  strength: bstr .size (0..64),     ; the Flow's from now on
 }
 ```
 
@@ -77,24 +84,30 @@ Shared definitions such as `command` and `decimal`, and TypeScript ones such as
 the client has seen in that *Flow*[~][flow]: its
 *Lexidecimal*[~][lexidecimal] *Milestone*[~][milestone] and its
 *update id*[~][update-id], which is empty at *Milestone*[~][milestone] zero. Each
-event in the feed takes the next *Milestone*[~][milestone] and the next of
-`updates`. A `null` feed appends nothing, only requiring that the *Flow*[~][flow]
+event in the feed takes the next *Milestone*[~][milestone], and the second of `updates`,
+there exactly when the feed is, is the *update id*[~][update-id] that the next delta must
+name. A `null` feed appends nothing, only requiring that the *Flow*[~][flow]
 has not progressed.
 
 Accept a request only if every named *Flow's*[~][flow] latest
-*Milestone*[~][milestone] and *update id*[~][update-id] match; otherwise change
+*Milestone*[~][milestone] and *update id*[~][update-id] match, and its
+*strength*[~][strength] is above neither `weakness` nor `strength`; otherwise change
 none of them. The id catches what the *Milestone*[~][milestone] alone cannot: another
 client's event where the sender expected its own. So a client may send a request
 that builds on one still unanswered, and it fails if the earlier one does.
 
-*Flow ids*[~][object-keys] must already be lowercase, and `updates` one longer
-than its feed has events. Each event is one nested *EnvBuf*[~][envbuf] with
+The last event of a delta raises its *Flow's*[~][flow] *strength*[~][strength] to
+`strength`; those before it leave it, since a *marker*[~][commit-marker] may
+*cover*[~][lease-protocol] only some of them. A `null` feed is checked too, but raises
+nothing.
+
+*Flow ids*[~][object-keys] must already be lowercase. A feed has at least one event. Each is one nested *EnvBuf*[~][envbuf] with
 eight-byte alignment (descriptor `0x83`), without *margins*[~][margin] between events. Check
 its framing, but keep its message opaque and its bytes unchanged. A request
 follows the *Basin's*[~][basin] 8 MiB limit; a larger one ends its channel
 unanswered.
 
-The *Flow*[~][flow] must exist in the *Basin*[~][basin], where its first commit or
+The *Flow*[~][flow] must exist in the *Basin*[~][basin], where its first commit or staging
 *reservation*[~][heap-reservation] assigns the *revision*[~][revision] that both *Reservoirs*[~][reservoir] use in its
 *object keys*[~][object-keys]. Look it up in the *Basin's*[~][basin]
 *published*[~][publication] state, catching up before calling it missing, and
@@ -120,9 +133,10 @@ Answer each request with one payload, in order:
 ```ts
 type DeltaflowReply = {
   error: null | { code: string; message: string };
-  latest: null | { [flow: string]: { milestone: PositiveLexidecimal; update: Uint8Array } };
+  latest: null | { [flow: string]: FlowLatest };
   timelines: { jet: { milestone: PositiveLexidecimal } };
 };
+type FlowLatest = { milestone: PositiveLexidecimal; update: Uint8Array; strength: Uint8Array };
 ```
 
 ```cddl
@@ -131,7 +145,7 @@ deltaflow-reply = {
   latest: { * tstr => flow-latest } / null,  ; for a conflict, every named Flow
   timelines: { jet: { milestone: positive-lexidecimal } },
 }
-flow-latest = { milestone: positive-lexidecimal, update: bstr }
+flow-latest = { milestone: positive-lexidecimal, update: bstr, strength: bstr }
 ```
 
 | `code` | Meaning |
@@ -139,7 +153,7 @@ flow-latest = { milestone: positive-lexidecimal, update: bstr }
 | `malformed` | The request breaks a rule above |
 | `unauthenticated`, `forbidden` | *Authorization*[~][auth-protocol] refuses it |
 | `flow_not_found` | The *Basin*[~][basin] has no such *Flow*[~][flow] |
-| `conflict` | A *Flow's*[~][flow] latest *Milestone*[~][milestone] or *update id*[~][update-id] differs; `latest` gives them |
+| `conflict` | A *Flow's*[~][flow] latest *Milestone*[~][milestone] or *update id*[~][update-id] differs, or its *strength*[~][strength] is above `weakness` or `strength`; `latest` gives them |
 | `internal` | The transaction failed to prepare |
 | `stopped` | The server stopped first; the outcome is unknown |
 
@@ -157,9 +171,10 @@ a batch still awaiting its response may have been *published*[~][publication] be
 they did, and another server's event after it.
 
 A connection lost before a reply means the same as `stopped`. Resend the request: a
-conflict whose `latest` holds its own last *update id*[~][update-id] means it had
-succeeded. If others have appended since, look for that id among the
-*Flow's*[~][flow] events, as under "Reading a Flow" below.
+conflict whose `latest` holds its own *update id*[~][update-id] means it had
+succeeded. If others have appended since, *read*[~][flow-reads] the event at the
+*Milestone*[~][milestone] its last would have, and compare its bytes. A client whose
+events may repeat another's puts an identity in them.
 
 ## Events
 
@@ -188,6 +203,7 @@ CREATE TABLE flows (
   revision TEXT NOT NULL CHECK (revision <> ''),
   milestone TEXT NOT NULL,
   update_id BLOB NOT NULL,
+  strength BLOB NOT NULL DEFAULT x'',
   coordinate TEXT NOT NULL,
   crc32c TEXT NOT NULL
 );
@@ -199,6 +215,7 @@ CREATE TABLE bulk_orders (
   bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0),
   base_crc32c TEXT NOT NULL,
   crc32c TEXT NOT NULL,
+  update_id BLOB NOT NULL,
   manifest BLOB NOT NULL,
   etag TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (flow, lowest)
@@ -213,7 +230,8 @@ INSERT INTO jet VALUES (1, '0');
 *CRC32C*[~][crc32c]. A `bulk_orders` row has what its *object key*[~][object-keys]
 and metadata need: `lowest` and the exclusive `highest` as positive
 *Lexidecimal*[~][lexidecimal], and the decimal `coordinate` and the *CRC32C*[~][crc32c]
-at its start and exclusive end. `manifest` is its *BulkManifest*[~][bulk-manifest], for
+at its start and exclusive end, and its last *update id*[~][update-id]. `manifest` is
+its *BulkManifest*[~][bulk-manifest], for
 *readers*[~][flow-reads]. An empty `etag`
 means that its object may not exist yet. Capture *state edits*[~][turso-state] as the
 *Basin*[~][basin] does.
@@ -231,14 +249,16 @@ before they are uploaded:
    *BulkOrder*[~][bulk-order] to come. A *Flow's*[~][flow] first starts at
    *Milestone*[~][milestone] one, and each later one exactly where the previous row
    ends; none passes the *Flow's*[~][flow] *published*[~][publication]
-   *Milestone*[~][milestone]. Start another at `BASINSYNC_BULK_TARGET_BYTES`, or at 8,192
-   events, so that no `manifest` grows large.
+   *Milestone*[~][milestone]. Start another once one reaches
+   `BASINSYNC_BULK_TARGET_BYTES`, or 8,192 events, so that no `manifest` grows large, but
+   only between two deltas. So one may pass either by a request, and each ends
+   with an *update id*[~][update-id].
 2. Once the event whose `ingestturso` has those rows is *published*[~][publication],
    upload them, in any order, with *conditional creation*[~][conditional-write].
    Take their events from *disk*[~][flow-reads], not from S3, and stream them from there
    with a `Content-MD5` made while planning, so that neither a backup's size nor a
    *Flow's*[~][flow] takes memory.
-   An object already there must hold the same events, *update ids*[~][update-id], and
+   An object already there must hold the same events, last *update id*[~][update-id], and
    *CRC32C*[~][crc32c].
 3. Record each object's *ETag*[~][etag] in its row.
 4. Request `commitkernel` for *Milestone*[~][milestone] `M` once rows with
@@ -252,7 +272,14 @@ uploads them, never planning their events again. So a *Flow's*[~][flow]
 them. The events of steps 1 and 3 have no deltaflow, and like a backup's own they
 call for no further backup.
 
-Give each of these *BulkManifests*[~][bulk-manifest] the `updates` field.
+Take steps 1 to 3 between backups too, for each *Flow*[~][flow] whose events without a
+*BulkOrder*[~][bulk-order] have reached that size, or whose oldest has gone without for
+`BASINSYNC_FLOW_ORDER_MAX_AGE_MS` (3600000) since this server learned of it. So every
+event reaches a *BulkOrder*[~][bulk-order], however quiet its *Flow*[~][flow] or the
+*Jet*[~][jet], and *leases*[~][lease-protocol] end.
+
+Give each of these *BulkManifests*[~][bulk-manifest] the `strengths` field, and each
+object its last *update id*[~][update-id] in metadata.
 
 ## Reading a Flow
 
@@ -271,5 +298,6 @@ server, nor any object but these:
 
 If an event after `M` is gone, a later backup has covered it: start again. The last
 event's *Milestone*[~][milestone] and *update id*[~][update-id] are what a request that
-builds on it names. With a later `M`, a reader that kept its place needs only what
+builds on it names; the id is in its delta, or in the metadata of the
+*BulkOrder*[~][bulk-order] that it ends. With a later `M`, a reader that kept its place needs only what
 follows it.

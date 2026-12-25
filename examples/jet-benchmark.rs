@@ -11,7 +11,7 @@
 use anyhow::{Context, Result, ensure};
 use basinsync::{
     deltaflow::{Append, Position, encode},
-    envbuf, event, flow_reads,
+    envbuf, event, flow_reads, lexidecimal,
     reservoir::Site,
     timeline,
 };
@@ -118,6 +118,7 @@ fn flow(client: u64, index: u64) -> String {
 /// Create every client's Flows in one Basin event.
 async fn create_flows(bucket: &s3::Bucket, names: Vec<String>) -> Result<()> {
     let marker = event::Marker {
+        covers: None,
         context: Default::default(),
         edges: Default::default(),
         verified: Default::default(),
@@ -166,21 +167,18 @@ async fn client(
         let mut content = vec![7; (run["bytes"] as usize).max(8)];
         content[..8].copy_from_slice(&now().to_le_bytes());
         let event = envbuf::nest(&envbuf::wrap(&content)?)?;
-        let events: Vec<_> = (0..run["events"])
-            .map(|_| {
-                sent += 1;
-                (
-                    [id.to_be_bytes(), sent.to_be_bytes()].concat(),
-                    event.clone(),
-                )
-            })
-            .collect();
-        let at = last.clone();
-        last = Position {
-            milestone: &at.milestone + events.len(),
-            update: events.last().context("no events")?.0.clone(),
+        sent += 1;
+        let update = [id.to_be_bytes(), sent.to_be_bytes()].concat();
+        let append = Append {
+            at: last.clone(),
+            update: update.clone(),
+            events: vec![event; run["events"] as usize],
+            ..Default::default()
         };
-        let append = Append { at, events };
+        last = Position {
+            milestone: &last.milestone + run["events"],
+            update,
+        };
         let appends = (0..run["flows"]).map(|index| (flow(id, index), append.clone()));
         Ok::<_, anyhow::Error>(Payload::new(encode(&appends.collect())?))
     };
@@ -235,9 +233,11 @@ async fn read(socket: RSocket, flow: String, tail: Option<(Instant, Instant)>) -
     #[derive(serde::Deserialize)]
     struct Reply {
         error: Option<serde_json::Value>,
-        updates: Vec<serde_bytes::ByteBuf>,
+        after: String,
+        through: String,
         events: Option<serde_bytes::ByteBuf>,
     }
+    let number = |text: &str| Ok::<_, anyhow::Error>(usize::try_from(lexidecimal::decode(text)?)?);
     let request = flow_reads::Request {
         flow,
         after: 0u8.into(),
@@ -255,9 +255,10 @@ async fn read(socket: RSocket, flow: String, tail: Option<(Instant, Instant)>) -
         let reply: Reply = flexbuffers::from_slice(&reply.data)?;
         ensure!(reply.error.is_none(), "{:?}", reply.error);
         read.replies += 1;
-        read.events += reply.updates.len();
+        let events = number(&reply.through)? - number(&reply.after)?;
+        read.events += events;
         let Some(feed) = reply.events else {
-            read.links += usize::from(!reply.updates.is_empty());
+            read.links += usize::from(events > 0);
             continue;
         };
         if tail.is_some_and(|(start, _)| Instant::now() >= start) {
@@ -312,10 +313,13 @@ async fn ready(jet: &str) -> Result<()> {
 
 /// Append one event to the Flow that no client uses, on a connection of its own.
 async fn append(jet: &str, key: Option<&str>, at: Position) -> Result<()> {
-    let event = envbuf::nest(&envbuf::wrap(b"event")?)?;
-    let update = if at.update.is_empty() { "one" } else { "two" };
-    let events = vec![(update.into(), event)];
-    let request = encode(&BTreeMap::from([("extra".into(), Append { at, events })]))?;
+    let append = Append {
+        update: if at.update.is_empty() { "one" } else { "two" }.into(),
+        at,
+        events: vec![envbuf::nest(&envbuf::wrap(b"event")?)?],
+        ..Default::default()
+    };
+    let request = encode(&BTreeMap::from([("extra".into(), append)]))?;
     let url = format!("ws://{jet}");
     let limits = Limits::default();
     let socket = websocket::connect(&url, &setup(key), limits, NoResponder).await?;

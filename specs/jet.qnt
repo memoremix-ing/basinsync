@@ -11,7 +11,9 @@
  * already exist. Channels are left out: requests reach a server in any order,
  * which allows more than a channel does.
  *
- * An update id is a positive number, and 0 the empty id of Milestone zero.
+ * An update id is a positive number, and 0 the empty id of Milestone zero. Each
+ * delta has one, however many events it adds. leases.qnt has what a Jet checks of
+ * strengths, and when it plans BulkOrders.
  */
 module jet {
   pure val SERVERS = Set("s1", "s2")
@@ -21,12 +23,14 @@ module jet {
   pure val MILESTONES = 1.to(6)
 
   type Position = { milestone: int, id: int }
-  // `at` is the last event the client saw, and `ids` name the events it adds;
-  // none for a null feed.
-  type Delta = { at: Position, ids: List[int] }
-  type Append = { req: str, flow: str, milestone: int, id: int }
-  // A BulkOrder of a Flow's events from `lowest` to below `highest`.
-  type Order = { flow: str, lowest: int, highest: int }
+  // `at` is the last event the client saw, and `id` names the `count` events it
+  // adds; both are 0 for a null feed.
+  type Delta = { at: Position, id: int, count: int }
+  // `last`: the event ends its delta.
+  type Append = { req: str, flow: str, milestone: int, id: int, last: bool }
+  // A BulkOrder of a Flow's events from `lowest` to below `highest`, and the update
+  // id of the last, which its metadata has.
+  type Order = { flow: str, lowest: int, highest: int, id: int }
 
   pure val ZERO: Position = { milestone: 0, id: 0 }
   // "both" appends to two Flows; "next" builds on it unanswered, and "third" on
@@ -35,12 +39,12 @@ module jet {
   // "mixed" appends to one Flow if the other still ends with the rival's event;
   // "confirm" appends nothing.
   pure val REQUESTS: str -> (str -> Delta) = Map(
-    "both" -> Map("f1" -> { at: ZERO, ids: [11] }, "f2" -> { at: ZERO, ids: [21, 22] }),
-    "next" -> Map("f1" -> { at: { milestone: 1, id: 11 }, ids: [12] }),
-    "third" -> Map("f1" -> { at: { milestone: 2, id: 12 }, ids: [13] }),
-    "rival" -> Map("f1" -> { at: ZERO, ids: [31] }),
-    "mixed" -> Map("f1" -> { at: { milestone: 1, id: 31 }, ids: [] }, "f2" -> { at: ZERO, ids: [41] }),
-    "confirm" -> Map("f1" -> { at: { milestone: 1, id: 11 }, ids: [] })
+    "both" -> Map("f1" -> { at: ZERO, id: 11, count: 1 }, "f2" -> { at: ZERO, id: 21, count: 2 }),
+    "next" -> Map("f1" -> { at: { milestone: 1, id: 11 }, id: 12, count: 1 }),
+    "third" -> Map("f1" -> { at: { milestone: 2, id: 12 }, id: 13, count: 1 }),
+    "rival" -> Map("f1" -> { at: ZERO, id: 31, count: 1 }),
+    "mixed" -> Map("f1" -> { at: { milestone: 1, id: 31 }, id: 0, count: 0 }, "f2" -> { at: ZERO, id: 41, count: 1 }),
+    "confirm" -> Map("f1" -> { at: { milestone: 1, id: 11 }, id: 0, count: 0 })
   )
   pure val NAMES = REQUESTS.keys()
 
@@ -76,10 +80,9 @@ module jet {
   // ----------------------------------------------------------------- helpers
   pure def isEvent(tl: int -> Event, m: int): bool = tl.keys().contains(m)
   pure def tailOf(tl: int -> Event): int = MILESTONES.fold(0, (a, m) => if (isEvent(tl, m) and m > a) m else a)
-  pure def last(ids: List[int]): int = ids[ids.length() - 1]
   pure def appendsOf(r: str): Set[Append] = REQUESTS.get(r).keys().map(f => {
     val d = REQUESTS.get(r).get(f)
-    d.ids.indices().map(i => { req: r, flow: f, milestone: d.at.milestone + 1 + i, id: d.ids[i] })
+    1.to(2).filter(i => i <= d.count).map(i => { req: r, flow: f, milestone: d.at.milestone + i, id: d.id, last: i == d.count })
   }).flatten()
   // Every named Flow must be where the request expects it.
   pure def matches(flows: str -> Position, r: str): bool =
@@ -310,11 +313,15 @@ module jet {
   }
 
   // Plan each Flow's next BulkOrder, from where its last one ends to `cuts` or
-  // the last event known to be published, before uploading any of them.
+  // the last event known to be published, before uploading any of them. Each ends
+  // with a delta.
   action plan(s: str, cuts: str -> int): bool = {
     val latest = replay(timeline, applied.get(s))
-    val planned = FLOWS.map(f => { flow: f, lowest: endOf(plannedBy(timeline, applied.get(s)), f), highest: cuts.get(f) })
+    val appended = MILESTONES.filter(m => m <= applied.get(s)).map(m => timeline.get(m).appends).flatten()
+    val planned = FLOWS.map(f => { flow: f, lowest: endOf(plannedBy(timeline, applied.get(s)), f), highest: cuts.get(f),
+        id: appended.filter(a => a.flow == f and a.milestone == cuts.get(f) - 1).fold(0, (_, a) => a.id) })
       .filter(o => o.lowest < o.highest and o.highest <= latest.get(o.flow).milestone + 1)
+      .filter(o => appended.exists(a => a.flow == o.flow and a.milestone == o.highest - 1 and a.last))
     all {
       planned != Set(),
       upkeepOf(s, { ...NONE, planned: planned }),
@@ -422,16 +429,16 @@ module jet {
   val successIsFresh = NAMES.forall(r => replies.get(r).status == "success" implies
     REQUESTS.get(r).keys().forall(f => arrived.get(r).get(f).milestone <= REQUESTS.get(r).get(f).at.milestone))
   // A conflict tells only of published events, at least as new as any the client
-  // could have seen, and one that names the request's own last id means
+  // could have seen, and one that names the request's own id means
   // that the request had succeeded.
   val conflictIsTrue = NAMES.forall(r => replies.get(r).status == "conflict" implies
     replies.get(r).latest.keys().forall(f => {
       val p = replies.get(r).latest.get(f)
-      val ids = REQUESTS.get(r).get(f).ids
+      val own = REQUESTS.get(r).get(f).id
       and {
         p == ZERO or published.exists(c => c.flow == f and c.milestone == p.milestone and c.id == p.id),
         p.milestone >= arrived.get(r).get(f).milestone,
-        (ids.length() > 0 and p.id == last(ids)) implies appendsOf(r).subseteq(published),
+        (own != 0 and p.id == own) implies appendsOf(r).subseteq(published),
       }
     }))
   // Planned BulkOrders tile each Flow's Milestones from one: no gap, no overlap.
@@ -450,6 +457,10 @@ module jet {
     objects.get(o) == published.filter(a => holds(o, a)),
     objects.get(o).size() == o.highest - o.lowest,
   })
+  // Whoever reads only the bucket finds in a Flow's last BulkOrder what the next
+  // request names, and the events of one delta are never apart.
+  val ordersEndDeltas = plannedBy(timeline, tailOf(timeline)).forall(o =>
+    published.exists(a => a.flow == o.flow and a.milestone == o.highest - 1 and a.last and a.id == o.id))
   val uploadedAreThere = timeline.keys().forall(m =>
     timeline.get(m).upkeep.uploaded.forall(o => objects.keys().contains(o) and plannedBy(timeline, m - 1).contains(o)))
   // What a backup covers needs no Timeline: BulkOrders that its event's prefix
@@ -463,7 +474,7 @@ module jet {
   val safety = and {
     gapless, pipelineBound, publishesNext, flowsGapless, atomic, noEmptyEvents, appendedOnce,
     buildsOnSeen, successIsDurable, successIsFresh, conflictIsTrue, ordersTile, objectsAreTrue,
-    uploadedAreThere, coveredIsArchived,
+    ordersEndDeltas, uploadedAreThere, coveredIsArchived,
   }
 
   // ------------------------------------------- witnesses, each reachable
@@ -493,6 +504,7 @@ module jet {
     timeline.get(k).upkeep.planned.intersect(timeline.get(m).upkeep.uploaded) != Set())))
   // A Flow's second BulkOrder, and an event appended after what a backup covers.
   val witness_secondOrder = not(plannedBy(timeline, tailOf(timeline)).exists(o => o.lowest > 1))
+  val witness_wholeDelta = not(objects.keys().exists(o => objects.get(o).exists(a => not(a.last))))
   val witness_tail = not(timeline.keys().exists(m => timeline.keys().exists(k =>
     k < m and timeline.get(m).upkeep.covered >= 1 and timeline.get(m).upkeep.covered < k and timeline.get(k).appends != Set())))
 }

@@ -15,7 +15,7 @@ use basinsync::{
     cleanup,
     details::CommitDetails,
     event::{self, Marker},
-    heap,
+    heap::{self, Position},
     lexidecimal::Viewpoint,
     observability as obs,
     reservoir::{Reservoir, Site},
@@ -204,6 +204,7 @@ impl Commit {
         }
         let CommitDetails {
             context,
+            covers,
             flow,
             viewpoint,
             sha384,
@@ -231,6 +232,7 @@ impl Commit {
             flow,
             marker: Marker {
                 context,
+                covers: covers.map(|milestone| milestone.to_string()),
                 edges,
                 verified: Default::default(),
                 viewpoint: viewpoint.decimal(),
@@ -240,12 +242,6 @@ impl Commit {
             viewpoint,
         })
     }
-}
-
-#[derive(Clone, Serialize)]
-struct Position {
-    #[serde(serialize_with = "basinsync::json0::serialize_viewpoint")]
-    viewpoint: Viewpoint,
 }
 
 #[derive(Serialize)]
@@ -452,6 +448,7 @@ struct Settings {
     backup_bytes: num_bigint::BigUint,
     backup_gets: num_bigint::BigUint,
     analogue: basinsync::analogue::Config,
+    flow_order_max_age: Duration,
     status_probe_max_age: Duration,
 }
 
@@ -511,7 +508,7 @@ async fn heap_reserve(
             .nodes
             .iter()
             .filter_map(|n| n.as_ref().ok())
-            .any(|n| !n.edges.is_empty())
+            .any(|n| !n.node.edges.is_empty())
         {
             let (reply, inspected) = oneshot::channel();
             term.queue()?
@@ -526,9 +523,13 @@ async fn heap_reserve(
                 .verify_children(&app.bucket, app.heap_heads.clone())
                 .await;
         }
-        tracing::Span::current()
-            .record("flow", &request.flow)
-            .record("viewpoint", request.viewpoint.decimal());
+        // The first of its retainers stands for them all.
+        if let Some(retainer) = request.retainers.first() {
+            tracing::Span::current().record("flow", retainer.flow());
+            if let heap::Retainer::Stage { viewpoint, .. } = retainer {
+                tracing::Span::current().record("viewpoint", viewpoint.decimal());
+            }
+        }
         let (reply, result) = oneshot::channel();
         term.queue()?
             .send(Message::Reserve(QueuedReservation {
@@ -660,7 +661,7 @@ struct Plan {
     heap_limits: heap::Limits,
     basin: Settings,
     /// Where clients connect, and the origins whose pages may.
-    jet: Option<(tokio::net::TcpListener, Arc<[String]>, Settings)>,
+    jet: (tokio::net::TcpListener, Arc<[String]>, Settings),
     metrics: metrics_exporter_prometheus::PrometheusHandle,
 }
 
@@ -669,16 +670,16 @@ struct Running {
     router: Router,
     basin: tokio::task::JoinHandle<Result<()>>,
     basin_stop: watch::Sender<bool>,
-    jet: Option<tokio::task::JoinHandle<()>>,
+    jet: tokio::task::JoinHandle<()>,
     jet_stop: watch::Sender<bool>,
     /// Says that the Basin failed.
     failure: watch::Receiver<bool>,
     followers: Option<tokio::task::JoinHandle<()>>,
     followers_stop: watch::Sender<bool>,
     #[cfg(test)]
-    jet_memory: Option<basinsync_rsocket::memory::Memory>,
+    jet_memory: basinsync_rsocket::memory::Memory,
     #[cfg(test)]
-    reads: Option<Arc<server_reads::Reads>>,
+    reads: Arc<server_reads::Reads>,
 }
 
 impl Running {
@@ -693,9 +694,7 @@ impl Running {
         }
         // The Jet looks up Flows in the Basin until it has drained.
         self.jet_stop.send_replace(true);
-        if let Some(jet) = self.jet {
-            jet.await.context("Jet supervisor panicked")?;
-        }
+        self.jet.await.context("Jet supervisor panicked")?;
         self.basin_stop.send_replace(true);
         let basin = self.basin.await.context("Basin supervisor panicked")?;
         self.followers_stop.send_replace(true);
@@ -736,7 +735,7 @@ async fn start(
     let (half, started) = watch::channel(None);
     let seat = server_auth::Seat {
         gate: plan.gate.clone(),
-        jet: plan.jet.is_some().then_some(started),
+        jet: started,
     };
     let station =
         server_role::Station::new(site, plan.basin, seat, snapshots, &state, peers.clone());
@@ -756,29 +755,31 @@ async fn start(
         result
     });
     let (jet_stop, jet_stopped) = watch::channel(false);
-    let jet = match plan.jet {
-        Some((listener, origins, settings)) => {
-            let mut site = Site::new(&bucket, Reservoir::Jet);
-            site.identity = identity();
-            let basin = server_jet::Basin {
-                route: route.clone(),
-                published: recorded,
-                gate: plan.gate.beside(published.clone()),
-            };
-            let jet =
-                server_jet::start(listener, origins, site, settings, basin, peers, jet_stopped)
-                    .await?;
-            half.send_replace(Some(jet.half));
-            reports.push(jet.report);
-            Some((jet.task, (jet.post, jet.endpoint)))
-        }
-        None => None,
+    let mut site = Site::new(&bucket, Reservoir::Jet);
+    site.identity = identity();
+    let beside = server_jet::Basin {
+        route: route.clone(),
+        published: recorded,
+        gate: plan.gate.beside(published.clone()),
     };
-    let (jet, jet_desk) = jet.unzip();
+    let (listener, origins, settings) = plan.jet;
+    let jet = server_jet::start(
+        listener,
+        origins,
+        site,
+        settings,
+        beside,
+        peers,
+        jet_stopped,
+    )
+    .await?;
+    half.send_replace(Some(jet.half));
+    reports.push(jet.report);
+    let jet_desk = (jet.post, jet.endpoint);
     #[cfg(test)]
-    let jet_memory = jet_desk.as_ref().map(|(_, desk)| desk.memory.clone());
+    let jet_memory = jet_desk.1.memory.clone();
     #[cfg(test)]
-    let reads = jet_desk.as_ref().map(|(_, desk)| desk.reads.clone());
+    let reads = jet_desk.1.reads.clone();
     let door = server_auth::Door::new(plan.gate, place, route.clone(), published.clone());
     let app = Arc::new(App {
         door,
@@ -808,7 +809,7 @@ async fn start(
         router,
         basin,
         basin_stop,
-        jet,
+        jet: jet.task,
         jet_stop,
         failure,
         followers,
@@ -914,6 +915,12 @@ async fn main() -> Result<()> {
                     .parse()?,
             ),
         },
+        flow_order_max_age: Duration::from_millis(
+            env::var("BASINSYNC_FLOW_ORDER_MAX_AGE_MS")
+                .unwrap_or_else(|_| "3600000".into())
+                .parse()
+                .context("BASINSYNC_FLOW_ORDER_MAX_AGE_MS")?,
+        ),
         cleanup,
         batch_max,
         batch_wait,
@@ -944,25 +951,28 @@ async fn main() -> Result<()> {
         settings.analogue.target_bytes > 0,
         "BulkOrder byte target must be positive"
     );
-    let jet = match env::var("BASINSYNC_JET_LISTEN") {
-        Ok(address) => {
-            let (batch_max, batch_wait) = batching(
-                "BASINSYNC_JET_BATCH_MAX",
-                256,
-                "BASINSYNC_JET_BATCH_WAIT_MS",
-            )?;
-            let settings = Settings {
-                batch_max,
-                batch_wait,
-                ..settings.clone()
-            };
-            let listener = tokio::net::TcpListener::bind(address.parse::<SocketAddr>()?).await?;
-            let origins = env::var("BASINSYNC_JET_ORIGINS").unwrap_or_default();
-            let origins = origins.split(',').map(|origin| origin.trim().to_owned());
-            let origins = origins.filter(|origin| !origin.is_empty()).collect();
-            Some((listener, origins, settings))
-        }
-        Err(_) => None,
+    let jet = {
+        let address: SocketAddr = env::var("BASINSYNC_JET_LISTEN")
+            .unwrap_or_else(|_| "127.0.0.1:3001".into())
+            .parse()
+            .context("BASINSYNC_JET_LISTEN")?;
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .with_context(|| format!("listen for the Jet's clients at {address}"))?;
+        let (batch_max, batch_wait) = batching(
+            "BASINSYNC_JET_BATCH_MAX",
+            256,
+            "BASINSYNC_JET_BATCH_WAIT_MS",
+        )?;
+        let settings = Settings {
+            batch_max,
+            batch_wait,
+            ..settings.clone()
+        };
+        let origins = env::var("BASINSYNC_JET_ORIGINS").unwrap_or_default();
+        let origins = origins.split(',').map(|origin| origin.trim().to_owned());
+        let origins = origins.filter(|origin| !origin.is_empty()).collect();
+        (listener, origins, settings)
     };
     let peers = match &presence {
         Some(presence) => Some(server_role::Peers::from_env(presence)?),

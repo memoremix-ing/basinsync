@@ -10,8 +10,7 @@
  * server that is behind loses the race, or finds out when it probes. Pushes may
  * be lost, repeated, late, and out of order, whoever sent them.
  *
- * A change grants or revokes one key's only permission. The server without a Jet
- * is left out: it journals an intent and its effect in one event.
+ * A change grants or revokes one key's only permission.
  */
 module auth {
   pure val SERVERS = Set("s1", "s2")

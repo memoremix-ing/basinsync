@@ -546,7 +546,7 @@ impl Stager {
             for request in draft.requests() {
                 requests.push((chunks.append_deltaflow(request)?, request));
             }
-            let entries = feeds::entries(&this.state.coordinate, requests);
+            let entries = feeds::entries(&this.state.coordinate, requests, draft.strengths());
             let mut recent = std::mem::take(&mut this.state.recent);
             let done = beside(&mut recent, &entries, || {
                 let edit = this.state.writer.as_mut().unwrap().transaction(
@@ -1095,7 +1095,13 @@ impl State {
                     .validate_binding(&self.milestone, self.head.as_deref())?;
                 edit.logical.validated_bytes()?;
                 let requests = deltas.iter().map(|(at, request)| (*at, request));
-                let entries = feeds::entries(&self.coordinate, requests);
+                let mut strengths = BTreeMap::new();
+                for flow in deltas.iter().flat_map(|(_, request)| request.flows()) {
+                    if let Some(row) = self.flow(flow)? {
+                        strengths.insert(flow.clone(), row.strength);
+                    }
+                }
+                let entries = feeds::entries(&self.coordinate, requests, &strengths);
                 let deltas: Vec<_> = deltas.into_iter().map(|(_, request)| request).collect();
                 flows.extend(deltas.iter().flat_map(|request| request.flows()).cloned());
                 let mut recent = std::mem::take(&mut self.recent);
@@ -1500,6 +1506,7 @@ mod tests {
     fn marker(viewpoint: &str) -> event::Marker {
         use sha2::{Digest, Sha384};
         event::Marker {
+            covers: None,
             context: Default::default(),
             edges: Default::default(),
             verified: Default::default(),
@@ -1729,6 +1736,7 @@ mod group_tests {
             markers: BTreeMap::from([(
                 "group".into(),
                 event::Marker {
+                    covers: None,
                     context: Default::default(),
                     edges: Default::default(),
                     verified: Default::default(),
@@ -1813,7 +1821,7 @@ mod group_tests {
             let state=&mut this.state;
             state.writer.as_ref().unwrap().fail_checkpoint_after(1);
             state.writer.as_mut().unwrap().transaction(&state.milestone,state.head.as_deref(),|conn|{
-                for n in 0..500 {conn.execute(format!("INSERT INTO flows VALUES ('growth-{n}-{}','1','00000000-0000-4000-8000-000000000000')","x".repeat(128)))?;}
+                for n in 0..500 {conn.execute(format!("INSERT INTO flows VALUES ('growth-{n}-{}','1',x'','00000000-0000-4000-8000-000000000000')","x".repeat(128)))?;}
                 Ok(())
             })?;
             Ok(())
@@ -1835,10 +1843,7 @@ mod group_tests {
     fn failed_events_leave_nothing_to_read() -> Result<()> {
         use crate::deltaflow::{Append, Draft, Position, Request, Row, encode};
         const FLOW: &str = "flow";
-        let event = |n: u8| {
-            let bytes = crate::envbuf::nest(&crate::envbuf::wrap(&[n])?)?;
-            Ok::<_, anyhow::Error>((vec![n], bytes))
-        };
+        let event = |n: u8| crate::envbuf::nest(&crate::envbuf::wrap(&[n])?);
         // The Flow's `n`th event, by whoever has those before it, with this content.
         let draft = |stager: &mut Stager, n: u8, content: u8| {
             let row = (stager.flow(FLOW)?).unwrap_or_else(|| Row::new(uuid::Uuid::new_v4()));
@@ -1846,8 +1851,13 @@ mod group_tests {
                 milestone: (n - 1).into(),
                 update: vec![n - 1; (n > 1).into()],
             };
-            let events = vec![event(content)?];
-            let request = encode(&BTreeMap::from([(FLOW.into(), Append { at, events })]))?;
+            let append = Append {
+                at,
+                update: vec![content],
+                events: vec![event(content)?],
+                ..Default::default()
+            };
+            let request = encode(&BTreeMap::from([(FLOW.into(), append)]))?;
             let mut draft = Draft::default();
             draft.decide(Request::decode(request)?, |_| Ok(Some(row.clone())))?;
             Ok::<_, anyhow::Error>(draft)
@@ -2190,6 +2200,7 @@ mod auth_tests {
             markers: BTreeMap::from([(
                 "flow".into(),
                 event::Marker {
+                    covers: None,
                     context: Default::default(),
                     edges: Default::default(),
                     verified: Default::default(),

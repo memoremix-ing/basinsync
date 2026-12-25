@@ -165,12 +165,8 @@ impl HeapDriver {
             length: 1,
             edges: children(n).iter().map(|c| self.id(c)).collect(),
         };
-        let mut request = heap::Request {
-            flow: FLOW.into(),
-            viewpoint: self.next_viewpoint()?,
-            nodes: vec![Ok(node)],
-            proofs: BTreeMap::new(),
-        };
+        let stage = heap::tests::stage(FLOW, self.next_viewpoint()?);
+        let mut request = heap::tests::held(stage, vec![node]);
         self.writer.inspect_heap(&mut request)?;
         let mut proofs = std::mem::take(&mut request.proofs);
         for (id, proof) in proofs.iter_mut() {
@@ -217,6 +213,7 @@ impl HeapDriver {
             );
         }
         let marker = event::Marker {
+            covers: None,
             context: Default::default(),
             edges: roots.iter().map(|r| self.id(r)).collect(),
             verified,
@@ -253,10 +250,11 @@ impl HeapDriver {
     }
     fn sweep(&mut self, vp: i64) -> Result {
         let mut command = Self::cleanup_command()?;
-        command.tasks.push(cleanup::Task {
+        let task = cleanup::Task {
             flow: FLOW.into(),
             viewpoint: vp.to_string(),
-        });
+        };
+        command.tasks.push(cleanup::Sweep::ending(task));
         self.cleanup(command)
     }
     fn release(&mut self, p: &str) -> Result {

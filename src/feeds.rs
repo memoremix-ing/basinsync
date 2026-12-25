@@ -19,9 +19,18 @@ use std::{
 use turso_core::{Connection, Value};
 
 pub(crate) const ID: &str = "recent.turso";
-const SCHEMA: &str = "CREATE TABLE feeds (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, ranges TEXT NOT NULL, updates BLOB NOT NULL, PRIMARY KEY (flow, highest));";
+const SCHEMA: &str = "CREATE TABLE feeds (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, ranges TEXT NOT NULL, strength BLOB NOT NULL, deltas BLOB NOT NULL, PRIMARY KEY (flow, highest));";
 /// Bytes of events at which to end a row. An event with more has one of its own.
 const ROW: usize = if cfg!(test) { 100 } else { 256 << 10 };
+
+/// Consecutive events of one delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Part {
+    count: u32,
+    update: Vec<u8>,
+    /// What the delta leaves its Flow at, if it ends here.
+    strength: Option<Vec<u8>>,
+}
 
 /// Consecutive events of one Flow, in one of the Jet's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,11 +41,14 @@ pub struct Entry {
     /// Where the Jet's event is, and where in it these are.
     coordinate: BigUint,
     ranges: Vec<Range<usize>>,
-    updates: Vec<Vec<u8>>,
+    /// The Flow's before them.
+    strength: Vec<u8>,
+    parts: Vec<Part>,
 }
 impl Entry {
     fn highest(&self) -> BigUint {
-        &self.after + self.updates.len() + 1u8
+        let counts = self.parts.iter().map(|part| part.count);
+        &self.after + counts.sum::<u32>() + 1u8
     }
     /// Take what it has, and leave one for what follows.
     fn split(&mut self) -> Self {
@@ -45,17 +57,21 @@ impl Entry {
             after: self.highest() - 1u8,
             coordinate: self.coordinate.clone(),
             ranges: vec![],
-            updates: vec![],
+            strength: (self.parts.iter().rev())
+                .find_map(|part| part.strength.clone())
+                .unwrap_or_else(|| self.strength.clone()),
+            parts: vec![],
         };
         std::mem::replace(self, next)
     }
 }
 
 /// What these requests append, each of which is so far into the Jet's event at
-/// `coordinate`.
+/// `coordinate`. `strengths` has their Flows' before them, or none for the empty one.
 pub(crate) fn entries<'a>(
     coordinate: &BigUint,
     requests: impl IntoIterator<Item = (usize, &'a Request)>,
+    strengths: &BTreeMap<String, Vec<u8>>,
 ) -> Vec<Entry> {
     let mut entries = vec![];
     let mut last = BTreeMap::<&str, (usize, Entry)>::new();
@@ -64,7 +80,7 @@ pub(crate) fn entries<'a>(
             for event in events {
                 if event.bytes.len() > ROW
                     && let Some((length, entry)) = last.get_mut(flow.as_str())
-                    && !entry.updates.is_empty()
+                    && !entry.parts.is_empty()
                 {
                     *length = 0;
                     entries.push(entry.split());
@@ -75,7 +91,8 @@ pub(crate) fn entries<'a>(
                         after: at.milestone.clone(),
                         coordinate: coordinate.clone(),
                         ranges: vec![],
-                        updates: vec![],
+                        strength: strengths.get(flow).cloned().unwrap_or_default(),
+                        parts: vec![],
                     };
                     (0, entry)
                 });
@@ -85,7 +102,18 @@ pub(crate) fn entries<'a>(
                     Some(before) if before.end == range.start => before.end = range.end,
                     _ => entry.ranges.push(range),
                 }
-                entry.updates.push(event.update.to_vec());
+                let strength = event.strength.map(<[u8]>::to_vec);
+                match entry.parts.last_mut() {
+                    Some(part) if part.strength.is_none() => {
+                        part.count += 1;
+                        part.strength = strength;
+                    }
+                    _ => entry.parts.push(Part {
+                        count: 1,
+                        update: event.update.to_vec(),
+                        strength,
+                    }),
+                }
                 *length += event.bytes.len();
                 if *length >= ROW {
                     *length = 0;
@@ -95,7 +123,7 @@ pub(crate) fn entries<'a>(
         }
     }
     let rest = last.into_values().map(|(_, entry)| entry);
-    entries.extend(rest.filter(|entry| !entry.updates.is_empty()));
+    entries.extend(rest.filter(|entry| !entry.parts.is_empty()));
     entries
 }
 
@@ -114,14 +142,52 @@ fn run(conn: &Arc<Connection>, sql: &str, rows: impl Iterator<Item = Vec<Value>>
     Ok(())
 }
 
+/// The length that stands for no strength at all.
+const OPEN: u8 = u8::MAX;
+fn pack(parts: &[Part]) -> Vec<u8> {
+    let mut packed = vec![];
+    for part in parts {
+        packed.extend(part.count.to_le_bytes());
+        // Both have at most 64 bytes.
+        packed.push(part.update.len() as u8);
+        packed.extend(&part.update);
+        match &part.strength {
+            Some(strength) => {
+                packed.push(strength.len() as u8);
+                packed.extend(strength);
+            }
+            None => packed.push(OPEN),
+        }
+    }
+    packed
+}
+fn unpack(mut packed: &[u8]) -> Result<Vec<Part>> {
+    let mut parts = vec![];
+    while !packed.is_empty() {
+        let mut take = |length: usize| {
+            let (taken, rest) =
+                (packed.split_at_checked(length)).context("a delta that is cut short")?;
+            packed = rest;
+            Ok::<_, anyhow::Error>(taken)
+        };
+        let count = u32::from_le_bytes(take(4)?.try_into()?);
+        let length = take(1)?[0];
+        let update = take(length.into())?.to_vec();
+        let strength = match take(1)?[0] {
+            OPEN => None,
+            length => Some(take(length.into())?.to_vec()),
+        };
+        parts.push(Part {
+            count,
+            update,
+            strength,
+        });
+    }
+    Ok(parts)
+}
+
 fn insert(conn: &Arc<Connection>, entries: &[Entry]) -> Result<()> {
     let rows = entries.iter().map(|entry| {
-        let mut names = vec![];
-        for update in &entry.updates {
-            // An id has at most 64 bytes.
-            names.push(update.len() as u8);
-            names.extend_from_slice(update);
-        }
         let ranges: Vec<_> = entry.ranges.iter().map(|r| (r.start, r.end)).collect();
         vec![
             text(&entry.flow),
@@ -129,10 +195,11 @@ fn insert(conn: &Arc<Connection>, entries: &[Entry]) -> Result<()> {
             text(positive(&entry.highest())),
             text(positive(&entry.coordinate)),
             text(serde_json::to_string(&ranges).expect("numbers")),
-            Value::from_blob(names),
+            Value::from_blob(entry.strength.clone()),
+            Value::from_blob(pack(&entry.parts)),
         ]
     });
-    let sql = "INSERT INTO feeds (flow, lowest, highest, coordinate, ranges, updates) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    let sql = "INSERT INTO feeds (flow, lowest, highest, coordinate, ranges, strength, deltas) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
     run(conn, sql, rows)
 }
 fn milestone(text: &str) -> Result<BigUint> {
@@ -146,27 +213,21 @@ fn each(
     after: &BigUint,
     mut read: impl FnMut(Entry) -> Result<bool>,
 ) -> Result<()> {
-    let sql = "SELECT lowest, coordinate, ranges, updates FROM feeds WHERE flow = ?1 AND highest > ?2 ORDER BY highest";
+    let sql = "SELECT lowest, coordinate, ranges, strength, deltas FROM feeds WHERE flow = ?1 AND highest > ?2 ORDER BY highest";
     let values = [text(flow), text(positive(&(after + 1u8)))];
     rows.each(sql, values, |row| {
-        let Value::Blob(names) = row.get_value(3) else {
-            anyhow::bail!("update ids must be a blob");
+        let (Value::Blob(strength), Value::Blob(parts)) = (row.get_value(3), row.get_value(4))
+        else {
+            anyhow::bail!("a strength and deltas must be blobs");
         };
-        let mut names = names.as_slice();
-        let mut updates = vec![];
-        while let Some((&length, rest)) = names.split_first() {
-            let (update, rest) =
-                (rest.split_at_checked(length.into())).context("an update id that is cut short")?;
-            updates.push(update.to_vec());
-            names = rest;
-        }
         let ranges: Vec<(usize, usize)> = serde_json::from_str(row.get::<&str>(2)?)?;
         read(Entry {
             flow: flow.to_owned(),
             after: milestone(row.get::<&str>(0)?)? - 1u8,
             coordinate: milestone(row.get::<&str>(1)?)?,
             ranges: ranges.into_iter().map(|(a, b)| a..b).collect(),
-            updates,
+            strength: strength.clone(),
+            parts: unpack(parts)?,
         })
     })
 }
@@ -174,7 +235,12 @@ fn each(
 /// One event of a Flow's, and where it is.
 pub struct Found<'a> {
     pub milestone: &'a BigUint,
+    /// Its delta's.
     pub update: &'a [u8],
+    /// The Flow's after it.
+    pub strength: &'a [u8],
+    /// Whether it is its delta's last.
+    pub ends: bool,
     pub piece: Piece,
     pub bytes: &'a [u8],
 }
@@ -227,7 +293,11 @@ impl Index {
                     wanted = false;
                     return Ok(false);
                 }
-                let mut updates = entry.updates.iter();
+                let mut strength = entry.strength.as_slice();
+                let mut events = entry.parts.iter().flat_map(|part| {
+                    let ends = |n| part.strength.as_deref().filter(|_| n == part.count);
+                    (1..=part.count).map(move |n| (part.update.as_slice(), ends(n)))
+                });
                 for range in entry.ranges {
                     if range.len() > most.max(2 * ROW) {
                         larger = Some(range.len());
@@ -238,7 +308,8 @@ impl Index {
                     let bytes = piece.read()?;
                     for event in crate::envbuf::all(&bytes)? {
                         at += 1u8;
-                        let update = updates.next().context("an event without an update id")?;
+                        let (update, raised) = events.next().context("an event without a delta")?;
+                        strength = raised.unwrap_or(strength);
                         if at <= last {
                             continue;
                         }
@@ -246,6 +317,8 @@ impl Index {
                         let found = Found {
                             milestone: &at,
                             update,
+                            strength,
+                            ends: raised.is_some(),
                             piece: piece.part(event.start..event.end),
                             bytes: &bytes[event.start..event.end],
                         };

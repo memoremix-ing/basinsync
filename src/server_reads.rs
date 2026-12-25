@@ -8,7 +8,7 @@ use super::{
     *,
 };
 use basinsync::{
-    deltaflow::Position,
+    deltaflow::Latest,
     flow_reads::{Code, Edition, Found, Look, Part, REST, Reply, Request, SIZE},
     range_get,
 };
@@ -312,7 +312,7 @@ impl Read<'_> {
                     let flow = self.request.flow.clone();
                     let known = self.endpoint.basin.revisions(vec![flow]).await;
                     match known.map(|known| known.into_values().any(|id| id.is_some())) {
-                        Ok(true) => Position::default(),
+                        Ok(true) => Latest::default(),
                         Ok(false) => {
                             let why = "nothing has created this Flow";
                             return self.fail(Code::FlowNotFound, why).await;
@@ -332,7 +332,7 @@ impl Read<'_> {
                 milestone,
                 ..Reply::default()
             };
-            if last.milestone < self.after {
+            if last.at.milestone < self.after {
                 let why = "the Flow has no such event".into();
                 let error = Some((Code::Conflict, why));
                 return send(self.output, Reply { error, ..reply }).await;
@@ -423,7 +423,7 @@ impl Read<'_> {
             latest: Some(&found.last),
             milestone,
         };
-        let count = found.part.as_ref().map_or(0, |part| part.updates().len());
+        let through = found.part.as_ref().map(|part| part.through().clone());
         let bytes = encode(reply)?;
         drop(found);
         debug_assert!(
@@ -437,7 +437,7 @@ impl Read<'_> {
         let bytes = Bytes::from_owner(Held { bytes, _room: room });
         self.output.send(Payload::new(bytes)).await?;
         self.begun = true;
-        self.after += count;
+        self.after = through.unwrap_or_else(|| self.after.clone());
         Ok(())
     }
 

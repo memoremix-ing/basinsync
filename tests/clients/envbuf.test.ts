@@ -57,7 +57,7 @@ test("EnvBuf supports aligned forward/reverse walks, nested magic, and padding v
   for(let n=1;n<bytes.length;n++)if(!frames.some(f=>f.end===n))expect(()=>all(bytes.subarray(0,n))).toThrow();
 });
 test("independent EnvBuf event writer records absolute blob offsets across FlexBuffers width boundaries",()=>{
-  const commands=[0,1,7,8,15,16,17,255,256,65535,65536].map((length,i)=>{const blob=new Uint8Array(length).fill(i);return {[`flow-${i}`]:{viewpoint:"1",sha384:sha384(blob),edges:[],context:{},blob}};});
+  const commands=[0,1,7,8,15,16,17,255,256,65535,65536].map((length,i)=>{const blob=new Uint8Array(length).fill(i);return {[`flow-${i}`]:{viewpoint:"1",sha384:sha384(blob),edges:[],context:{},covers:null,blob}};});
   const bytes=encodeWalEvent(commands,{} as any),ranges=rangesAt(bytes);
   expect(eventTuples(bytes).length).toBe(commands.length+1);
   for(const range of ranges){expect(bytes.subarray(range.offset,range.offset+range.length)).toEqual(range.marker.blob);expect(sha384(range.marker.blob)).toBe(range.marker.sha384);}
@@ -74,7 +74,7 @@ test("ingestion-only events have one indexed command and no marker ranges",()=>{
 });
 test("range manifests index each consecutive margin run once at its exclusive end",()=>{
   const edit:WalEdit={version:"test",logical:{base:null,header:new Uint8Array(),frames:[]},physical:{format:"sqlite-wal/1",base:"0",milestone:"1",parent:null,base_sha384:null,segments:[]}};
-  const marker={viewpoint:"1",sha384:sha384(new Uint8Array([1])),blob:new Uint8Array([1]),edges:[],context:{}};
+  const marker={viewpoint:"1",sha384:sha384(new Uint8Array([1])),blob:new Uint8Array([1]),edges:[],context:{},covers:null};
   const plain=encodeWalEvent([{flow:marker}],edit),commands=eventTuples(plain),pad={margin:new Uint8Array([255,0,1])};
   const bytes=encodeTuples([pad,pad,commands[0],pad,pad,commands[1],pad,pad]);
   const frames=commandFrames(bytes),manifest=frames.at(-1)!,index=(toObject(new Uint8Array(manifest.content)) as any[])[3].envelopes;
@@ -123,7 +123,7 @@ test("Timeline identity excludes trailing margins while manifest ranges stay fix
 test("concatenated DeltaEvents preserve borrowed feeds, relative manifests, and blob ranges",()=>{
   const inputs=[1,17,256].map(length=>{
     const blob=new Uint8Array(length).fill(length%251);
-    return encodeWalEvent([{flow:{viewpoint:"1",sha384:sha384(blob),blob,edges:[],context:{}}}],{} as any);
+    return encodeWalEvent([{flow:{viewpoint:"1",sha384:sha384(blob),blob,edges:[],context:{},covers:null}}],{} as any);
   });
   const bytes=concat([wrap(new Uint8Array([1]),MARGIN),...inputs]),frames=all(bytes);
   expect(frames.map(f=>f.format)).toEqual([MARGIN,NESTED,NESTED,NESTED]);

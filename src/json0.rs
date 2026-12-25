@@ -26,6 +26,11 @@ pub fn serialize_biguint<S: Serializer>(value: &BigUint, serializer: S) -> Resul
     serializer.serialize_str(&format!("0x{value:x}"))
 }
 
+pub fn serialize_bytes<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    let wire = encode_scalar(&Scalar::Bytes(value.to_vec())).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_str(&wire)
+}
+
 pub fn deserialize_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let wire = String::deserialize(deserializer)?;
     if let Some(value) = wire.strip_prefix("00") {
@@ -67,14 +72,32 @@ pub fn serialize_text_map<S: Serializer>(
 pub fn deserialize_viewpoint<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Viewpoint, D::Error> {
-    let wire = String::deserialize(deserializer)?;
-    let hex = wire
-        .strip_prefix("0x")
-        .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| D::Error::custom("viewpoint must be a nonnegative JSON0 bigint"))?;
-    let integer = BigUint::parse_bytes(hex.as_bytes(), 16)
-        .ok_or_else(|| D::Error::custom("invalid viewpoint"))?;
+    let integer = natural(&String::deserialize(deserializer)?).map_err(D::Error::custom)?;
     Viewpoint::parse(&integer.to_str_radix(10)).map_err(D::Error::custom)
+}
+
+/// A Milestone from one, or null.
+pub fn deserialize_covers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BigUint>, D::Error> {
+    let Some(wire) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let milestone = natural(&wire).map_err(D::Error::custom)?;
+    if milestone == 0u8.into() {
+        return Err(D::Error::custom("Milestones start at one"));
+    }
+    Ok(Some(milestone))
+}
+
+/// A nonnegative bigint. Any object key would be too long for one with more digits.
+fn natural(wire: &str) -> anyhow::Result<BigUint> {
+    use anyhow::Context;
+    let hex = (wire.strip_prefix("0x"))
+        .filter(|hex| (1..=1024).contains(&hex.len()))
+        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    hex.and_then(|hex| BigUint::parse_bytes(hex.as_bytes(), 16))
+        .context("expected a nonnegative JSON0 bigint")
 }
 
 pub fn deserialize_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
@@ -82,7 +105,7 @@ pub fn deserialize_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<V
     let alphabet = match wire.get(..2) {
         Some("0*") => &URL_SAFE,
         Some("0%") => &STANDARD,
-        _ => return Err(D::Error::custom("sha384 must be JSON0 bytes")),
+        _ => return Err(D::Error::custom("expected JSON0 bytes")),
     };
     decode_base64(&wire[2..], alphabet).map_err(D::Error::custom)
 }

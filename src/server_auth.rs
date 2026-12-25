@@ -139,43 +139,26 @@ impl<W: Work> Door<W> {
 }
 
 /// What the Basin's worker needs to decide requests and see changes through.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Seat {
     pub gate: Gate,
-    /// This server's own Jet, if it has one, once that has started.
-    pub jet: Option<watch::Receiver<Option<Half>>>,
+    /// This server's own Jet, once that has started.
+    pub jet: watch::Receiver<Option<Half>>,
+}
+/// Beside a Jet that never starts.
+#[cfg(test)]
+impl Default for Seat {
+    fn default() -> Self {
+        Self {
+            gate: Gate::default(),
+            jet: watch::channel(None).1,
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Half {
     pub route: Route<server_jet::Message>,
     pub published: watch::Receiver<timeline::Prefix>,
-}
-
-/// Which Jet has to have a change before the Basin makes it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Beside {
-    /// This server's.
-    Jet,
-    /// None: the bucket has no Jet.
-    Nothing,
-    /// One that this server can't see.
-    Elsewhere,
-}
-impl Seat {
-    pub async fn beside(&self, bucket: &Site) -> Result<Beside> {
-        if self.jet.is_some() {
-            return Ok(Beside::Jet);
-        }
-        let mut jet = bucket.clone();
-        jet.reservoir = Reservoir::Jet;
-        let first = 1u8.into();
-        Ok(
-            match bucket.persist(|| timeline::exists(&jet, &first)).await? {
-                true => Beside::Elsewhere,
-                false => Beside::Nothing,
-            },
-        )
-    }
 }
 
 /// Send intents to whoever leads the Jet, which says nothing back.
@@ -206,20 +189,15 @@ async fn changed<T>(watched: &mut watch::Receiver<T>) {
 /// While the Basin leads, give the Jet the changes it lacks, and the Basin those that
 /// the Jet has.
 pub async fn see_through(
-    seat: Seat,
-    bucket: Site,
+    mut seat: Seat,
     mut published: watch::Receiver<timeline::Prefix>,
     mut snapshots: watch::Receiver<Option<timeline::Snapshot>>,
     queue: mpsc::Sender<Message>,
 ) {
-    let mut jet = match seat.jet.clone() {
-        Some(mut starting) => match starting.wait_for(Option::is_some).await {
-            Ok(half) => half.clone(),
-            Err(_) => return,
-        },
-        None => None,
+    let started = seat.jet.wait_for(Option::is_some).await;
+    let Some(mut jet) = started.ok().and_then(|half| half.clone()) else {
+        return;
     };
-    let jet_changes = jet.is_some();
     let mut confirming = (0, Instant::now());
     // The Jet's last change when last seen, the last one sent, and when to resend.
     let (mut seen, mut sent, mut resend) = (0, 0, Instant::now());
@@ -230,60 +208,40 @@ pub async fn see_through(
             (auth.effect.number, auth.tentative)
         };
         let snapshot = snapshots.borrow_and_update().clone();
-        let there = match &mut jet {
-            Some(jet) => {
-                let prefix = jet.published.borrow_and_update();
-                let effect = &prefix.auth().effect;
-                Some((effect.number, effect.milestone.to_string()))
-            }
-            None if effect == tentative => None,
-            // Another server's Jet was to have these, but never started.
-            None => match seat.beside(&bucket).await {
-                Ok(Beside::Nothing) => Some((tentative, String::new())),
-                _ => None,
-            },
+        let (number, milestone) = {
+            let prefix = jet.published.borrow_and_update();
+            let effect = &prefix.auth().effect;
+            (effect.number, effect.milestone.to_string())
         };
-        let number = there.as_ref().map_or(0, |(number, _)| *number);
         let through = number.min(tentative);
-        if let Some((_, milestone)) = there
-            && through > effect
-            && (through > confirming.0 || Instant::now() >= confirming.1)
-        {
+        if through > effect && (through > confirming.0 || Instant::now() >= confirming.1) {
             confirming = (through, Instant::now() + AGAIN);
             let confirm = Message::Confirm { through, milestone };
             if queue.send(confirm).await.is_err() {
                 return;
             }
         }
-        if let Some(jet) = &jet {
-            if number > seen || Instant::now() >= resend {
-                if number <= seen || sent < number {
-                    sent = number;
-                }
-                (seen, resend) = (number, Instant::now() + AGAIN);
+        if number > seen || Instant::now() >= resend {
+            if number <= seen || sent < number {
+                sent = number;
             }
-            if sent < tentative {
-                match lacking(snapshot, sent, jet).await {
-                    Ok(count) => sent += count,
-                    Err(error) => tracing::warn!(
-                        error = format!("{error:#}"),
-                        "the Jet lacks changes to keys or grants"
-                    ),
-                }
+            (seen, resend) = (number, Instant::now() + AGAIN);
+        }
+        if sent < tentative {
+            match lacking(snapshot, sent, &jet).await {
+                Ok(count) => sent += count,
+                Err(error) => tracing::warn!(
+                    error = format!("{error:#}"),
+                    "the Jet lacks changes to keys or grants"
+                ),
             }
         }
-        let jet_changed = async {
-            match &mut jet {
-                Some(jet) => changed(&mut jet.published).await,
-                None => pending().await,
-            }
-        };
-        let unfinished = effect < tentative || (jet_changes && number < tentative);
+        let unfinished = effect < tentative || number < tentative;
         tokio::select! {
             () = changed(&mut published) => {}
             // It comes just after the prefix that it is of.
             () = changed(&mut snapshots) => {}
-            () = jet_changed => {}
+            () = changed(&mut jet.published) => {}
             () = tokio::time::sleep(AGAIN), if unfinished => {}
             () = queue.closed() => return,
         }
@@ -339,7 +297,6 @@ pub struct Queued {
 pub fn prepare(
     stager: &mut timeline::Stager,
     gate: &Gate,
-    beside: Beside,
     (key, act): (Option<Presented>, Act),
 ) -> (Option<timeline::Prepared>, Result<Acted, Failure>) {
     let mut prepared = None;
@@ -361,17 +318,9 @@ pub fn prepare(
         if change.is_empty() {
             return Ok(acted);
         }
-        if beside == Beside::Elsewhere {
-            return Err(Failure::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "jet_unavailable",
-                "run a Jet on this server, as others do, to change keys",
-            ));
-        }
         acted.through = auth.tentative + 1;
-        let confirmed = (beside == Beside::Nothing).then_some((acted.through, ""));
         let journaled = auth::Intent::new(acted.through, change)
-            .and_then(|intent| stager.prepare_intents(&[intent], confirmed));
+            .and_then(|intent| stager.prepare_intents(&[intent], None));
         prepared = Some(journaled.map_err(|error| {
             Failure::new(
                 StatusCode::INTERNAL_SERVER_ERROR,

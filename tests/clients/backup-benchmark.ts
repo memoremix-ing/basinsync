@@ -43,7 +43,7 @@ try{
     const config=configurations[(round+i)%configurations.length];delayMs=config.delay;backupPuts=0;
     const bucket=`backup-bench-${round}-${i}`;await s3.send(new CreateBucketCommand({Bucket:bucket}));
     const address=`127.0.0.1:${await port()}`,url=`http://${address}`;
-    const app=launch([`${root}/target/release/basinsync`],{S3_ENDPOINT:`http://127.0.0.1:${relay.port}`,S3_BUCKET:bucket,AWS_REGION:"us-east-1",AWS_ACCESS_KEY_ID:credentials.accessKeyId,AWS_SECRET_ACCESS_KEY:credentials.secretAccessKey,AWS_SESSION_TOKEN:"",BASINSYNC_LISTEN:address,BASINSYNC_BACKUP_MIN_BYTES:"0",BASINSYNC_BACKUP_MIN_GETS:"0",BASINSYNC_BACKUP_INTERVAL_MS:String(config.interval),BASINSYNC_DATA_DIR:`${artifacts}/state`,BASINSYNC_BATCH_MAX:"32",BASINSYNC_BATCH_WAIT_MS:"2"});
+    const app=launch([`${root}/target/release/basinsync`],{S3_ENDPOINT:`http://127.0.0.1:${relay.port}`,S3_BUCKET:bucket,AWS_REGION:"us-east-1",AWS_ACCESS_KEY_ID:credentials.accessKeyId,AWS_SECRET_ACCESS_KEY:credentials.secretAccessKey,AWS_SESSION_TOKEN:"",BASINSYNC_LISTEN:address,BASINSYNC_JET_LISTEN:"127.0.0.1:0",BASINSYNC_BACKUP_MIN_BYTES:"0",BASINSYNC_BACKUP_MIN_GETS:"0",BASINSYNC_BACKUP_INTERVAL_MS:String(config.interval),BASINSYNC_DATA_DIR:`${artifacts}/state`,BASINSYNC_BATCH_MAX:"32",BASINSYNC_BATCH_WAIT_MS:"2"});
     await until(async()=>{assert.equal(app.exitCode,null);try{return (await fetch(`${url}/ready`)).status===404;}catch{return false;}});
     // A 16 KiB-page database with 1,024 initial Flow rows, outside measurement.
     const seed=await Promise.all(Array.from({length:32},async(_,lane)=>{

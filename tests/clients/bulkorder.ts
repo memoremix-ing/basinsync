@@ -7,8 +7,9 @@ import { objectKeys } from "./object-keys";
 export {coordinateLength,trimMargins} from "./events";
 
 export const bulkmanifestPath="sts/0/databasin/bulkmanifest";
-// `updates` has each event's update id, in a Flow's BulkOrders only.
-export type BulkIndex={lowest:bigint;ends:number[];coordinate:bigint;updates?:Uint8Array[]};
+// `strengths` has how many events in a row leave their Flow at which strength, in a Flow's BulkOrders only.
+export type BulkIndex={lowest:bigint;ends:number[];coordinate:bigint;strengths?:[count:number,strength:Uint8Array][]};
+type Runs={counts:number[];shared:number[];suffixes:Uint8Array[]};
 export function boundary(index:BulkIndex,n:number):number{return n===0?0:index.ends[n-1];}
 export function key(lowest:bigint,highest:bigint,start:number,coordinate:bigint):string {
   assert(lowest>0n&&highest>lowest&&coordinate>=0n);assert(Number.isSafeInteger(start)&&start>=16&&start%8===0);const key=`${objectKeys.analogue}${lex(~lowest)}/${lex(~highest)}/v0/${start}/${coordinate}`;assert(key.length<=1024);return key;
@@ -38,13 +39,31 @@ export function decodeManifest(message:Uint8Array):BulkIndex {
   const tuple=toReference(new Uint8Array(message).buffer);
   assert.equal(tuple.length(),4);assert.equal(tuple.get(0).symbolValue(),Symbol.species);assert.equal(tuple.get(1).stringValue(),"sync.memoremix.com");assert.equal(tuple.get(2).stringValue(),bulkmanifestPath);
   assert.notEqual((tuple.get(3).get("ends") as any).valueType,VT_VECTOR_UINT);
-  const index=tuple.get(3).toObject() as BulkIndex;
-  assert.deepEqual(Object.keys(index).filter(name=>name!=="updates").sort(),["coordinate","ends","lowest"]);
+  const {strengths,...index}=tuple.get(3).toObject() as BulkIndex&{strengths?:Runs};
+  assert.deepEqual(Object.keys(index).sort(),["coordinate","ends","lowest"]);
   assert(typeof index.coordinate==="bigint"&&index.coordinate>=0n&&typeof index.lowest==="bigint"&&index.lowest>0n&&index.ends.length>0);
   let previous=0;
   index.ends.forEach(end=>{assert(Number.isSafeInteger(end)&&end%8===0&&end>previous);previous=end;});
-  if("updates" in index)assert(index.updates!.length===index.ends.length&&index.updates!.every(id=>id instanceof Uint8Array&&id.length>0),"each event needs one update id");
-  return index;
+  return strengths===undefined?index:{...index,strengths:decodeStrengths(strengths,index.ends.length)};
+}
+// Each strength without what it has in common with the one before.
+export function encodeStrengths(strengths:[number,Uint8Array][]):Runs {
+  let last:Uint8Array=new Uint8Array();const runs:Runs={counts:[],shared:[],suffixes:[]};
+  for(const [count,strength] of strengths){let shared=0;while(shared<Math.min(last.length,strength.length)&&last[shared]===strength[shared])shared++;runs.counts.push(count);runs.shared.push(shared);runs.suffixes.push(strength.slice(shared));last=strength;}
+  return runs;
+}
+function decodeStrengths(runs:Runs,events:number):[number,Uint8Array][] {
+  assert.deepEqual(Object.keys(runs).sort(),["counts","shared","suffixes"]);
+  const {counts,shared,suffixes}=runs,strengths:[number,Uint8Array][]=[];let last:Uint8Array=new Uint8Array();
+  assert(counts.length===suffixes.length&&shared.length===suffixes.length);
+  counts.forEach((count,i)=>{
+    assert(Number.isSafeInteger(count)&&count>0&&Number.isSafeInteger(shared[i])&&shared[i]>=0&&shared[i]<=last.length&&suffixes[i] instanceof Uint8Array);
+    const strength=concat([last.subarray(0,shared[i]),suffixes[i]]);
+    assert(strength.length<=64&&(i===0||Buffer.compare(strength,last)>0&&last[shared[i]]!==suffixes[i][0]),"strengths only rise, and share all they can");
+    strengths.push([count,strength]);last=strength;
+  });
+  assert.equal(counts.reduce((sum,count)=>sum+count,0),events,"each event needs one strength");
+  return strengths;
 }
 export function eventCoordinate(bytes:Uint8Array):bigint|undefined {
   const frames=all(eventEnvelope(bytes).content),footer=frames.filter(e=>e.format!==MARGIN).at(-1)!;

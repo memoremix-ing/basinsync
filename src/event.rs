@@ -16,6 +16,8 @@ pub const COMMIT_FLOW: &str = "sts/0/databasin/commitflow";
 pub struct Marker {
     #[serde(default)]
     pub context: BTreeMap<String, String>,
+    /// The Flow's last Milestone that its state includes, in decimal.
+    pub covers: Option<String>,
     pub edges: std::collections::BTreeSet<String>,
     #[serde(skip)]
     pub verified: BTreeMap<String, crate::heap::Child>,
@@ -29,6 +31,13 @@ impl Marker {
     pub fn validate(&self) -> Result<Viewpoint> {
         crate::details::context_headers(&self.context)?;
         let viewpoint = Viewpoint::parse(&self.viewpoint)?;
+        if let Some(covers) = &self.covers {
+            let milestone: num_bigint::BigUint = covers.parse()?;
+            ensure!(
+                milestone > 0u8.into() && milestone.to_string() == *covers,
+                "invalid covered Milestone"
+            );
+        }
         for id in &self.edges {
             crate::heap::Node {
                 context: Default::default(),
@@ -150,6 +159,7 @@ mod tests {
     fn unary_batch_and_binary_blob() {
         let blob = vec![0, 255, 0, 128];
         let marker = Marker {
+            covers: None,
             context: Default::default(),
             edges: Default::default(),
             verified: Default::default(),
@@ -880,6 +890,7 @@ mod envelope_tests {
                     markers: BTreeMap::from([(
                         format!("{i}-snow"),
                         Marker {
+                            covers: None,
                             context: Default::default(),
                             edges: Default::default(),
                             verified: Default::default(),

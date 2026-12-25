@@ -9,7 +9,6 @@ prerequisites:
 [context]: <../../../glossary/context.md>
 [development]: <../../../development.md>
 [etag]: <../../../glossary/etag.md>
-[flow]: <../../../glossary/flow.md>
 [heap-protocol]: <../../../heap-protocol.md>
 [node]: <../../../glossary/node.md>
 [node-degree]: <../../../glossary/node-degree.md>
@@ -23,7 +22,7 @@ prerequisites:
 # Deep Heap support
 
 Lift the *reservation API's*[~][heap-protocol] *zero-height*[~][node-height] and
-empty-edge restrictions. An existing *Flow*[~][flow] row is still required
+empty-edge restrictions. *Retainers*[~][retainer] work the same
 at every *height*[~][node-height]. Each edge supplies `{ auth: [height, version, token] }`;
 derive the child's *node*[~][node] id without persisting its *access token*[~][access-token].
 Require parent *height*[~][node-height] greater than every child *height*[~][node-height]. Version remains zero;

@@ -8,7 +8,8 @@ use crate::{
     deltaflow::{Request, Row, positive},
     event,
     feeds::{self, Found},
-    kernel, lexidecimal,
+    kernel, lexidecimal, object_read,
+    recovery::{Candidate, get_manifest},
     reservoir::Site,
     spool::{Body, Spool},
     timeline::Snapshot,
@@ -17,7 +18,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use s3::Bucket;
-use std::{collections::VecDeque, num::NonZeroUsize, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    num::NonZeroUsize,
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{sync::mpsc, task::JoinSet};
 use turso_core::{Connection, Value};
 use uuid::Uuid;
@@ -27,13 +34,47 @@ use uuid::Uuid;
 const CHANGES: usize = 1024;
 const PLANNED: usize = 65536;
 const UPLOADS: usize = 16;
-/// Events at which to end a BulkOrder, so that its row stays small.
+/// Events at which to end a BulkOrder with their delta, so that its row stays small.
 const EVENTS: usize = 8192;
 
-pub const SCHEMA: &str = "CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest);";
+pub const SCHEMA: &str = "CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, update_id BLOB NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest);";
 
 pub fn prefix(flow: &str, revision: &Uuid) -> String {
     format!("userspace/flows/{flow}/{revision}/analogue/")
+}
+
+/// A BulkManifest may have this much, whatever the deltas in it.
+const MANIFEST: usize = 64 << 20;
+
+/// What an event left its Flow at, as the BulkOrder that holds it says. None if there is
+/// none yet.
+pub async fn strength_at(
+    bucket: &Bucket,
+    flow: &str,
+    revision: &Uuid,
+    milestone: &BigUint,
+) -> Result<Option<Vec<u8>>> {
+    let prefix = prefix(flow, revision);
+    let after = analogue::seek(&prefix, milestone);
+    let (page, status) = object_read::list(bucket, &prefix, Some(after), 1).await?;
+    ensure!(status == 200, "Analogue LIST returned HTTP {status}");
+    let Some(object) = page.contents.into_iter().next() else {
+        return Ok(None);
+    };
+    let order = analogue::Order::from_key(&prefix, &object.key)?;
+    if !order.covers(milestone) {
+        return Ok(None);
+    }
+    let candidate = Candidate {
+        key: object.key,
+        order,
+        size: object.size,
+    };
+    let index = get_manifest(bucket, &candidate, MANIFEST).await?;
+    let strength = index.strength_at(milestone);
+    Ok(Some(
+        strength.context("BulkManifest without strengths")?.to_vec(),
+    ))
 }
 
 /// Whether S3 has room for the key of any BulkOrder of what a request appends.
@@ -65,6 +106,8 @@ pub struct Planned {
     /// What its object ends with.
     pub manifest: Index,
     pub run: Run,
+    /// The update id of its last event.
+    pub update: Vec<u8>,
     /// Empty until its object is known to be there.
     pub etag: String,
 }
@@ -79,7 +122,7 @@ pub enum Change {
 
 fn load(conn: &Arc<Connection>, condition: &str) -> Result<Vec<Planned>> {
     let sql = format!(
-        "SELECT flow, manifest, base_crc32c, crc32c, etag FROM bulk_orders {condition} ORDER BY flow, lowest"
+        "SELECT flow, manifest, base_crc32c, crc32c, update_id, etag FROM bulk_orders {condition} ORDER BY flow, lowest"
     );
     Rows::of(conn.clone()).select(&sql, [], |row| {
         Ok(Planned {
@@ -89,7 +132,11 @@ fn load(conn: &Arc<Connection>, condition: &str) -> Result<Vec<Planned>> {
                 before: checksum::parse(row.get::<&str>(2)?)?,
                 after: checksum::parse(row.get::<&str>(3)?)?,
             },
-            etag: row.get(4)?,
+            update: match row.get_value(4) {
+                Value::Blob(update) => update.clone(),
+                _ => anyhow::bail!("an update id must be a blob"),
+            },
+            etag: row.get(5)?,
         })
     })
 }
@@ -140,7 +187,8 @@ pub struct Part {
     pub key: String,
     pub etag: String,
     pub range: Range<usize>,
-    pub updates: Vec<Vec<u8>>,
+    /// Its last event.
+    pub through: BigUint,
 }
 
 /// Where the Flow's events after `after` and up to `through` are, as far as the
@@ -174,17 +222,15 @@ pub(crate) fn find(
     let manifests = rows.select(sql, [text(flow), text(lowest)], |row| {
         manifest(row.get_value(0))
     })?;
-    let mut manifest = manifests.into_iter().next().context("no BulkOrder")?;
+    let manifest = manifests.into_iter().next().context("no BulkOrder")?;
     ensure!(
-        manifest.order() == order && manifest.updates.len() == manifest.ends.len(),
+        manifest.order() == order,
         "a BulkOrder of Flow {flow:?} has another's manifest"
     );
     let end = match through {
         Some(through) if *through < order.highest => through + 1u8,
         _ => order.highest.clone(),
     };
-    let place = |milestone: &BigUint| usize::try_from(milestone - &order.lowest);
-    let (first, last) = (place(&next)?, place(&end)?);
     Ok(Some(Part {
         key: order.key(
             &prefix(flow, revision),
@@ -193,7 +239,7 @@ pub(crate) fn find(
         )?,
         etag,
         range: manifest.range(&next, &end)?,
-        updates: manifest.updates.drain(first..last).collect(),
+        through: end - 1u8,
     }))
 }
 
@@ -220,7 +266,7 @@ impl Planned {
                 && !manifest.ends.is_empty()
                 && manifest.coordinate == last.coordinate
                 && self.run.before == last.crc32c
-                && manifest.updates.len() == manifest.ends.len()
+                && manifest.has_strengths()
                 && self.etag.is_empty(),
             "a BulkOrder of Flow {flow:?} does not follow its last"
         );
@@ -229,7 +275,11 @@ impl Planned {
             self.end().milestone <= row.at.milestone,
             "a BulkOrder of Flow {flow:?} passes its last event"
         );
-        let mut query = conn.prepare("INSERT INTO bulk_orders (flow, lowest, highest, coordinate, bulkmanifest_start, base_crc32c, crc32c, manifest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+        ensure!(
+            self.end().milestone < row.at.milestone || self.update == row.at.update,
+            "a BulkOrder of Flow {flow:?} ends with another delta than it has"
+        );
+        let mut query = conn.prepare("INSERT INTO bulk_orders (flow, lowest, highest, coordinate, bulkmanifest_start, base_crc32c, crc32c, update_id, manifest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
         for (index, value) in [
             text(flow),
             text(positive(&manifest.lowest)),
@@ -238,6 +288,7 @@ impl Planned {
             Value::from_i64(manifest.length().try_into()?),
             text(checksum::format(self.run.before)),
             text(checksum::format(self.run.after)),
+            Value::from_blob(self.update.clone()),
             Value::from_blob(manifest.encode()?),
         ]
         .into_iter()
@@ -283,6 +334,7 @@ async fn publish(queue: &mpsc::Sender<kernel::Request>, change: Change) -> Resul
 struct Draft {
     manifest: Index,
     body: Body,
+    update: Vec<u8>,
 }
 impl Draft {
     fn new(start: End) -> Self {
@@ -291,21 +343,24 @@ impl Draft {
                 lowest: start.milestone + 1u8,
                 coordinate: start.coordinate,
                 ends: vec![],
-                updates: vec![],
+                strengths: vec![],
             },
             body: Body::new(start.crc32c),
+            update: vec![],
         }
     }
     fn push(&mut self, event: Found) {
         self.body.push(event.piece, event.bytes);
         self.manifest.ends.push(self.body.len());
-        self.manifest.updates.push(event.update.to_vec());
+        self.manifest.strengthen(event.strength);
+        self.update = event.update.to_vec();
     }
     fn close(self, flow: &str, revision: Uuid) -> Ready {
         let planned = Planned {
             flow: flow.into(),
             manifest: self.manifest,
             run: self.body.run,
+            update: self.update,
             etag: String::new(),
         };
         Ready {
@@ -325,9 +380,14 @@ struct Ready {
 impl Ready {
     /// Create it, or find it there, and return its ETag.
     async fn upload(self, bucket: Bucket) -> Result<(String, BigUint, String)> {
-        let Planned { flow, manifest, .. } = self.planned;
+        let Planned {
+            flow,
+            manifest,
+            update,
+            ..
+        } = self.planned;
         let lowest = manifest.lowest.clone();
-        let sealed = analogue::seal(manifest, self.body)?;
+        let sealed = analogue::seal(manifest, self.body, Some(update))?;
         let etag = analogue::create(&bucket, &prefix(&flow, &self.revision), &sealed).await?;
         Ok((flow, lowest, etag))
     }
@@ -375,9 +435,13 @@ impl Source {
             let after = end.milestone.clone();
             (self.feeds).walk(&self.spool, flow, &after, usize::MAX, |event| {
                 let more = *event.milestone < row.at.milestone;
+                let ends = event.ends;
                 let drafted = draft.get_or_insert_with(|| Draft::new(end.clone()));
                 drafted.push(event);
-                if (drafted.body.len() >= target || drafted.manifest.ends.len() >= EVENTS || !more)
+                let full = drafted.body.len() >= target || drafted.manifest.ends.len() >= EVENTS;
+                // Whoever has only the BulkOrders can name the last event of any.
+                if ends
+                    && (full || !more)
                     && let Some(full) = draft.take()
                 {
                     let full = full.close(flow, row.revision);
@@ -423,13 +487,15 @@ async fn upload(
     Ok(())
 }
 
-/// Make the Flows' Analogues cover a snapshot, before it is backed up. BulkOrders end at
-/// `target` bytes. No other server's or task's changes to the index may be under way.
+/// Make the Analogues of these Flows cover a snapshot, or those of all, before it is
+/// backed up. Finish BulkOrders of any that were left. They end at `target` bytes. No other
+/// server's or task's changes to the index may be under way.
 pub async fn archive(
     bucket: &Site,
     snapshot: &Snapshot,
     queue: &mpsc::Sender<kernel::Request>,
     target: usize,
+    flows: Option<BTreeSet<String>>,
 ) -> Result<()> {
     let source = Arc::new(Source {
         index: snapshot.view.connect()?,
@@ -439,7 +505,8 @@ pub async fn archive(
     let from = source.clone();
     let (mut old, flows) = tokio::task::spawn_blocking(move || {
         let old = VecDeque::from(unfinished(&from.index)?);
-        Ok::<_, anyhow::Error>((old, from.feeds.flows()?))
+        let flows = flows.map_or_else(|| from.feeds.flows(), Ok)?;
+        Ok::<_, anyhow::Error>((old, flows))
     })
     .await??;
     while !old.is_empty() {
@@ -489,6 +556,112 @@ pub async fn archive(
     }
 }
 
+/// How often to look for Flows that are due, unless events may wait for less than that.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// Flows with events that no BulkOrder has.
+#[derive(Default)]
+struct Waiting {
+    /// The Jet's last event whose Flows are among these, if none is missing.
+    seen: Option<BigUint>,
+    /// Where each Flow's BulkOrders end, and since when that has not been all.
+    flows: BTreeMap<String, (BigUint, Instant)>,
+}
+impl Waiting {
+    /// Take note of a snapshot's, and return those with `target` bytes of such events,
+    /// or with one that is `age` old.
+    fn due(
+        &mut self,
+        snapshot: &Snapshot,
+        now: Instant,
+        (target, age): (usize, Duration),
+    ) -> Result<BTreeSet<String>> {
+        let new = (self.seen.as_ref()).and_then(|seen| snapshot.touched.since(seen));
+        let mut flows = new.map_or_else(|| snapshot.feeds.flows(), Ok)?;
+        let old = |since: &Instant| now.duration_since(*since) >= age;
+        let aged = self.flows.iter().filter(|(_, (_, since))| old(since));
+        flows.extend(aged.map(|(flow, _)| flow.clone()));
+        if flows.is_empty() {
+            self.seen = Some(snapshot.prefix.milestone().clone());
+            return Ok(flows);
+        }
+        let conn = snapshot.view.connect()?;
+        let mut due = BTreeSet::new();
+        for flow in flows {
+            let row = Row::load(&conn, &flow)?.with_context(|| format!("no Flow {flow:?}"))?;
+            let end = end(&conn, &flow)?;
+            if end.milestone == row.at.milestone {
+                self.flows.remove(&flow);
+                continue;
+            }
+            let known = self.flows.entry(flow.clone());
+            let (milestone, since) = known.or_insert_with(|| (end.milestone.clone(), now));
+            if *milestone != end.milestone {
+                // What it had then has a BulkOrder now.
+                (*milestone, *since) = (end.milestone, now);
+            }
+            if row.coordinate >= end.coordinate + target || old(since) {
+                due.insert(flow);
+            }
+        }
+        self.seen = Some(snapshot.prefix.milestone().clone());
+        Ok(due)
+    }
+}
+
+/// Gives events BulkOrders between backups, however few there are.
+pub struct Upkeep {
+    pub target: usize,
+    /// How long an event may go without one, since this server learned of it.
+    age: Duration,
+    waiting: Waiting,
+    /// Whether BulkOrders may have been planned and not finished.
+    unfinished: bool,
+}
+impl Upkeep {
+    pub fn new(target: usize, age: Duration) -> Self {
+        Self {
+            target,
+            age,
+            waiting: Waiting::default(),
+            unfinished: true,
+        }
+    }
+    pub fn period(&self) -> Duration {
+        (self.age / 4).clamp(Duration::from_millis(10), LOOK)
+    }
+    /// Look at everything again, as whoever archived last may have left some of it.
+    pub fn again(&mut self) {
+        self.waiting.seen = None;
+        self.unfinished = true;
+    }
+    /// The same as for `archive`.
+    pub async fn run(
+        &mut self,
+        bucket: &Site,
+        snapshot: &Snapshot,
+        queue: &mpsc::Sender<kernel::Request>,
+    ) -> Result<()> {
+        let limits = (self.target, self.age);
+        let (mut waiting, from) = (std::mem::take(&mut self.waiting), snapshot.clone());
+        let (waiting, due) = tokio::task::spawn_blocking(move || {
+            let due = waiting.due(&from, Instant::now(), limits);
+            (waiting, due)
+        })
+        .await?;
+        self.waiting = waiting;
+        let due = due?;
+        if due.is_empty() && !self.unfinished {
+            return Ok(());
+        }
+        self.again();
+        archive(bucket, snapshot, queue, self.target, Some(due)).await?;
+        self.waiting.seen = Some(snapshot.prefix.milestone().clone());
+        self.unfinished = false;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,16 +674,18 @@ mod tests {
         turso,
     };
     use proptest::prelude::*;
-    use std::collections::{BTreeMap, BTreeSet};
 
     const REVISION: Uuid = uuid::uuid!("00000000-0000-4000-8000-000000000007");
 
-    /// Append `events` equal events to an empty Flow.
+    /// Append a delta of `events` equal events to an empty Flow.
     fn append(stager: &mut Stager, events: usize) -> Result<(Vec<u8>, Prepared)> {
         let event = envbuf::nest(&envbuf::wrap(b"event")?)?;
-        let events = vec![(b"id".to_vec(), event.clone()); events];
-        let at = Position::default();
-        let request = encode(&BTreeMap::from([("a".into(), Append { at, events })]))?;
+        let append = Append {
+            update: b"id".to_vec(),
+            events: vec![event.clone(); events],
+            ..Default::default()
+        };
+        let request = encode(&BTreeMap::from([("a".into(), append)]))?;
         let mut draft = crate::deltaflow::Draft::default();
         draft.decide(Request::decode(request)?, |_| Ok(Some(Row::new(REVISION))))?;
         Ok((event, stager.prepare_deltaflow(&draft)?))
@@ -549,6 +724,8 @@ mod tests {
                 draft.push(Found {
                     milestone: &BigUint::ZERO,
                     update: b"id",
+                    strength: b"",
+                    ends: true,
                     piece: event.clone().into(),
                     bytes: &event,
                 });
@@ -562,7 +739,9 @@ mod tests {
         let (beyond, _) = planned(&last, 1);
         let (long, _) = planned(&End::default(), 5);
         let mut mislabeled = second.clone();
-        mislabeled.manifest.updates.pop();
+        mislabeled.update.pop();
+        let mut unmeasured = second.clone();
+        unmeasured.manifest.strengths.clear();
         let mut misplaced = second.clone();
         misplaced.manifest.coordinate += 8u8;
         let plan = |orders: &[&Planned]| Change::Plan(orders.iter().copied().cloned().collect());
@@ -586,6 +765,7 @@ mod tests {
             (plan(&[&first]), false),
             (plan(&[&misplaced]), false),
             (plan(&[&mislabeled]), false),
+            (plan(&[&unmeasured]), false),
             (complete(&first), true),
             // All of a change, or none of it.
             (plan(&[&second, &beyond]), false),
@@ -644,10 +824,18 @@ mod tests {
         Commit,
     }
     const FLOWS: [&str; 2] = ["a", "b"];
+    /// An event with its delta's id, whether it is that's last, and the Flow's strength
+    /// after it.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Event {
+        update: Vec<u8>,
+        ends: bool,
+        strength: Vec<u8>,
+        bytes: Vec<u8>,
+    }
     #[derive(Clone, Default)]
     struct Flow {
-        /// Update ids and events.
-        events: Vec<(Vec<u8>, Vec<u8>)>,
+        events: Vec<Event>,
         orders: Vec<Planned>,
     }
     impl Flow {
@@ -684,17 +872,34 @@ mod tests {
                 (source.feeds).walk(&source.spool, name, &after.into(), usize::MAX, |event| {
                     assert_eq!(*event.milestone, (after + found.len() + 1).into());
                     assert_eq!(event.piece.read()?, event.bytes);
-                    found.push((event.update.to_vec(), event.bytes.to_vec()));
+                    found.push(Event {
+                        update: event.update.to_vec(),
+                        ends: event.ends,
+                        strength: event.strength.to_vec(),
+                        bytes: event.bytes.to_vec(),
+                    });
                     Ok(after + found.len() < count)
                 })?;
                 assert!(found == flow.events[after..], "{name} after {after}");
             }
-            for planned in flow.orders.iter().filter(|order| order.etag.is_empty()) {
-                let bytes = source.again(planned.clone())?.body.read()?;
+            for planned in &flow.orders {
                 let first = usize::try_from(&planned.manifest.lowest - 1u8)?;
                 let events = &flow.events[first..first + planned.manifest.ends.len()];
-                let events: Vec<_> = events.iter().flat_map(|(_, bytes)| bytes.clone()).collect();
-                assert_eq!(bytes, events);
+                // It says what each event left the Flow at, and splits no delta.
+                for (n, event) in events.iter().enumerate() {
+                    let strength = planned.manifest.strength_at(&(first + n + 1).into());
+                    assert_eq!(strength, Some(event.strength.as_slice()));
+                }
+                let last = events.last().context("an empty BulkOrder")?;
+                assert!(last.ends && last.update == planned.update);
+                if planned.etag.is_empty() {
+                    let bytes = source.again(planned.clone())?.body.read()?;
+                    let events: Vec<_> = events
+                        .iter()
+                        .flat_map(|event| event.bytes.clone())
+                        .collect();
+                    assert_eq!(bytes, events);
+                }
             }
         }
         // Those are to be archived. Others may be named until a backup covers their file.
@@ -715,17 +920,31 @@ mod tests {
             let had = &mut model[flow].events;
             let at = Position {
                 milestone: had.len().into(),
-                update: had.last().map(|last| last.0.clone()).unwrap_or_default(),
+                update: (had.last().map(|last| last.update.clone())).unwrap_or_default(),
             };
             let events: Vec<_> = (0..count)
-                .map(|i| {
-                    let content = vec![n as u8; 8 * (had.len() + i) % 90];
-                    let event = envbuf::nest(&envbuf::wrap(&content)?)?;
-                    Ok((format!("{n} {}", had.len() + i).into_bytes(), event))
-                })
+                .map(|i| envbuf::nest(&envbuf::wrap(&vec![n as u8; 8 * (had.len() + i) % 90])?))
                 .collect::<Result<_>>()?;
-            had.extend(events.iter().cloned());
-            let append = Append { at, events };
+            let update = format!("{n} {}", had.len()).into_bytes();
+            let before = (had.last().map(|last| last.strength.clone())).unwrap_or_default();
+            // Every third event of the Jet's makes its Flows stronger.
+            let strength = vec![0; n / 3];
+            for (i, bytes) in events.iter().enumerate() {
+                let ends = i + 1 == count;
+                had.push(Event {
+                    update: update.clone(),
+                    ends,
+                    strength: if ends { &strength } else { &before }.clone(),
+                    bytes: bytes.clone(),
+                });
+            }
+            let append = Append {
+                at,
+                update,
+                events,
+                weakness: before,
+                strength,
+            };
             let request = encode(&BTreeMap::from([(FLOWS[flow].into(), append)]))?;
             draft.decide(Request::decode(request)?, |flow| {
                 let row = stager.flow(flow)?;

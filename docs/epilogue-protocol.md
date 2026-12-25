@@ -9,6 +9,7 @@
 [flow]: <glossary/flow.md>
 [heap-protocol]: <heap-protocol.md>
 [json0]: <glossary/json0.md>
+[lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [milestone]: <glossary/milestone.md>
 [node]: <glossary/node.md>
@@ -30,8 +31,12 @@
 `blob` (raw bytes). `details` contains `viewpoint: bigint` and
 `sha384: Uint8Array`, optional `context: Record<string, string>` (default `{}`),
 and a required `edges` array (`[]` for an empty graph), using the
-*reservation API's*[~][heap-protocol] authenticated child descriptors. Unknown
-`details` fields, and a `context` or `edges` of the wrong JSON type, are malformed.
+*reservation API's*[~][heap-protocol] authenticated child descriptors. An optional
+`covers: bigint | null` (default `null`) is the *Milestone*[~][milestone] of the last of
+the *Flow's*[~][flow] events that the *marker's*[~][commit-marker] state includes, from
+one to below 2^4096. Record it without checking that there is such an event; it
+*releases leases*[~][lease-protocol] later. Unknown
+`details` fields, and a `context`, `edges`, or `covers` of the wrong JSON type, are malformed.
 Accept request bodies up to 8 MiB, answering larger ones with 413 and the usual failure body, with the two parts in either order; a missing,
 repeated, unnamed, or unknown part is malformed, and part content types are ignored.
 

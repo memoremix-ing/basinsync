@@ -33,7 +33,7 @@ both read them. Dependencies build optimized in the dev profile. Set
 
 `specs/` holds the protocols' Quint specs; change a protocol there before the
 server. The checks need the Quint CLI (`quint`, 0.33) on `PATH`: `specs/check.py`
-checks types, invariants, witnesses, and mutants (about twelve minutes). Five
+checks types, invariants, witnesses, and mutants (about fourteen minutes). Five
 drivers replay the specs' traces against this server, comparing state after
 every step:
 

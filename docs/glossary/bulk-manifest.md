@@ -8,7 +8,7 @@
 [message-schemas]: <../message-schemas.md>
 [milestone]: <milestone.md>
 [object-keys]: <../object-keys.md>
-[update-id]: <update-id.md>
+[strength]: <strength.md>
 
 # BulkManifest
 
@@ -18,7 +18,7 @@ A format `101` *EnvBuf*[~][envbuf] indexing complete, trimmed
 ```ts
 type BulkManifestCommand = Command<"sync.memoremix.com", "sts/0/databasin/bulkmanifest", {
   lowest: Big; coordinate: Big; ends: [number, ...number[]];
-  updates?: [Uint8Array, ...Uint8Array[]];
+  strengths?: { counts: number[]; shared: number[]; suffixes: Uint8Array[] };
 }>;
 const example: BulkManifestCommand = [
   Symbol.species, "sync.memoremix.com", "sts/0/databasin/bulkmanifest",
@@ -28,8 +28,9 @@ const example: BulkManifestCommand = [
 
 ```cddl
 bulkmanifest-command = command<"sync.memoremix.com", "sts/0/databasin/bulkmanifest", {
-  lowest: big, coordinate: big, ends: [+ uint], ? updates: [+ bstr],
+  lowest: big, coordinate: big, ends: [+ uint], ? strengths: strength-runs,
 }>
+strength-runs = { counts: [+ uint], shared: [+ uint], suffixes: [+ bstr] }
 ```
 
 Shared definitions such as `command` and `decimal`, and TypeScript ones such as
@@ -42,8 +43,14 @@ Starts are implicit: zero for the first event, then the preceding end.
 Require positive, strictly increasing eight-byte boundaries; the last end is
 the footer's start. Derive the exclusive upper *Milestone*[~][milestone] as
 `lowest + BigInt(ends.length)` and each global end by adding `coordinate`.
-In a *Flow's*[~][flow] orders, and only there, `updates` has each event's
-*update id*[~][update-id], which the event itself does not carry.
+In a *Flow's*[~][flow] orders, and only there, `strengths` has the
+*Flow's*[~][flow] *strength*[~][strength] after each event, which the event itself does not
+carry. Consecutive events with the same one are a run. `counts` has how many events each
+run has, together as many as `ends`; `shared`, how many leading bytes its
+*strength*[~][strength] has in common with the previous run's, as many as there are and
+zero for the first; and `suffixes`, the rest of it. Each run is stronger than the last.
+For example, *strengths*[~][strength] `0a01`, `0a01`, and `0a02` are
+`{ counts: [2, 1], shared: [0, 1], suffixes: [0a01, 02] }`.
 Trimmed events have no trailing *margins*[~][margin], so logical and
 physical offsets coincide throughout the event prefix.
 
@@ -52,7 +59,7 @@ indexes *Milestones*[~][milestone] 42 through 44 (exclusive upper 45), with
 global ends 66024, 66896, and 67512.
 
 Encode `lowest` and `coordinate` with the *bigint extension*[~][flexbuffers],
-and `ends` as an ordinary signed-integer vector, keeping `VT_VECTOR_UINT`
+and `ends`, `counts`, and `shared` as ordinary signed-integer vectors, keeping `VT_VECTOR_UINT`
 reserved for extensions; the schema's `uint` constrains the values, not their
 *FlexBuffers*[~][flexbuffers] type. Verify indexed framing, lengths, and coordinates.
 

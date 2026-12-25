@@ -4,7 +4,7 @@ use crate::object_read::Retrying;
 use crate::{
     epilogue, event, flow_orders,
     lexidecimal::Viewpoint,
-    reservoir::{Reservoir, Site},
+    reservoir::Site,
     timeline::{self, Snapshot},
     turso,
 };
@@ -178,7 +178,7 @@ async fn backup_graph(
     snapshot: &Snapshot,
     queue: &tokio::sync::mpsc::Sender<crate::kernel::Request>,
     cache: &mut crate::kernel::roots::Cache,
-    order_bytes: usize,
+    order_bytes: Option<usize>,
     thresholds: Option<&Cadence>,
 ) -> Result<()> {
     // Complete roots whose Timeline command survived a crash before Epilogue publication.
@@ -194,9 +194,9 @@ async fn backup_graph(
     if thresholds.is_some_and(|t| !t.due(previous.as_ref(), snapshot)) {
         return Ok(());
     }
-    match bucket.reservoir {
-        Reservoir::Basin => replicate_flows(bucket, snapshot).await?,
-        Reservoir::Jet => flow_orders::archive(bucket, snapshot, queue, order_bytes).await?,
+    match order_bytes {
+        None => replicate_flows(bucket, snapshot).await?,
+        Some(target) => flow_orders::archive(bucket, snapshot, queue, target, None).await?,
     }
     let auth = snapshot.auth_view.clone();
     let views = [
@@ -262,6 +262,7 @@ pub fn hold(hold: Hold) {
 }
 
 /// One active snapshot and one replaceable pending target; errors never gate client acks.
+/// `orders` is what keeps a Jet's Flows archived meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     bucket: Site,
@@ -271,7 +272,7 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
     backup_on_shutdown: bool,
     promotion: crate::kernel::promotion::Limits,
-    order_bytes: usize,
+    mut orders: Option<flow_orders::Upkeep>,
 ) {
     let interval = cadence.interval;
     let driven = HOLD.get().and_then(|hold| (hold.passes)(&bucket.name()));
@@ -284,6 +285,9 @@ pub async fn run(
     {
         tracing::warn!(%error, "backup graph publication will retry");
     }
+    let period = orders.as_ref().map(flow_orders::Upkeep::period);
+    let mut look = tokio::time::interval(period.unwrap_or(Duration::from_secs(1)));
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if let Some(hold) = HOLD.get() {
             (hold.waiting)(&bucket.name());
@@ -299,6 +303,15 @@ pub async fn run(
                 _ = shutdown.changed() => break true,
                 _ = &mut sleep, if !interval.is_zero() && driven.is_none() => break false,
                 _ = async { if let Some(passes) = &driven { passes.notified().await } }, if driven.is_some() => break false,
+                // A test that drives the passes has nothing happen between them.
+                _ = look.tick(), if driven.is_none() && orders.is_some() => {
+                    let target = targets.borrow().clone();
+                    if let (Some(orders), Some(target)) = (&mut orders, target)
+                        && let Err(error) = orders.run(&bucket, &target, &queue).await
+                    {
+                        tracing::warn!(%error, "BulkOrders of Flows will retry");
+                    }
+                }
                 changed = targets.changed() => if changed.is_err() { break true; },
             }
         };
@@ -318,7 +331,7 @@ pub async fn run(
                     &snapshot,
                     &queue,
                     &mut cache,
-                    order_bytes,
+                    orders.as_ref().map(|orders| orders.target),
                     (!closing).then_some(&cadence),
                 ),
             )
@@ -336,6 +349,9 @@ pub async fn run(
                 }
                 Err(error) => {
                     failed = true;
+                    if let Some(orders) = &mut orders {
+                        orders.again();
+                    }
                     tracing::warn!(%error, "backup will retry");
                 }
             }

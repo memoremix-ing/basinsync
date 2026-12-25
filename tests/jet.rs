@@ -75,9 +75,13 @@ impl Server {
     }
     /// Append one event to `flow` after `at`, on a channel that stays open.
     async fn append(&self, at: Position, update: &str) -> Result<(Sender, Receiver)> {
-        let event = envbuf::nest(&envbuf::wrap(update.as_bytes())?)?;
-        let events = vec![(update.into(), event)];
-        let request = encode(&BTreeMap::from([("flow".into(), Append { at, events })]))?;
+        let append = Append {
+            at,
+            update: update.into(),
+            events: vec![envbuf::nest(&envbuf::wrap(update.as_bytes())?)?],
+            ..Default::default()
+        };
+        let request = encode(&BTreeMap::from([("flow".into(), append)]))?;
         let url = format!("ws://{}", self.jet);
         let limits = Limits::default();
         let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
@@ -127,6 +131,7 @@ async fn seed(site: &Site) -> Result<()> {
     let state = timeline::State::default();
     let prefix = state.prefix();
     let marker = event::Marker {
+        covers: None,
         context: Default::default(),
         edges: Default::default(),
         verified: Default::default(),

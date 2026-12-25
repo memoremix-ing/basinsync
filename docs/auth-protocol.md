@@ -103,7 +103,8 @@ and refuse to write one.
 
 | Request | Needs |
 | --- | --- |
-| *Commit*[~][epilogue-protocol], *reservation*[~][heap-protocol] | `writer` on its *Flow*[~][flow] |
+| *Commit*[~][epilogue-protocol] | `writer` on its *Flow*[~][flow] |
+| *Reservation*[~][heap-protocol] | `writer` on the *Flow*[~][flow] of every `stage` retainer, and `appender` on that of every `lease` |
 | *Status*[~][epilogue-protocol], *read*[~][flow-reads] | `reader` on its *Flow*[~][flow] |
 | *Deltaflow*[~][jet-timeline] | `appender` on every *Flow*[~][flow] it names, even in a `null` feed |
 | Everything on this page | `admin` on `datashed:default` |
@@ -205,11 +206,6 @@ Until then it refuses keys it doesn't know, authorization being on wherever the
 So a client that hears of a change finds it in effect everywhere, except that a
 *status*[~][epilogue-protocol] or a *read*[~][flow-reads] may still be allowed from before
 it. Until the client hears, the *Jet*[~][jet] may be ahead of the *Basin*[~][basin], never behind.
-
-A server without a *Jet*[~][jet] confirms an intent in the event that journals it, with an
-empty *Milestone*[~][milestone], if the bucket has no *Jet*[~][jet] *Timeline*[~][timeline], and
-otherwise answers 503 `jet_unavailable` without journaling it. So run a *Jet*[~][jet] on every server, or on
-none.
 
 An event with an intent, or that confirms one, holds no
 *CommitMarker*[~][commit-marker] or deltaflow: a presigned URL that names an event for

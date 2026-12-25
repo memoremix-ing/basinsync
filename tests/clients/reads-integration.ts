@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {PutObjectCommand} from "@aws-sdk/client-s3";
 import {RSocket,type Payload} from "../../rsocket/typescript/socket";
 import {eventually,fixture,freePort,within} from "./analogue-fixture";
-import {commit,form} from "./client";
+import {commit,form,parseResponse,reserve,type HeapResponse,type Retainer} from "./client";
 import {all,concat,nestedMessage,wrap,NESTED} from "./envbuf";
 import {encode,toObject} from "./flexbuffer";
 import {decode as unlex,encode as lex} from "./lexidecimal";
@@ -12,7 +12,7 @@ import {report,scenario} from "./scenarios";
 const tag="0zgb",ADMIN="an administrator known to nobody else";
 type Link={url:string;headers:Record<string,string>};
 type Observed={timelines:{jet:{milestone:string}}};
-type Reply=Observed&{error:{code:string}|null;after:string;updates:Uint8Array[];events:Uint8Array|null;link:Link|null;latest:{milestone:string;update:Uint8Array}|null};
+type Reply=Observed&{error:{code:string}|null;after:string;through:string;events:Uint8Array|null;link:Link|null;latest:{milestone:string;update:Uint8Array;strength:Uint8Array}|null};
 type Range={flow:string;after?:number;through?:number|null;tail?:boolean};
 const tuple=(command:string,query:unknown):Payload=>({metadata:null,data:encode([Symbol.species,"sync.memoremix.com",`sts/0/databasin/${command}`,query])});
 const text=new TextEncoder(),none=async function*():AsyncGenerator<Payload>{};
@@ -35,14 +35,15 @@ async function events(reply:Reply):Promise<number[]>{
     feed=new Uint8Array(await response.arrayBuffer());
   }
   const found=all(feed).map(frame=>nestedMessage(feed.slice(frame.start,frame.end)));
-  assert.deepEqual(reply.updates.map(id=>Buffer.from(id).toString()),found.map(content=>`u${content[8]}`));
+  assert.equal(unlex(reply.through)-unlex(reply.after),BigInt(found.length));
   return found.map(content=>content[8]!);
 }
+const level=(n:number)=>new Uint8Array([n]);
 /** Append events numbered from `from` to `to`, in one request. */
-async function append(socket:RSocket,flow:string,from:number,to:number,size=1000):Promise<void>{
+async function append(socket:RSocket,flow:string,from:number,to:number,size=1000,strength=level(7)):Promise<void>{
   const numbers=Array.from({length:to-from+1},(_,i)=>from+i),id=(n:number)=>text.encode(n===0?"":`u${n}`);
   const feed=concat(numbers.map(n=>wrap(wrap(new Uint8Array(size).fill(n)),NESTED)));
-  const deltas={[flow]:{milestone:lex(BigInt(from-1)),updates:[from-1,...numbers].map(id),events:feed}};
+  const deltas={[flow]:{milestone:lex(BigInt(from-1)),updates:[from-1,to].map(id),events:feed,weakness:strength,strength}};
   const [answer]=await Array.fromAsync(socket.requestChannel(tuple("deltaflow",{deltas}),none()));
   assert.equal(toObject<Reply>(answer!.data).error,null);
 }
@@ -66,7 +67,7 @@ try{
       const got:number[]=[];
       for await(const reply of stream(socket,readflow({flow:"flow",after,through}))){
         assert.deepEqual([reply.error,Number(unlex(reply.after))],[null,after+got.length]);
-        assert.equal(Number(unlex(reply.latest!.milestone)),12);
+        assert.deepEqual([Number(unlex(reply.latest!.milestone)),Buffer.from(reply.latest!.update).toString(),[...reply.latest!.strength]],[12,"u12",[7]]);
         got.push(...await events(reply));links+=Number(reply.link!==null);
       }
       assert.deepEqual(got,upTo(after,through??12));
@@ -89,7 +90,7 @@ try{
     const {key,secret}=await keys("POST","",{name:"a reader",grants:[{relation:"reader",object:"flow:flow"}]});
     const writer=await connect(app.jet,ADMIN),reader=await connect(app.jet,secret);
     const tail=stream(reader,readflow({flow:"flow",tail:true})),got:number[]=[];
-    assert.deepEqual((await tail.next()).value!.updates,[],"it says at once that there is nothing");
+    assert.deepEqual(await events((await tail.next()).value!),[],"it says at once that there is nothing");
     for(let from=1;from<=30;from+=3){
       await append(writer,"flow",from,from+2,from===16?500_000:1000);
       while(got.length<from+2)got.push(...await events((await within(tail.next(),"an event",15000)).value!));
@@ -100,6 +101,33 @@ try{
     assert.equal((await within(last,"the refusal",15000)).value!.error?.code,"forbidden");
     assert.equal((await tail.next()).done,true);
     writer.close();reader.close();await f.stop(app.process);
+  });
+  await scenario("0zgc heap leases","leases keep nodes until a marker covers the events that use them",async()=>{
+    const app=await served({BASINSYNC_CLEANUP_INTERVAL_MS:"20",BASINSYNC_FLOW_ORDER_MAX_AGE_MS:"50"});
+    assert.equal((await commit(app.url,"flow",new Uint8Array(),1n)).status,201);
+    const nodes=["used","kept"].map(name=>({roots:[0],auth:[0,0,text.encode(name)] as [number,number,Uint8Array],length:name.length,edges:[]}));
+    const lease=(n:number):Retainer=>[0,"lease",{flow:"flow",strength:level(n)}];
+    const reserved=async(retainer:Retainer)=>{
+      const response=await reserve(app.url,[retainer],nodes);assert.equal(response.status,200);
+      return parseResponse<HeapResponse>(response);
+    };
+    const {results}=await reserved(lease(7));
+    const stored=await Promise.all(nodes.map(async(_,at)=>{
+      const {write,preview,read}=results![at].actions;
+      const put=await fetch(write!.url,{method:"PUT",headers:write!.headers,body:["used","kept"][at]!});assert(put.ok);
+      return async()=>(await Promise.all([preview!,read].map(async link=>(await get(link)).status))).includes(200);
+    }));
+    const [used,kept]=[stored[0]!,stored[1]!],socket=await connect(app.jet);
+    await append(socket,"flow",1,2);
+    await append(socket,"flow",3,3,1000,level(8));
+    // A marker that covers what relied on both ends the lease, but one it refers to stays.
+    assert((await used())&&(await kept()));
+    const covering=await commit(app.url,"flow",new Uint8Array(),2n,undefined,[{auth:nodes[1]!.auth}],{},3n);
+    assert.equal(covering.status,201,await covering.text());
+    const refused=await eventually(()=>reserved(lease(7)),reply=>reply.retainers!==null);
+    assert.equal(refused.retainers![0].code,"lease_too_weak");assert.deepEqual(refused.retainers![0].strength,level(8));
+    await eventually(used,present=>!present);assert(await kept());
+    socket.close();await f.stop(app.process);
   });
 }finally{await f.close();}
 if(!report())process.exitCode=1;

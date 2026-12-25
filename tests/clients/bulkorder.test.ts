@@ -56,8 +56,8 @@ test("trimming preserves internal margins, messages, alignment, and digest",()=>
   const frames=all(nestedMessage(trimmed));expect(frames[0].format).toBe(MARGIN);expect(Array.from(frames[0].content)).toEqual([1,2,3]);expect(frames.at(-1)!.format).toBe(5);
 });
 
-test("BulkManifests carry an update id for each event, or none",()=>{
-  const {manifests,invalid}=vectors<{manifests:{message:string;lowest:string;coordinate:string;ends:number[];updates:string[]}[];invalid:{message:string}[]}>("bulk-manifest"),bytes=(hex:string)=>new Uint8Array(Buffer.from(hex,"hex"));
-  for(const m of manifests)expect(decodeManifest(bytes(m.message))).toEqual({lowest:BigInt(m.lowest),coordinate:BigInt(m.coordinate),ends:m.ends,...(m.updates.length?{updates:m.updates.map(bytes)}:{})});
+test("BulkManifests say how strong each event leaves its Flow, or nothing of it",()=>{
+  const {manifests,invalid}=vectors<{manifests:{message:string;lowest:string;coordinate:string;ends:number[];strengths?:[number,string][]}[];invalid:{message:string}[]}>("bulk-manifest"),bytes=(hex:string)=>new Uint8Array(Buffer.from(hex,"hex"));
+  for(const m of manifests)expect(decodeManifest(bytes(m.message))).toEqual({lowest:BigInt(m.lowest),coordinate:BigInt(m.coordinate),ends:m.ends,...(m.strengths?{strengths:m.strengths.map(([count,strength])=>[count,bytes(strength)])}:{})});
   for(const {message} of invalid)expect(()=>decodeManifest(bytes(message))).toThrow();
 });

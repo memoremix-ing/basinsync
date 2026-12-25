@@ -4,6 +4,14 @@ use num_bigint::{BigInt, BigUint, Sign};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
+/// Lowercase hexadecimal.
+pub fn hex(bytes: &[u8]) -> String {
+    let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    digits
+        .map(|digit| char::from(HEX[digit as usize]))
+        .collect()
+}
+
 pub fn size_prefix(size: usize, negative: bool) -> String {
     let size = format!("{size:x}");
     let width = size.len().next_power_of_two();

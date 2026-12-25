@@ -13,6 +13,7 @@ fn command(flow: &str, vp: &str) -> FlowCommand {
         markers: BTreeMap::from([(
             flow.into(),
             Marker {
+                covers: None,
                 context: Default::default(),
                 edges: Default::default(),
                 verified: Default::default(),

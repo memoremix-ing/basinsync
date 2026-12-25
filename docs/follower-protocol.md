@@ -43,6 +43,9 @@ A server with `BASINSYNC_IROH_LISTEN`, a socket address, binds one
 *iroh*[~][iroh] endpoint there with a new key each time it starts. Without it, the
 server neither follows nor is followed, and stops on a lost race as in the
 *Basin Timeline*[~][basin-timeline] and *Jet Timeline*[~][jet-timeline] protocols.
+Where several servers share a bucket, give each one: without it, a *Jet*[~][jet] that
+loses a race can't lead again until its server restarts, though its *Basin*[~][basin] may
+come to need it.
 
 Before publishing or dialling, write the endpoint's addresses to its
 *endpoint object*[~][object-keys], replace it when they change, and delete it

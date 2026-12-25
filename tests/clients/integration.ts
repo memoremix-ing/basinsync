@@ -80,7 +80,7 @@ function serverProcess(bucket: string, s3Endpoint: string, address: string, opti
   return launch([Bun.env.BASINSYNC_SERVER??`${root}/target/debug/basinsync`],{
     BASINSYNC_LOG_FORMAT:"json",S3_ENDPOINT:s3Endpoint,S3_BUCKET:bucket,AWS_REGION:"us-east-1",
     AWS_ACCESS_KEY_ID:credentials.accessKeyId,AWS_SECRET_ACCESS_KEY:credentials.secretAccessKey,
-    AWS_SESSION_TOKEN:"",BASINSYNC_LISTEN:address,BASINSYNC_BACKUP_MIN_BYTES:"0",BASINSYNC_BACKUP_MIN_GETS:"0",BASINSYNC_CLEANUP_INTERVAL_MS:"0",BASINSYNC_BULK_MAX_AGE_MS:"0",BASINSYNC_BACKUP_INTERVAL_MS:"0",BASINSYNC_STATUS_PROBE_MAX_AGE_MS:"0",...options,
+    AWS_SESSION_TOKEN:"",BASINSYNC_LISTEN:address,BASINSYNC_JET_LISTEN:"127.0.0.1:0",BASINSYNC_BACKUP_MIN_BYTES:"0",BASINSYNC_BACKUP_MIN_GETS:"0",BASINSYNC_CLEANUP_INTERVAL_MS:"0",BASINSYNC_BULK_MAX_AGE_MS:"0",BASINSYNC_BACKUP_INTERVAL_MS:"0",BASINSYNC_STATUS_PROBE_MAX_AGE_MS:"0",...options,
   });
 }
 async function server(bucket: string, s3Endpoint = endpoint, options:Record<string,string>={}) {
@@ -165,6 +165,13 @@ async function mismatch(r: Response, next: bigint) {
   assert.deepEqual(JSON.parse(body),{next:{viewpoint:`0x${next.toString(16)}`},timelines:{basin:{milestone:`0x${response.timelines.basin.milestone.toString(16)}`}}});
   assert.deepEqual(payload(response),{next:{viewpoint:next}});
 }
+/** A reservation refuses a staging area of any Viewpoint but the next, and what it was to hold. */
+async function misplaced(r: Response, next: bigint) {
+  await status(r.clone(),200);
+  const {retainers,errors,results}=parse<HeapResponse>(await r.text());
+  assert.equal(retainers![0].code,"viewpoint_mismatch");assert.deepEqual(retainers![0].next,{viewpoint:next});
+  assert(Object.values(errors!).every(e=>e.code==="invalid_root"));assert.equal(results,null);
+}
 async function get(bucket: string, milestone: bigint) {
   const r = await s3.send(new GetObjectCommand({Bucket:bucket,Key:key(milestone)}));
   return r.Body!.transformToByteArray();
@@ -179,7 +186,7 @@ async function assertManifestRange(bucket:string,milestone:bigint,stored?:Uint8A
   assert.equal(selected.$metadata.httpStatusCode,206);
   assert.deepEqual(await selected.Body!.transformToByteArray(),stored.slice(frame.start,frame.end));
 }
-const marker = (blob: Uint8Array, viewpoint="1"): Marker => ({blob,viewpoint,sha384:sha384(blob),edges:[],context:{}});
+const marker = (blob: Uint8Array, viewpoint="1"): Marker => ({blob,viewpoint,sha384:sha384(blob),edges:[],context:{},covers:null});
 async function seed(bucket: string, milestone: bigint, payload: Uint8Array) {
   await s3.send(new PutObjectCommand({Bucket:bucket,Key:key(milestone),Body:payload}));
 }
@@ -395,7 +402,7 @@ try {
     await assertManifestRange(name,parse<HeapResponse>(await staged.text()).timelines.basin.milestone);
     assert.equal((await fullStatus(app.url,mixed)).latest?.viewpoint,1n);
     await mismatch(await commit(app.url,mixed,a,1n),2n);
-    await status(await reserveHeap(app.url,mixed,1n,[node]),409);
+    await misplaced(await reserveHeap(app.url,mixed,1n,[node]),2n);
     const longest="A".repeat(flowIds.maxLength);
     const longestResponse=await commit(app.url,longest,a,1n);await status(longestResponse.clone(),201);
     const portableTip=parse<CommitResponse>(await longestResponse.text()).timelines.basin.milestone;
@@ -1065,7 +1072,7 @@ try {
       const row=await new Response(result.stdout).json();assert.equal(await result.exited,0);return row;
     }
     const input=[node(),{...node(),auth:[129,0,secret] as HeapNode["auth"]},{...node(),auth:[0,1,secret] as HeapNode["auth"]},{...node(),edges:["target"]} as unknown as HeapNode,node(oversize),node(),node(secret,8),node(emptySecret,0)];
-    for(const vp of [0n,2n])await mismatch(await reserveHeap(app.url,flow,vp,[node()]),1n);
+    for(const vp of [0n,2n])await misplaced(await reserveHeap(app.url,flow,vp,[node()]),1n);
     const refused=await reserved(await reserveHeap(app.url,flow,1n,input.slice(1,5)));
     assert.equal(refused.results,null);assert.equal(Object.keys(refused.errors!).length,4);
     assert.equal(refused.timelines.basin.milestone,0n,"a request that reserves nothing creates no Flow");
@@ -1108,10 +1115,10 @@ try {
     assert.equal(retry.timelines.basin.milestone,2n,"a repeat reservation changes nothing and publishes no event");
     await createFlows(app.url,"another-flow");
     const other=await reserved(await reserveHeap(app.url,"another-flow",2n,[node()]));assert.equal(other.errors,null);
-    await mismatch(await reserveHeap(app.url,flow,3n,[node()]),2n);
+    await misplaced(await reserveHeap(app.url,flow,3n,[node()]),2n);
     await status(await commit(app.url,flow,bytes("root marker"),2n),201);
-    await mismatch(await reserveHeap(app.url,flow,2n,[node()]),3n);
-    await mismatch(await reserveHeap(app.url,flow,4n,[node()]),3n);
+    await misplaced(await reserveHeap(app.url,flow,2n,[node()]),3n);
+    await misplaced(await reserveHeap(app.url,flow,4n,[node()]),3n);
     await reserved(await reserveHeap(app.url,flow,3n,[node()]));
     const invalid=await reserved(await reserveHeap(app.url,flow,3n,[{...node(),auth:[0,0,"client-only-malformed-auth-secret"]} as unknown as HeapNode]));
     assert.equal(invalid.results,null);assert.equal(invalid.errors![0].code,"invalid_node");assert.equal(invalid.timelines.basin.milestone,6n);
@@ -1591,7 +1598,9 @@ try {
     const first=markerAt(await get(b,1n),flow);assert.deepEqual(first.context,context);
     await stop(app.process);
     app=await server(b);
-    await status(await commit(app.url,flow,bytes("second"),2n,undefined,[],{owner:"bob"}),201);
+    await status(await commit(app.url,flow,bytes("second"),2n,undefined,[],{owner:"bob"},0n),400);
+    await status(await commit(app.url,flow,bytes("second"),2n,undefined,[],{owner:"bob"},5n),201);
+    assert.equal(first.covers,null);assert.equal(markerAt(await get(b,2n),flow).covers,"5");
     assert.equal((await flowRevisions(b))[flow],initial,"replay preserves the Flow allocation UUID");
     await stop(app.process);
     let lost=false;

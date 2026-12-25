@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub struct CommitDetails {
     #[serde(default, deserialize_with = "crate::json0::deserialize_text_map")]
     pub context: std::collections::BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "crate::json0::deserialize_covers")]
+    pub covers: Option<num_bigint::BigUint>,
     pub edges: Vec<crate::heap::WireEdge>,
     #[serde(deserialize_with = "crate::json0::deserialize_text")]
     pub flow: String,
@@ -108,6 +110,25 @@ mod tests {
         // `ctx-` + `a` + value: 1024 bytes in all is the limit.
         assert!(sized(1019).is_ok());
         assert!(sized(1020).is_err());
+    }
+
+    #[test]
+    fn covers_is_a_milestone_or_null() {
+        let parse = |covers: serde_json::Value| {
+            serde_json::from_value::<CommitDetails>(serde_json::json!({
+                "flow":"f", "viewpoint":"0x1", "edges":[], "sha384":"0*", "covers":covers
+            }))
+            .map(|details| details.covers)
+        };
+        assert_eq!(parse(serde_json::json!(null)).unwrap(), None);
+        assert_eq!(parse("0x1f".into()).unwrap(), Some(31u8.into()));
+        let most = format!("0x{}", "f".repeat(1024));
+        assert_eq!(parse(most.into()).unwrap().unwrap().bits(), 4096);
+        let more = format!("0x1{}", "0".repeat(1024));
+        for covers in ["0x0", "0~0", "7", "0x", more.as_str()] {
+            assert!(parse(covers.into()).is_err(), "{covers}");
+        }
+        assert!(parse(7.into()).is_err());
     }
 
     #[test]

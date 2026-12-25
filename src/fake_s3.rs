@@ -222,8 +222,11 @@ impl Store {
         };
         let part = header("range").and_then(|range| {
             let (start, last) = range.strip_prefix("bytes=")?.split_once('-')?;
-            let last: usize = last.parse().ok()?;
-            object.bytes.get(start.parse().ok()?..=last)
+            let start: usize = start.parse().ok()?;
+            match last {
+                "" => object.bytes.get(start..),
+                last => object.bytes.get(start..=last.parse().ok()?),
+            }
         });
         let length = part.map_or(object.bytes.len(), <[u8]>::len);
         if method == Method::GET && header(CLIENT).is_none() {

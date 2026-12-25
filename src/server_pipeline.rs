@@ -8,7 +8,7 @@ use basinsync::{
     follower::{Lost, author},
     object_read::Retrying,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::broadcast;
 
 /// Test-only progress reports for the pipeline's model-based tests, which
@@ -104,6 +104,8 @@ macro_rules! progress {
 }
 #[cfg(test)]
 mod mbt;
+#[cfg(test)]
+mod tests;
 fn submission_outcome<T>(
     result: &std::result::Result<T, Failure>,
     published: bool,
@@ -677,7 +679,6 @@ impl<W: Work> Preparation<W> {
 impl Preparation<Message> {
     async fn auth(&mut self, request: server_auth::Queued) -> Result<()> {
         let permit = self.slot().await?;
-        let beside = self.context.beside(&self.bucket).await?;
         let mut stager = self.write_stager().await?;
         let gate = self.context.gate.clone();
         let (stager, batch) = tokio::task::spawn_blocking(move || {
@@ -690,7 +691,7 @@ impl Preparation<Message> {
                 trace: mut submission,
             } = request;
             submission.assigned(&trace);
-            let (prepared, result) = server_auth::prepare(&mut stager, &gate, beside, (key, act));
+            let (prepared, result) = server_auth::prepare(&mut stager, &gate, (key, act));
             anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
             trace.prepared(stager.prefix().milestone());
             let batch = Batch {
@@ -1145,21 +1146,14 @@ fn prepare_reservation(
     let mut trace = obs::BatchTrace::new("reserve");
     let _entered = trace.span.clone().entered();
     reservation.trace.assigned(&trace);
-    let expected = stager.expected(&reservation.request.flow)?;
-    let object = format!("flow:{}", reservation.request.flow);
-    let needs = [("writer", object.as_str())];
+    let retainers = reservation.request.retainers.iter();
+    let objects: BTreeSet<_> = retainers
+        .map(|retainer| (retainer.relation(), format!("flow:{}", retainer.flow())))
+        .collect();
+    let needs = (objects.iter()).map(|(relation, object)| (*relation, object.as_str()));
     let refusal = gate.decide(stager.auth(), reservation.key.as_ref(), needs);
     let (prepared, result) = if let Err(refusal) = refusal {
         (None, Err(refusal.into()))
-    } else if reservation.request.viewpoint != expected {
-        (
-            None,
-            Err(Failure::Mismatch(ViewpointMismatch {
-                next: Position {
-                    viewpoint: expected,
-                },
-            })),
-        )
     } else {
         match stager.prepare_heap(&reservation.request) {
             Ok((prepared, outcome)) => (prepared, Ok(outcome)),
@@ -1236,13 +1230,8 @@ impl Work for Message {
             shutdown,
         } = upkeep;
         let (mut failed, mut leaving) = (halted.clone(), shutdown.clone());
-        let changes = server_auth::see_through(
-            context,
-            bucket.clone(),
-            published,
-            snapshots.clone(),
-            queue.clone(),
-        );
+        let changes =
+            server_auth::see_through(context, published, snapshots.clone(), queue.clone());
         Some(tokio::spawn(async move {
             let changes = async {
                 tokio::select! {
@@ -1300,7 +1289,12 @@ impl<W: Work> Worker<W> {
         });
         let (backup_stop, backup_shutdown) = watch::channel(false);
         let backup_on_shutdown = self.settings.backup_on_shutdown;
-        let backup_job = if !self.settings.backup_interval.is_zero() || backup_on_shutdown {
+        let orders = (self.bucket.reservoir == Reservoir::Jet).then(|| {
+            let target = self.settings.analogue.target_bytes;
+            basinsync::flow_orders::Upkeep::new(target, self.settings.flow_order_max_age)
+        });
+        let backs_up = !self.settings.backup_interval.is_zero() || backup_on_shutdown;
+        let backup_job = if backs_up || orders.is_some() {
             Some(tokio::spawn(basinsync::backup::run(
                 self.bucket.clone(),
                 snapshots.clone(),
@@ -1318,7 +1312,7 @@ impl<W: Work> Worker<W> {
                     nodes: self.settings.cleanup.marking,
                     concurrency: self.settings.cleanup.concurrency,
                 },
-                self.settings.analogue.target_bytes,
+                orders,
             )))
         } else {
             drop(kernel_queue);
@@ -1488,6 +1482,7 @@ async fn cleanup_loop(
     mut halted: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut waits = cleanup::Waits::new(config.interval * 8);
     loop {
         if *halted.borrow() || *shutdown.borrow() {
             return;
@@ -1503,10 +1498,12 @@ async fn cleanup_loop(
                 .await
                 .context("cleanup scan panicked")??;
             if !work.tasks.is_empty() {
+                let concurrency = config.concurrency;
+                let tasks = cleanup::decide(&bucket, work.tasks, &mut waits, concurrency).await?;
                 maintenance(
                     &queue,
                     cleanup::Command {
-                        tasks: work.tasks,
+                        tasks,
                         erased: vec![],
                         detaching: vec![],
                         freed_at: cleanup::now()?,

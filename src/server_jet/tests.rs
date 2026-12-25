@@ -73,6 +73,7 @@ pub(crate) fn settings() -> Settings {
             target_bytes: 1 << 20,
             max_age: Duration::ZERO,
         },
+        flow_order_max_age: Duration::from_secs(3600),
         status_probe_max_age: Duration::from_secs(3600),
     }
 }
@@ -288,20 +289,19 @@ impl Client {
     }
 }
 
-/// Event `n`, whose update id the next request names.
-pub(crate) fn event(n: u64) -> (Vec<u8>, Vec<u8>) {
-    let id = format!("update {n}").into_bytes();
-    let bytes = envbuf::nest(&envbuf::wrap(&vec![n as u8; n as usize % 90]).unwrap()).unwrap();
-    (id, bytes)
+pub(crate) fn event(n: u64) -> Vec<u8> {
+    envbuf::nest(&envbuf::wrap(&vec![n as u8; n as usize % 90]).unwrap()).unwrap()
 }
+/// The update id of the delta that event `n` is the last of.
+pub(crate) fn id(n: u64) -> Vec<u8> {
+    format!("update {n}").into_bytes()
+}
+/// What every delta leaves its Flow at.
+pub(crate) const STRENGTH: &[u8] = b"strength";
 pub(crate) fn at(milestone: u64, last: u64) -> Position {
     Position {
         milestone: milestone.into(),
-        update: if milestone == 0 {
-            vec![]
-        } else {
-            event(last).0
-        },
+        update: if milestone == 0 { vec![] } else { id(last) },
     }
 }
 /// Per Flow, its Milestone, the number of its last event, and those to append.
@@ -311,7 +311,10 @@ pub(crate) fn request(flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
         .map(|&(flow, milestone, last, events)| {
             let append = Append {
                 at: at(milestone, last),
+                update: events.last().map(|&n| id(n)).unwrap_or_default(),
                 events: events.iter().map(|&n| event(n)).collect(),
+                weakness: STRENGTH.into(),
+                strength: STRENGTH.into(),
             };
             (flow.to_owned(), append)
         })
@@ -327,6 +330,7 @@ pub(crate) async fn commit_as(site: &Site, flow: &str) -> Result<()> {
     let state = timeline::recover(site).await?;
     let prefix = state.prefix();
     let marker = Marker {
+        covers: None,
         context: Default::default(),
         edges: Default::default(),
         verified: Default::default(),
@@ -347,9 +351,9 @@ async fn reserve(bucket: &Bucket, flow: &str) -> Result<()> {
     let site = Site::basin(bucket);
     let state = timeline::recover(&site).await?;
     let prefix = state.prefix();
-    let node = serde_json::json!({ "auth": [0, 0, "0*"], "length": 0, "edges": [] });
-    let request =
-        serde_json::json!({ "flow": flow, "viewpoint": "0x1", "nodes": [node] }).to_string();
+    let node = serde_json::json!({ "roots": [0], "auth": [0, 0, "0*"], "length": 0, "edges": [] });
+    let stage = serde_json::json!([0, "stage", { "flow": flow, "viewpoint": "0x1" }]);
+    let request = serde_json::json!({ "retainers": [stage], "nodes": [node] }).to_string();
     let request = basinsync::heap::Request::parse(request.as_bytes(), &Default::default()).unwrap();
     let (prepared, _) = state.into_stager().prepare_heap(&request)?;
     prepared.unwrap().publish(&site, &prefix).await?;
@@ -449,7 +453,10 @@ fn oversized_requests_change_nothing() -> Result<()> {
         let big = envbuf::nest(&envbuf::wrap(&vec![0; MAX_BODY])?)?;
         let append = Append {
             at: at(1, 1),
-            events: vec![(event(2).0, big)],
+            update: id(2),
+            events: vec![big],
+            weakness: STRENGTH.into(),
+            strength: STRENGTH.into(),
         };
         client
             .send(encode(&BTreeMap::from([("a".into(), append)]))?)
@@ -719,12 +726,19 @@ fn a_busy_jet_told_to_stop_ends_every_channel() -> Result<()> {
     })
 }
 
-type Events = Vec<(Vec<u8>, Vec<u8>)>;
+type Events = Vec<Vec<u8>>;
+/// How many events there are up to each BulkOrder's last, and that one's id.
+type Ends = Vec<(usize, Vec<u8>)>;
 
 /// A Flow's archived events, from Milestone one to the first gap, read as `docs/` has
 /// clients do.
 fn archived(fake: &Fake, flow: &str) -> Result<Events> {
+    Ok(bulk_orders(fake, flow)?.0)
+}
+/// The same, and where each BulkOrder ends.
+fn bulk_orders(fake: &Fake, flow: &str) -> Result<(Events, Ends)> {
     let mut found: Events = vec![];
+    let mut ends = vec![];
     let (mut coordinate, mut crc32c) = (0, 0);
     // Complemented Milestones sort latest first.
     for (key, object) in fake.store().objects.iter().rev() {
@@ -745,19 +759,24 @@ fn archived(fake: &Fake, flow: &str) -> Result<Events> {
             (order, &coordinate.into())
         );
         assert_eq!(analogue::manifest_start(key)?, footer.start);
-        assert_eq!(index.updates.len(), index.ends.len(), "update ids at {key}");
+        // Every delta leaves its Flow at this, and a BulkOrder ends with one.
+        let last = &index.order().highest - 1u8;
+        assert_eq!(index.strength_at(&last), Some(STRENGTH), "{key}");
         let after = checksum::append(crc32c, &object.bytes[..footer.start]);
         let meta: BTreeMap<_, _> = object.meta.iter().cloned().collect();
         assert_eq!(meta["x-amz-meta-coordinate"], coordinate.to_string());
         assert_eq!(meta["x-amz-meta-base-crc32c"], checksum::format(crc32c));
         assert_eq!(meta["x-amz-meta-crc32c"], checksum::format(after));
-        for (n, id) in index.updates.iter().enumerate() {
-            let event = &object.bytes[index.boundary(n)..index.ends[n]];
-            found.push((id.clone(), event.to_vec()));
+        for n in 0..index.ends.len() {
+            found.push(object.bytes[index.boundary(n)..index.ends[n]].to_vec());
         }
+        let update = &meta[analogue::UPDATE_HEADER];
+        let digits = (0..update.len()).step_by(2);
+        let update = digits.map(|at| u8::from_str_radix(&update[at..at + 2], 16));
+        ends.push((found.len(), update.collect::<Result<_, _>>()?));
         (coordinate, crc32c) = (coordinate + footer.start, after);
     }
-    Ok(found)
+    Ok((found, ends))
 }
 
 /// What an event of the Jet's appends to each Flow, after which Milestone.
@@ -774,7 +793,7 @@ fn appended(fake: &Fake, milestone: u64) -> Result<Option<Vec<(String, BigUint, 
     Ok(Some(
         appends
             .map(|(flow, at, events)| {
-                let events = events.map(|e| (e.update.to_vec(), e.bytes.to_vec()));
+                let events = events.map(|event| event.bytes.to_vec());
                 (flow.clone(), at.milestone.clone(), events.collect())
             })
             .collect(),
@@ -786,7 +805,10 @@ fn appended(fake: &Fake, milestone: u64) -> Result<Option<Vec<(String, BigUint, 
 fn check_readable(fake: &Fake, flows: &BTreeMap<&str, Vec<u64>>) -> Result<()> {
     let covered = covered(fake).first().copied().unwrap_or(0);
     for (flow, events) in flows {
-        let mut found = archived(fake, flow)?;
+        let (mut found, ends) = bulk_orders(fake, flow)?;
+        for (count, update) in ends {
+            assert_eq!(update, id(events[count - 1]), "event {count} of {flow}");
+        }
         for milestone in covered + 1.. {
             let Some(appends) = appended(fake, milestone)? else {
                 break;
@@ -921,7 +943,7 @@ fn crash_backup(step: usize, lands: bool) -> Result<bool> {
         // The first of `a`'s BulkOrders takes two events.
         let backing_up = || Settings {
             analogue: analogue::Config {
-                target_bytes: event(1).1.len() + 1,
+                target_bytes: event(1).len() + 1,
                 ..settings().analogue
             },
             ..backing_up()
@@ -1034,6 +1056,114 @@ fn backups_never_accept_another_bulk_order_as_their_own() -> Result<()> {
         until("retry", || *tried.borrow() > 2).await?;
         assert_eq!(anchors(&fake), 0);
         Ok(())
+    })
+}
+
+/// Without any backup, events reach a BulkOrder: soon once their Flow has enough of them,
+/// and in the end however few they are.
+#[test]
+fn events_reach_bulk_orders_between_backups() -> Result<()> {
+    with_servers(async |fake, mut one, _two| {
+        let waiting = |flow_order_max_age| Settings {
+            analogue: analogue::Config {
+                target_bytes: event(80).len() * 3,
+                ..settings().analogue
+            },
+            flow_order_max_age,
+            ..settings()
+        };
+        one.start(waiting(PATIENCE * 100)).await?;
+        let mut client = one.client().await?;
+        // One delta that no BulkOrder splits, though it is longer than two.
+        let long: Vec<u64> = (80..88).collect();
+        let sent = request(&[("a", 0, 0, &long), ("b", 0, 0, &[1])]);
+        assert_eq!(client.ask(sent).await?.code(), "ok");
+        until("BulkOrder", || orders(&fake).len() == 1).await?;
+        assert_eq!(archived(&fake, "a")?.len(), long.len());
+        let sent = request(&[("a", 8, 87, &[2])]);
+        assert_eq!(client.ask(sent).await?.code(), "ok");
+        one.crash();
+        assert_eq!(orders(&fake).len(), 1);
+
+        one.start(waiting(Duration::from_millis(20))).await?;
+        until("the rest", || orders(&fake).len() == 3).await?;
+        let sent = request(&[("b", 1, 1, &[3])]);
+        assert_eq!(one.client().await?.ask(sent).await?.code(), "ok");
+        until("a later one", || orders(&fake).len() == 4).await?;
+        one.crash();
+        assert_eq!(anchors(&fake), 0);
+        let all = BTreeMap::from([("a", [long, vec![2]].concat()), ("b", vec![1, 3])]);
+        check_readable(&fake, &all)?;
+        check_index(&one.bucket, &fake).await?;
+        // The bucket alone tells what each event left its Flow at.
+        let index = timeline::recover(&Site::new(&one.bucket, Reservoir::Jet)).await?;
+        for (flow, raised, count) in [("a", 8, 9u64), ("b", 1, 2)] {
+            let revision = index.flow(flow)?.context("no Flow")?.revision;
+            for n in 1..=count + 2 {
+                let at = n.into();
+                let found = flow_orders::strength_at(&one.bucket, flow, &revision, &at).await?;
+                let expected = if n < raised { &[] } else { STRENGTH };
+                let expected = (n <= count).then_some(expected);
+                assert_eq!(found.as_deref(), expected, "event {n} of {flow}");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A server that starts after another crashed finishes its BulkOrder, whether that was
+/// planned, uploaded or recorded.
+#[test]
+fn restarts_finish_bulk_orders_between_backups() -> Result<()> {
+    let crash = |step: usize, lands: bool| {
+        with_servers(async |fake, mut one, _two| {
+            one.start(settings()).await?;
+            let sent = request(&[("a", 0, 0, &[1, 2])]);
+            assert_eq!(one.client().await?.ask(sent).await?.code(), "ok");
+            one.crash();
+            let hurried = || Settings {
+                flow_order_max_age: Duration::from_millis(20),
+                ..settings()
+            };
+            let mut writes = 0;
+            one.when(move |held| {
+                writes += usize::from(held.kind == Kind::PutNew);
+                if held.kind == Kind::PutNew && writes == step + 1 {
+                    Action::Hold
+                } else {
+                    Action::Serve
+                }
+            });
+            one.start(hurried()).await?;
+            let held = one.held().await;
+            assert_eq!(is_order(&held.key), step == 1, "{}", held.key);
+            if lands {
+                drop(held.land());
+            }
+            one.crash();
+            one.when(|_| Action::Serve);
+            one.start(hurried()).await?;
+            // The request's, and those that plan the BulkOrder and record it.
+            let events = Reservoir::Jet.timeline();
+            let events = || {
+                let store = fake.store();
+                let keys = store.objects.keys();
+                keys.filter(|key| key.starts_with(&events)).count()
+            };
+            until("a recorded BulkOrder", || events() == 3).await?;
+            one.crash();
+            assert_eq!(orders(&fake).len(), 1);
+            assert_eq!(check_index(&one.bucket, &fake).await?, 0);
+            check_readable(&fake, &BTreeMap::from([("a", vec![1, 2])]))
+        })
+        .with_context(|| format!("write {step}, lands: {lands}"))
+    };
+    std::thread::scope(|scope| {
+        let cases = (0..3).flat_map(|step| [(step, false), (step, true)]);
+        let cases = cases.map(|(step, lands)| scope.spawn(move || crash(step, lands)));
+        let cases: Vec<_> = cases.collect();
+        let mut cases = cases.into_iter();
+        cases.try_for_each(|case| case.join().expect("case panicked"))
     })
 }
 

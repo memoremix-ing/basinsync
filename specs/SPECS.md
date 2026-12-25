@@ -15,8 +15,8 @@ and converged on 2026-12-10; change a protocol here before changing the server.
 - `rsocket.qnt`: one RSocket connection, following `../docs/rsocket.md`; no clean
   room has checked it;
 - `jet.qnt`: atomic appends to several Flows, following `../docs/jet-timeline.md`:
-  update ids, pipelined and null requests, and the BulkOrders that a backup waits
-  for. It leaves what a Jet shares with the Basin to `timeline.qnt`, and has no
+  update ids, pipelined and null requests, and the BulkOrders of whole deltas that a
+  backup waits for. It leaves what a Jet shares with the Basin to `timeline.qnt`, and has no
   driver or clean room yet;
 - `follower.qnt`: servers that follow whoever beats them, redirect each other to the
   leader, forward requests, apply broadcast updates, and take over, following
@@ -28,6 +28,14 @@ and converged on 2026-12-10; change a protocol here before changing the server.
 - `reads.qnt`: reading a Flow from any server, following `../docs/flow-reads.md`:
   links and what a server's own disk has, with backups, grants that change, servers
   that are behind, and recovery. It has no driver or clean room yet;
+- `leases.qnt`: Heap nodes that a Flow's events rely on before any CommitMarker, and the
+  sweep that releases them by what the Flow's BulkOrders say, following
+  `../docs/lease-protocol.md`. It takes the Jet's pipeline from `jet.qnt` and reclamation
+  from `heap.qnt`, and has no driver or clean room yet;
+- `orders.qnt` and `sweeps.qnt`: that enough happens, where the others check that nothing
+  wrong does. Once servers stop failing, every event a Jet has published reaches a
+  BulkOrder, and every sweep of one ends, with the weaker leases gone. The first follows
+  `../docs/jet-timeline.md`, and the second `../docs/lease-protocol.md`;
 - `mutants.json`: the safety and trace mutants `check.py` and `compare-specs.py`
   apply.
 
@@ -39,12 +47,22 @@ Mutants marked `trace` break behaviour that no invariant sees;
 reject their traces. Mutants marked `internal` show only in private state, and
 `compare-specs.py` skips them.
 
+TLC checks each `temporal live_…` property, in every behaviour of its spec's model:
+one Flow of up to 5 events and two servers in `orders`, and 3 events and two markers in
+`sweeps`. `check.py` always runs it, in about a minute and a half with their mutants.
+
+`sweeps` found that a marker which covers less than the one before may end the earlier
+one's sweep before its BulkOrder is there, and so leave its leases for a later marker.
+The sweep can't tell that from a Milestone that never comes, so clients must not do it,
+and `live_released` assumes as much.
+
 `quint verify` (Apalache) finds no violation of `safety` in any behaviour of up
 to 5 steps of `epilogue` and `timeline` and 6 of `heap` (for kit v2, `epilogue`
 takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
 minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes. `jet` has no
 violation in 3 steps, which take half a minute; 5 did not finish in 10 minutes.
 `follower` has none in 3 steps, also in half a minute; more were not tried.
+`leases` has none in 6 steps, in about a minute; more were not tried.
 Deeper behaviour is only simulated.
 
 ## History

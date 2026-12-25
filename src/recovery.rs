@@ -323,13 +323,18 @@ async fn ranged_get(
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
-async fn get_manifest(bucket: &Site, candidate: &Candidate) -> Result<analogue::Index> {
+/// A BulkOrder's index, and nothing else of it. It may have `limit` bytes.
+pub(crate) async fn get_manifest(
+    bucket: &s3::Bucket,
+    candidate: &Candidate,
+    limit: usize,
+) -> Result<analogue::Index> {
     let start = analogue::manifest_start(&candidate.key)?;
     let length = usize::try_from(candidate.size)?
         .checked_sub(start)
         .context("BulkManifest outside object")?;
     ensure!(
-        length > 0 && length <= MAX_MANIFEST_BYTES,
+        length > 0 && length <= limit,
         "BulkManifest tail exceeds limit"
     );
     let mut reader = crate::object_read::if_present(bucket)?;
@@ -379,7 +384,7 @@ async fn get_order(
         let index = if let Some(index) = cached {
             index
         } else {
-            get_manifest(bucket, candidate).await?
+            get_manifest(bucket, candidate, MAX_MANIFEST_BYTES).await?
         };
         let selected = index.range(&start, &high)?;
         let bytes = ranged_get(bucket, &candidate.key, selected.clone(), max_bytes).await?;
@@ -722,7 +727,7 @@ pub async fn replay(
                     stats.manifest_gets += 1;
                     stats.peak_manifest_reads = stats.peak_manifest_reads.max(probes.len());
                     let reader = bucket.clone();
-                    downloads.spawn(async move { (Some(candidate.key.clone()), None, get_manifest(&reader, &candidate).await.map(Fetched::Manifest)) });
+                    downloads.spawn(async move { (Some(candidate.key.clone()), None, get_manifest(&reader, &candidate, MAX_MANIFEST_BYTES).await.map(Fetched::Manifest)) });
                 }
             }
             if bulk {

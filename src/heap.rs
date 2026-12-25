@@ -45,14 +45,79 @@ fn invalid(code: &'static str, message: &'static str) -> NodeError {
     NodeError { code, message }
 }
 
+pub(crate) fn invalid_root() -> NodeError {
+    invalid("invalid_root", "node names an invalid retainer")
+}
+
+/// Why a retainer is invalid.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Refusal {
+    Viewpoint {
+        next: Position,
+    },
+    Strength {
+        #[serde(serialize_with = "crate::json0::serialize_bytes")]
+        strength: Vec<u8>,
+    },
+    Missing {},
+}
+/// Where a Flow's next CommitMarker goes.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Position {
+    #[serde(serialize_with = "crate::json0::serialize_viewpoint")]
+    pub viewpoint: Viewpoint,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RetainerError {
+    pub code: &'static str,
+    pub message: &'static str,
+    #[serde(flatten)]
+    pub refusal: Refusal,
+}
+impl From<Refusal> for RetainerError {
+    fn from(refusal: Refusal) -> Self {
+        let (code, message) = match &refusal {
+            Refusal::Viewpoint { .. } => (
+                "viewpoint_mismatch",
+                "only the Flow's next Viewpoint can be staged",
+            ),
+            Refusal::Strength { .. } => {
+                ("lease_too_weak", "lease is weaker than the Flow's strength")
+            }
+            Refusal::Missing {} => ("flow_not_found", "Flow does not exist"),
+        };
+        Self {
+            code,
+            message,
+            refusal,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireRequest {
+    retainers: Vec<WireRetainer>,
+    nodes: Vec<serde_json::Value>,
+}
+#[derive(Deserialize)]
+struct WireRetainer(u64, String, serde_json::Value);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireStage {
     #[serde(deserialize_with = "crate::json0::deserialize_text")]
     flow: String,
     #[serde(deserialize_with = "crate::json0::deserialize_viewpoint")]
     viewpoint: Viewpoint,
-    nodes: Vec<serde_json::Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireLease {
+    #[serde(deserialize_with = "crate::json0::deserialize_text")]
+    flow: String,
+    #[serde(deserialize_with = "crate::json0::deserialize_bytes")]
+    strength: Vec<u8>,
 }
 #[derive(Deserialize)]
 struct Auth(
@@ -63,6 +128,7 @@ struct Auth(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireNode {
+    roots: Vec<u64>,
     #[serde(default, deserialize_with = "crate::json0::deserialize_text_map")]
     context: BTreeMap<String, String>,
     auth: Auth,
@@ -131,19 +197,78 @@ pub struct Child {
     pub etag: String,
 }
 
+/// What is to hold the nodes that a reservation accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Retainer {
+    /// The staging area of a Flow's next Viewpoint.
+    Stage { flow: String, viewpoint: Viewpoint },
+    /// A leasing window of a Flow.
+    Lease { flow: String, strength: Vec<u8> },
+}
+impl Retainer {
+    fn parse(wire: WireRetainer) -> Result<Self> {
+        let WireRetainer(version, kind, fields) = wire;
+        ensure!(version == 0, "only version zero is supported");
+        match kind.as_str() {
+            "stage" => {
+                let WireStage { flow, viewpoint } = serde_json::from_value(fields)?;
+                let flow = event::normalize_flow(&flow)?;
+                crate::epilogue::check_flow_key(&flow, &viewpoint)?;
+                Ok(Self::Stage { flow, viewpoint })
+            }
+            "lease" => {
+                let WireLease { flow, strength } = serde_json::from_value(fields)?;
+                ensure!(
+                    strength.len() <= crate::deltaflow::MAX_STRENGTH,
+                    "strength exceeds its limit"
+                );
+                let flow = event::normalize_flow(&flow)?;
+                Ok(Self::Lease { flow, strength })
+            }
+            _ => anyhow::bail!("unknown kind of retainer"),
+        }
+    }
+    pub fn flow(&self) -> &str {
+        match self {
+            Self::Stage { flow, .. } | Self::Lease { flow, .. } => flow,
+        }
+    }
+    /// The relation to its Flow that a client needs to use it.
+    pub fn relation(&self) -> &'static str {
+        match self {
+            Self::Stage { .. } => "writer",
+            Self::Lease { .. } => "appender",
+        }
+    }
+    /// What an edge from it has as its `retainer`.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Stage { flow, viewpoint } => retainer(flow, viewpoint),
+            Self::Lease { flow, strength } => leasing_window(flow, strength),
+        }
+    }
+}
+
+/// A node to reserve, and which of the request's retainers are to hold it.
+#[derive(Clone, Debug)]
+pub struct Rooted {
+    pub roots: BTreeSet<usize>,
+    pub node: Node,
+}
 pub struct Request {
-    pub flow: String,
-    pub viewpoint: Viewpoint,
-    pub nodes: Vec<Result<Node, NodeError>>,
+    pub retainers: Vec<Retainer>,
+    pub nodes: Vec<Result<Rooted, NodeError>>,
     pub proofs: BTreeMap<String, Result<Child, NodeError>>,
 }
 impl Request {
     pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Self> {
         // Never propagate deserializer errors that could quote authentication material.
-        let mut wire: WireRequest =
+        let wire: WireRequest =
             serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid heap request"))?;
-        wire.flow = event::normalize_flow(&wire.flow)?;
-        crate::epilogue::check_flow_key(&wire.flow, &wire.viewpoint)?;
+        let retainers = wire.retainers.into_iter().map(Retainer::parse);
+        let retainers = retainers
+            .collect::<Result<Vec<_>>>()
+            .map_err(|_| anyhow::anyhow!("invalid retainer"))?;
         let nodes = wire
             .nodes
             .into_iter()
@@ -151,6 +276,14 @@ impl Request {
                 let wire: WireNode = serde_json::from_value(value).map_err(|_| {
                     invalid("invalid_node", "invalid node fields or authentication")
                 })?;
+                let roots: BTreeSet<_> = (wire.roots.iter())
+                    .map(|root| usize::try_from(*root).unwrap_or(usize::MAX))
+                    .collect();
+                match roots.last() {
+                    None => return Err(invalid("no_roots", "node names no retainer")),
+                    Some(last) if *last >= retainers.len() => return Err(invalid_root()),
+                    Some(_) => {}
+                }
                 let context = canonical_context(&wire.context)
                     .map_err(|_| invalid("invalid_context", "invalid S3 context metadata"))?;
                 let (height, id) = authenticate(wire.auth, limits)?;
@@ -161,17 +294,17 @@ impl Request {
                         "content length exceeds the database integer range",
                     ));
                 }
-                Ok(Node {
+                let node = Node {
                     context,
                     id,
                     length: wire.length,
                     edges,
-                })
+                };
+                Ok(Rooted { roots, node })
             })
             .collect();
         Ok(Self {
-            flow: wire.flow,
-            viewpoint: wire.viewpoint,
+            retainers,
             nodes,
             proofs: BTreeMap::new(),
         })
@@ -289,6 +422,18 @@ pub fn retainer(flow: &str, viewpoint: &Viewpoint) -> String {
     )
 }
 
+/// What every one of a Flow's leasing windows starts with.
+fn leasing_windows(flow: &str) -> String {
+    format!("_w_{flow}/v.{}/s.", lexidecimal::encode(&0.into()))
+}
+pub fn leasing_window(flow: &str, strength: &[u8]) -> String {
+    leasing_windows(flow) + &lexidecimal::hex(strength)
+}
+/// The leasing windows of a Flow that are weaker than `strength`, as a range of keys.
+pub(crate) fn weaker_windows(flow: &str, strength: &[u8]) -> std::ops::Range<String> {
+    leasing_windows(flow)..leasing_window(flow, strength)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -377,6 +522,7 @@ pub struct Allocation {
     pub edges: BTreeSet<String>,
     pub id: String,
     pub length: u64,
+    pub retainers: BTreeSet<String>,
     pub revision: String,
 }
 impl Allocation {
@@ -388,20 +534,23 @@ impl Allocation {
             edges: self.edges.clone(),
         }
         .validate()?;
+        ensure!(!self.retainers.is_empty(), "no retainer for reserved node");
         valid_revision(&self.revision)
     }
 }
 #[derive(Clone, Debug)]
 pub struct Command {
-    pub flow: String,
-    pub viewpoint: String,
+    /// Flows whose staging areas hold some of the nodes, and their next Viewpoints.
+    pub stages: BTreeMap<String, Viewpoint>,
     pub reserved: String,
     pub nodes: Vec<Allocation>,
     pub children: BTreeMap<String, Child>,
 }
 impl Command {
-    pub fn validate(&self) -> Result<Viewpoint> {
-        event::valid_flow(&self.flow)?;
+    pub fn validate(&self) -> Result<()> {
+        for flow in self.stages.keys() {
+            event::valid_flow(flow)?;
+        }
         ensure!(!self.nodes.is_empty(), "empty heap reservation command");
         time::OffsetDateTime::parse(
             &self.reserved,
@@ -412,7 +561,7 @@ impl Command {
             node.validate()?;
             ensure!(ids.insert(&node.id), "duplicate reserved node");
         }
-        Viewpoint::parse(&self.viewpoint)
+        Ok(())
     }
 }
 
@@ -426,6 +575,7 @@ pub struct Reserved {
 }
 #[derive(Default)]
 pub struct Outcome {
+    pub retainers: BTreeMap<usize, RetainerError>,
     pub errors: BTreeMap<usize, NodeError>,
     pub results: BTreeMap<usize, Reserved>,
 }
@@ -441,6 +591,7 @@ pub struct NodeResult {
 }
 #[derive(Serialize)]
 pub struct Response {
+    pub retainers: Option<BTreeMap<usize, RetainerError>>,
     pub errors: Option<BTreeMap<usize, NodeError>>,
     pub results: Option<BTreeMap<usize, NodeResult>>,
 }
@@ -468,6 +619,7 @@ impl Outcome {
             results.insert(index, NodeResult { actions });
         }
         Ok(Response {
+            retainers: (!self.retainers.is_empty()).then_some(self.retainers),
             errors: (!self.errors.is_empty()).then_some(self.errors),
             results: (!results.is_empty()).then_some(results),
         })
@@ -481,19 +633,7 @@ pub(crate) mod tests {
     pub(crate) fn seeded(flows: &[&str]) -> Result<crate::timeline::State> {
         let markers = flows
             .iter()
-            .map(|flow| {
-                (
-                    flow.to_string(),
-                    event::Marker {
-                        viewpoint: "1".into(),
-                        blob: vec![],
-                        sha384: event::digest(&[]),
-                        context: Default::default(),
-                        edges: Default::default(),
-                        verified: Default::default(),
-                    },
-                )
-            })
+            .map(|flow| (flow.to_string(), covering("1", None)))
             .collect();
         // These WAL tests replay the UserSpace database in isolation.
         let commands = vec![event::FlowCommand { markers }];
@@ -505,12 +645,40 @@ pub(crate) mod tests {
         replay.apply_entry(1u8.into(), &event::encode_wal(commands, edit)?)?;
         Ok(replay)
     }
+    fn covering(viewpoint: &str, covers: Option<&str>) -> event::Marker {
+        event::Marker {
+            covers: covers.map(Into::into),
+            viewpoint: viewpoint.into(),
+            blob: vec![],
+            sha384: event::digest(&[]),
+            context: Default::default(),
+            edges: Default::default(),
+            verified: Default::default(),
+        }
+    }
+    pub(crate) fn stage(flow: &str, viewpoint: Viewpoint) -> Retainer {
+        let flow = flow.into();
+        Retainer::Stage { flow, viewpoint }
+    }
+    /// Nodes that one retainer is to hold.
+    pub(crate) fn held(retainer: Retainer, nodes: Vec<Node>) -> Request {
+        let roots = BTreeSet::from([0]);
+        let nodes = nodes.into_iter().map(|node| Rooted {
+            roots: roots.clone(),
+            node,
+        });
+        Request {
+            retainers: vec![retainer],
+            nodes: nodes.map(Ok).collect(),
+            proofs: BTreeMap::new(),
+        }
+    }
     pub(crate) fn request(flow: &str, token: &[u8], length: u64) -> Request {
         let token = format!(
             "0*{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
         );
-        Request::parse(serde_json::json!({"flow":flow,"viewpoint":"0x1","nodes":[{"auth":[0,0,token],"length":length,"edges":[]}]}).to_string().as_bytes(),&Limits::default()).unwrap()
+        Request::parse(serde_json::json!({"retainers":[[0,"stage",{"flow":flow,"viewpoint":"0x1"}]],"nodes":[{"roots":[0],"auth":[0,0,token],"length":length,"edges":[]}]}).to_string().as_bytes(),&Limits::default()).unwrap()
     }
     #[test]
     fn ordered_node_ids_and_per_node_validation() {
@@ -535,7 +703,7 @@ pub(crate) mod tests {
                 .code,
             "token_limit"
         );
-        let request=Request::parse(br#"{"flow":"f","viewpoint":"0x1","nodes":[{"auth":[1,0,"0*"],"length":0,"edges":[]},{"auth":[0,1,"0*"],"length":0,"edges":[]},{"auth":[0,0,"0*"],"length":0,"edges":["edge"]},{"auth":[0,0,"secret-not-json0"],"length":0,"edges":[]}]}"#,&Limits::default()).unwrap();
+        let request=Request::parse(br#"{"retainers":[[0,"stage",{"flow":"f","viewpoint":"0x1"}]],"nodes":[{"roots":[0],"auth":[1,0,"0*"],"length":0,"edges":[]},{"roots":[0],"auth":[0,1,"0*"],"length":0,"edges":[]},{"roots":[0],"auth":[0,0,"0*"],"length":0,"edges":["edge"]},{"roots":[0],"auth":[0,0,"secret-not-json0"],"length":0,"edges":[]}]}"#,&Limits::default()).unwrap();
         assert_eq!(
             request
                 .nodes
@@ -556,16 +724,16 @@ pub(crate) mod tests {
     fn heap_frames_reconstruct_without_tokens_and_reject_false_commands() -> Result<()> {
         let secret = b"heap-test-secret-only-the-client-knows-92741";
         let mut missing = request("missing", secret, 128);
-        missing.viewpoint = Viewpoint::first().next();
+        missing.retainers = vec![stage("missing", Viewpoint::first().next())];
         let mut request = request("f", secret, 128);
         let mut recovered = seeded(&["f"])?;
         let mut writer = crate::turso::wal::Writer::resume(copy(&recovered)?)?;
-        assert!(
-            writer
-                .prepare_heap(&recovered.milestone, recovered.head.as_deref(), &missing)
-                .is_err()
-        );
-        request.viewpoint = Viewpoint::first().next();
+        let (captured, outcome) =
+            writer.prepare_heap(&recovered.milestone, recovered.head.as_deref(), &missing)?;
+        assert!(captured.is_none());
+        assert_eq!(outcome.retainers[&0].code, "viewpoint_mismatch");
+        assert_eq!(outcome.errors[&0].code, "invalid_root");
+        request.retainers = vec![stage("f", Viewpoint::first().next())];
         let (captured, outcome) =
             writer.prepare_heap(&recovered.milestone, recovered.head.as_deref(), &request)?;
         assert_eq!(outcome.results.len(), 1);
@@ -597,7 +765,9 @@ pub(crate) mod tests {
                         .context
                         .insert("changed".into(), "metadata".into());
                 }
-                _ => command.viewpoint = "1".into(),
+                _ => {
+                    command.stages.insert("f".into(), Viewpoint::first());
+                }
             }
             assert!(state.verify_heap(&before, &command).is_err());
         }
@@ -611,9 +781,9 @@ pub(crate) mod tests {
         let mut stager = crate::timeline::State::default().into_stager();
         let mut replay = crate::timeline::State::default();
         let mut refused = request("f", b"node", 1);
-        refused.viewpoint = Viewpoint::first().next();
-        assert!(stager.prepare_heap(&refused).is_err());
-        refused.viewpoint = Viewpoint::first();
+        refused.retainers = vec![stage("f", Viewpoint::first().next())];
+        assert!(stager.prepare_heap(&refused)?.0.is_none());
+        refused.retainers = vec![stage("f", Viewpoint::first())];
         refused.nodes = vec![Err(NodeError {
             code: "invalid_node",
             message: "",
@@ -628,15 +798,7 @@ pub(crate) mod tests {
         assert_eq!((staged.latest("f")?, replay.latest("f")?), (None, None));
         assert_eq!(stager.expected("f")?, Viewpoint::first());
 
-        let marker = event::Marker {
-            viewpoint: Viewpoint::first().decimal(),
-            blob: vec![],
-            sha384: event::digest(&[]),
-            context: Default::default(),
-            edges: Default::default(),
-            verified: Default::default(),
-        };
-        let markers = [("f".into(), marker)].into();
+        let markers = [("f".into(), covering("1", None))].into();
         let commit = stager.prepare(vec![event::FlowCommand { markers }])?;
         replay.apply_entry(2u8.into(), commit.bytes())?;
         let committed = copy(&replay)?;
@@ -646,6 +808,130 @@ pub(crate) mod tests {
             flow: "f".into(),
             viewpoint: Viewpoint::first().decimal(),
         })?);
+        Ok(())
+    }
+
+    /// Each accepted node is held by all that it names. A retainer is judged by what is
+    /// published, whatever else the request asks for, and refuses the nodes that name it.
+    #[test]
+    fn nodes_are_held_by_every_retainer_they_name() -> Result<()> {
+        use serde_json::json;
+        let parse = |retainers: serde_json::Value, roots: &[serde_json::Value]| {
+            let nodes = roots.iter().enumerate().map(|(n, roots)| {
+                let token =
+                    crate::json0::encode_scalar(&crate::json0::Scalar::Bytes(vec![n as u8]));
+                json!({ "roots": roots, "auth": [0, 0, token.unwrap()], "length": 1, "edges": [] })
+            });
+            let nodes: Vec<_> = nodes.collect();
+            let body = json!({ "retainers": retainers, "nodes": nodes }).to_string();
+            Request::parse(body.as_bytes(), &Limits::default())
+        };
+        let mut stager = seeded(&["f"])?.into_stager();
+        let retainers = json!([
+            [0, "stage", { "flow": "F", "viewpoint": "0x2" }],
+            [0, "lease", { "flow": "f", "strength": "0*" }],
+            [0, "lease", { "flow": "f", "strength": "0*Bw" }],
+            [0, "stage", { "flow": "new", "viewpoint": "0x1" }],
+            [0, "lease", { "flow": "new", "strength": "0*Bw" }],
+            [0, "stage", { "flow": "f", "viewpoint": "0x1" }],
+        ]);
+        let roots = [
+            json!([0, 1, 1]),
+            json!([2]),
+            json!([4]),
+            json!([0, 5]),
+            json!([]),
+            json!([6]),
+            json!([3]),
+        ];
+        let (prepared, outcome) = stager.prepare_heap(&parse(retainers.clone(), &roots)?)?;
+        let codes = |outcome: &Outcome| {
+            let retainers = outcome.retainers.iter().map(|(at, e)| (*at, e.code));
+            let errors = outcome.errors.iter().map(|(at, e)| (*at, e.code));
+            (retainers.collect::<Vec<_>>(), errors.collect::<Vec<_>>())
+        };
+        let expected = (
+            vec![(4, "flow_not_found"), (5, "viewpoint_mismatch")],
+            vec![
+                (2, "invalid_root"),
+                (3, "invalid_root"),
+                (4, "no_roots"),
+                (5, "invalid_root"),
+            ],
+        );
+        assert_eq!(codes(&outcome), expected);
+        let next = serde_json::to_value(&outcome.retainers[&5])?;
+        assert_eq!(next["next"], json!({ "viewpoint": "0x2" }));
+        assert!(prepared.is_some());
+        // The Flow is there now, so its lease is valid. That alone adds an edge.
+        let repeat = parse(retainers, &[json!([0, 1]), json!([2, 4])])?;
+        let (prepared, outcome) = stager.prepare_heap(&repeat)?;
+        assert_eq!(codes(&outcome).0, [(5, "viewpoint_mismatch")]);
+        assert!(outcome.errors.is_empty() && prepared.is_some());
+        assert!(stager.prepare_heap(&repeat)?.0.is_none());
+        let snapshot = prepared.unwrap().snapshot().unwrap();
+        let state = crate::turso::State::at(snapshot.view.clone())?;
+        let stage = retainer("f", &Viewpoint::first().next());
+        let held = [
+            vec![stage, leasing_window("f", &[])],
+            vec![leasing_window("f", &[7]), leasing_window("new", &[7])],
+        ];
+        for (rooted, held) in repeat.nodes.iter().zip(&held) {
+            let id = &rooted.as_ref().unwrap().node.id;
+            for retainer in held {
+                assert!(state.heap_edge(id, retainer)?, "{retainer}");
+            }
+        }
+        let edges = held.iter().flatten().count() as u64;
+        assert_eq!(state.heap_counts()?["userspace_edges"], edges + 1);
+
+        // So is one that the request names twice, by all that either names.
+        let leases = ["f", "new"].map(|f| json!([0, "lease", { "flow": f, "strength": "0*Bw" }]));
+        let mut twice = parse(json!(leases), &[json!([0])])?;
+        let mut again = twice.nodes[0].as_ref().unwrap().clone();
+        again.roots = [1].into();
+        twice.nodes.push(Ok(again));
+        let snapshot = stager.prepare_heap(&twice)?.0.unwrap().snapshot().unwrap();
+        let state = crate::turso::State::at(snapshot.view.clone())?;
+        let id = &twice.nodes[0].as_ref().unwrap().node.id;
+        for flow in ["f", "new"] {
+            assert!(state.heap_edge(id, &leasing_window(flow, &[7]))?, "{flow}");
+        }
+
+        // A Flow that has become stronger tells how strong a lease must be.
+        let markers = [("f".into(), covering("2", Some("1")))].into();
+        stager.prepare(vec![event::FlowCommand { markers }])?;
+        let task = crate::cleanup::Task {
+            flow: "f".into(),
+            viewpoint: "2".into(),
+        };
+        let then = crate::cleanup::Then::Raise(vec![7, 0]);
+        stager.prepare_cleanup(crate::cleanup::Command {
+            tasks: vec![crate::cleanup::Sweep { task, then }],
+            erased: vec![],
+            detaching: vec![],
+            freed_at: crate::cleanup::now()?,
+            edge_limit: 16,
+        })?;
+        let lease = |strength| json!([0, "lease", { "flow": "f", "strength": strength }]);
+        let leases = json!([lease("0*Bw"), lease("0*BwA"), lease("0*CA")]);
+        let (_, outcome) = stager.prepare_heap(&parse(leases, &[])?)?;
+        assert_eq!(codes(&outcome).0, [(0, "lease_too_weak")]);
+        let refusal = serde_json::to_value(&outcome.retainers[&0])?;
+        assert_eq!(refusal["strength"], "0*BwA");
+
+        let long = crate::json0::encode_scalar(&crate::json0::Scalar::Bytes(vec![0; 65]))?;
+        for malformed in [
+            json!([1, "lease", { "flow": "f", "strength": "0*" }]),
+            json!([0, "keep", { "flow": "f", "strength": "0*" }]),
+            json!([0, "lease", { "flow": "f", "strength": "7" }]),
+            json!([0, "lease", { "flow": "f", "viewpoint": "0x2" }]),
+            json!([0, "stage", { "flow": "f", "viewpoint": 2 }]),
+            json!([0, "stage", { "flow": "", "viewpoint": "0x2" }]),
+            lease(&long),
+        ] {
+            assert!(parse(json!([malformed]), &[]).is_err(), "{malformed}");
+        }
         Ok(())
     }
 
@@ -665,12 +951,9 @@ pub(crate) mod tests {
                 edges: BTreeSet::new(),
                 length: n as u64,
             };
-            let request = Request {
-                flow: format!("f-{}", step % 4),
-                viewpoint: Viewpoint::first().next(),
-                nodes: vec![Ok(node.clone()), Ok(node)],
-                proofs: BTreeMap::new(),
-            };
+            let flow = format!("f-{}", step % 4);
+            let stage = stage(&flow, Viewpoint::first().next());
+            let request = held(stage, vec![node.clone(), node]);
             let base = num_bigint::BigUint::from(step + 1);
             let (captured, outcome) = writer.prepare_heap(&base, parent.as_deref(), &request)?;
             assert!(outcome.errors.is_empty());
@@ -704,11 +987,11 @@ pub(crate) mod tests {
             ])
         };
         let parse = |edges: serde_json::Value| {
-            Request::parse(serde_json::json!({"flow":"f","viewpoint":"0x1","nodes":[{"auth":auth(2,b"parent"),"length":1,"edges":edges}]}).to_string().as_bytes(),&Limits {max_degree:2,..Limits::default()}).unwrap()
+            Request::parse(serde_json::json!({"retainers":[[0,"stage",{"flow":"f","viewpoint":"0x1"}]],"nodes":[{"roots":[0],"auth":auth(2,b"parent"),"length":1,"edges":edges}]}).to_string().as_bytes(),&Limits {max_degree:2,..Limits::default()}).unwrap()
         };
         let edges =
             serde_json::json!([{"auth":auth(0,b"a")},{"auth":auth(1,b"b")},{"auth":auth(0,b"a")}]);
-        assert_eq!(parse(edges).nodes[0].as_ref().unwrap().edges.len(), 2);
+        assert_eq!(parse(edges).nodes[0].as_ref().unwrap().node.edges.len(), 2);
         for (edges, code) in [
             (
                 serde_json::json!([{"auth":auth(0,b"a")},{"auth":auth(0,b"b")},{"auth":auth(0,b"c")}]),
