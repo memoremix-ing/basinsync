@@ -542,7 +542,7 @@ fn answers_account_for_other_servers() -> Result<()> {
             }
         });
         first.send(request(&[("c", 1, 1, &[2])])).await?;
-        let landed = one.held().await.land();
+        let landed = one.held().await.land().await;
         assert_eq!(
             second.ask(request(&[("c", 2, 2, &[3])])).await?.code(),
             "ok"
@@ -960,7 +960,7 @@ fn crash_backup(step: usize, lands: bool) -> Result<bool> {
             assert_eq!(*uploaded.borrow(), before);
         }
         match crashed {
-            Some(held) if lands => drop(held.land()),
+            Some(held) if lands => drop(held.land().await),
             Some(_) => {}
             None => finished = true,
         }
@@ -1138,7 +1138,7 @@ fn restarts_finish_bulk_orders_between_backups() -> Result<()> {
             let held = one.held().await;
             assert_eq!(is_order(&held.key), step == 1, "{}", held.key);
             if lands {
-                drop(held.land());
+                drop(held.land().await);
             }
             one.crash();
             one.when(|_| Action::Serve);

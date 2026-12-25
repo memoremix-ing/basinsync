@@ -6,6 +6,7 @@ use crate::{
     flexbuffer::{self, Extension},
     object_read::{self, Retrying, Unreachable},
     reservoir::Site,
+    scratch,
 };
 use anyhow::{Context, Result, bail, ensure};
 use flexbuffers::{FlexBufferType, MapReader, Reader};
@@ -13,6 +14,7 @@ use num_bigint::BigUint;
 use s3::Bucket;
 use serde::{Deserialize, Serialize};
 use std::{
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -139,7 +141,7 @@ impl EndpointRecord {
         ensure!(status == 200, "endpoint PUT returned HTTP {status}");
         Ok(())
     }
-    /// `None` once its server has stopped.
+    /// `None` once its server has stopped, or is known to have died.
     pub async fn read(bucket: &Bucket, endpoint: &str) -> Result<Option<Self>> {
         let object = object_read::if_present(bucket)?
             .get_retrying(Self::key(endpoint))
@@ -165,9 +167,81 @@ impl EndpointRecord {
         }
     }
     pub async fn delete(bucket: &Bucket, endpoint: &str) -> Result<()> {
-        bucket.delete_object(Self::key(endpoint)).await?;
+        let response = bucket.delete_object(Self::key(endpoint)).await?;
+        let status = response.status_code();
+        ensure!(
+            matches!(status, 200 | 204 | 404),
+            "endpoint DELETE returned HTTP {status}"
+        );
         Ok(())
     }
+}
+
+/// The file in a claim's directory.
+const NOTE: &str = "endpoint.json";
+#[derive(Serialize, Deserialize)]
+struct Note {
+    bucket: String,
+    endpoint: String,
+}
+/// A note in the scratch folder that this server has an endpoint object. If the server
+/// is killed, the next to start beside it finds the note, and deletes the object.
+pub struct Claim {
+    endpoint: String,
+    directory: scratch::Directory,
+}
+impl Claim {
+    /// Make one before writing the object.
+    pub fn new(bucket: &Bucket, endpoint: &str) -> Result<Self> {
+        let mut directory = scratch::Directory::new(scratch::ENDPOINT)?;
+        let note = Note {
+            bucket: bucket.url(),
+            endpoint: endpoint.into(),
+        };
+        std::fs::write(directory.path().join(NOTE), serde_json::to_vec(&note)?)?;
+        directory.outlive(true);
+        Ok(Self {
+            endpoint: endpoint.into(),
+            directory,
+        })
+    }
+    /// Delete the object, then the note.
+    pub async fn settle(mut self, bucket: &Bucket) -> Result<()> {
+        EndpointRecord::delete(bucket, &self.endpoint).await?;
+        self.directory.outlive(false);
+        Ok(())
+    }
+}
+/// Delete the endpoint objects of servers that died, by the notes that they left.
+pub async fn sweep(bucket: &Bucket) {
+    let settled = async {
+        for path in scratch::abandoned(scratch::ENDPOINT)? {
+            settle(bucket, &path).await?;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(error) = settled.await {
+        tracing::warn!(?error, "endpoint objects of dead servers remain");
+    }
+}
+async fn settle(bucket: &Bucket, path: &Path) -> Result<()> {
+    // Without a whole note, it died before it wrote an object.
+    let note = std::fs::read(path.join(NOTE)).ok();
+    let note = note.and_then(|note| serde_json::from_slice::<Note>(&note).ok());
+    if let Some(Note {
+        bucket: noted,
+        endpoint,
+    }) = note
+    {
+        if noted != bucket.url() {
+            // Leave it to a server of that bucket, or to an operator.
+            tracing::info!(path = %path.display(), bucket = %noted, %endpoint, "kept a dead server's note about another bucket");
+            return Ok(());
+        }
+        EndpointRecord::delete(bucket, &endpoint).await?;
+        tracing::info!(%endpoint, "deleted a dead server's endpoint object");
+    }
+    scratch::delete(path)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -482,6 +556,36 @@ impl Message {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_dead_servers_endpoint_is_deleted_by_the_next_of_its_bucket() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let (fake, gates) = crate::fake_s3::Fake::start(&runtime, &[], &["one", "two"]);
+        let bucket = |server: &str| fake.bucket(&gates[server].0);
+        let (one, two) = (bucket("one"), bucket("two"));
+        let left = |endpoint: &str| {
+            let key = EndpointRecord::key(endpoint);
+            fake.store().objects.contains_key(&key)
+        };
+        runtime.block_on(async {
+            let record = EndpointRecord {
+                addresses: vec!["127.0.0.1:1".into()],
+            };
+            let (live, dead) = ("a".repeat(64), "b".repeat(64));
+            let claim = Claim::new(&one, &live)?;
+            record.write(&one, &live).await?;
+            drop(Claim::new(&one, &dead)?);
+            record.write(&one, &dead).await?;
+
+            sweep(&two).await;
+            assert!(left(&live) && left(&dead), "not its bucket");
+            sweep(&one).await;
+            assert!(left(&live) && !left(&dead));
+            claim.settle(&one).await?;
+            assert!(!left(&live));
+            Ok(())
+        })
+    }
 
     fn message() -> impl Strategy<Value = Message> {
         let bytes = || prop::collection::vec(any::<u8>(), 0..300);

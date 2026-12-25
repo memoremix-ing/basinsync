@@ -1179,5 +1179,65 @@
     "name": "leases: times have as many digits as they need",
     "edits": [["src/cleanup.rs", ".format(format)?)", ".format(if false { format } else { time::macros::format_description!(\"[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]Z\") })?)"]],
     "cargo": ["test", "--locked", "--lib", "times_sort_as_text"]
+  },
+  {
+    "name": "a sweep deletes the scratch directories of live servers",
+    "edits": [["src/scratch.rs", "Err(TryLockError::WouldBlock) => false", "Err(TryLockError::WouldBlock) => true"]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::a_sweep_deletes_only_what_nobody_uses"]
+  },
+  {
+    "name": "scratch directories are never locked",
+    "edits": [["src/scratch.rs", "        lock.lock().context(\"lock a scratch directory\")?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::a_sweep_deletes_only_what_nobody_uses"]
+  },
+  {
+    "name": "a sweep deletes what is not a database's in the scratch folder",
+    "edits": [["src/scratch.rs", "if !ours || !entry", "if !entry"]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::a_sweep_deletes_only_what_nobody_uses"]
+  },
+  {
+    "name": "a sweep may see a scratch directory before it is locked",
+    "edits": [["src/scratch.rs", "        making.lock_shared().context(\"lock the scratch folder\")?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::sweeps_spare_directories_that_are_being_made"]
+  },
+  {
+    "name": "a server that starts sweeps nothing",
+    "edits": [["src/main.rs", "    tokio::task::spawn_blocking(basinsync::scratch::sweep);\n", ""]],
+    "scenarios": ["integration", "servers share a scratch folder"]
+  },
+  {
+    "name": "a sweep forgets the endpoints of other buckets' servers",
+    "edits": [["src/follower.rs", "            return Ok(());\n        }\n        EndpointRecord::delete(bucket, &endpoint)", "            return scratch::delete(path);\n        }\n        EndpointRecord::delete(bucket, &endpoint)"]],
+    "cargo": ["test", "--locked", "--lib", "follower::tests::a_dead_servers_endpoint"]
+  },
+  {
+    "name": "a sweep deletes an endpoint through any bucket",
+    "edits": [["src/follower.rs", "if noted != bucket.url() {", "if noted.is_empty() {"]],
+    "cargo": ["test", "--locked", "--lib", "follower::tests::a_dead_servers_endpoint"]
+  },
+  {
+    "name": "a killed server leaves no note of its endpoint",
+    "edits": [["src/follower.rs", "        directory.outlive(true);\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "follower::tests::a_dead_servers_endpoint"]
+  },
+  {
+    "name": "a server that starts leaves the endpoints of killed ones",
+    "edits": [["src/main.rs", "async move { basinsync::follower::sweep(&bucket).await }", "async move { drop(bucket) }"]],
+    "cargo": ["test", "--locked", "--test", "jet", "binaries_follow_and_succeed_each_other"]
+  },
+  {
+    "name": "a running server does not notice that its endpoint is gone",
+    "edits": [["src/server_role.rs", "                                there = false;\n", ""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_running_server_restores_its_endpoint"]
+  },
+  {
+    "name": "a running server's checks of its endpoint are all charged for",
+    "edits": [["src/object_read.rs", "200 => *seen = head.last_modified,", "200 => *seen = None,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_running_server_restores_its_endpoint"]
+  },
+  {
+    "name": "the recovery cache's files have names",
+    "edits": [["src/scratch.rs", "Some(folder) => tempfile::tempfile_in(folder)?", "Some(folder) => tempfile::NamedTempFile::new_in(folder)?.keep()?.0"]],
+    "cargo": ["test", "--locked", "--lib", "recovery_cache::tests::unavailable_cache"]
   }
 ]

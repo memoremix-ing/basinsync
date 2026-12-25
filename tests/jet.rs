@@ -244,6 +244,19 @@ fn binaries_follow_and_succeed_each_other() -> Result<()> {
         assert_eq!(status.0, 200);
         assert!(two.terminate().await?.success());
         assert_eq!(endpoints(), 0);
+
+        // One that is killed can't delete its own, so the next beside it does.
+        drop(Server::start(&fake, name, &environment).await?);
+        assert_eq!(endpoints(), 1);
+        let next = Server::start(&fake, name, &environment).await?;
+        timeout(PATIENCE, async {
+            while endpoints() != 1 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert!(next.terminate().await?.success());
+        assert_eq!(endpoints(), 0);
         Ok::<_, anyhow::Error>(())
     })?;
     runtime.shutdown_background();

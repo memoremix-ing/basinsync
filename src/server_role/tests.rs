@@ -593,6 +593,34 @@ fn a_leader_that_stops_cleanly_is_succeeded_at_once() -> Result<()> {
     })
 }
 
+/// A server that another took for dead, wrongly, makes itself known again.
+#[test]
+fn a_running_server_restores_its_endpoint() -> Result<()> {
+    with_servers(async |[mut one, mut two, _]| {
+        // So the second would not lead, however long it looked for the first.
+        two.timeout = PATIENCE * 10;
+        one.start().await?;
+        one.commits("first").await?;
+        let endpoint = EndpointRecord::key(&one.endpoint());
+        let written = || Some(one.fake.store().objects.get(&endpoint)?.bytes.clone());
+        let known = written();
+        assert!(known.is_some());
+        // Providers may not charge for a check that finds nothing new.
+        until("a check", || {
+            one.fake.store().unmodified.contains(&endpoint)
+        })
+        .await?;
+        for _ in 0..2 {
+            one.fake.store().objects.remove(&endpoint);
+            until("the endpoint again", || written() == known).await?;
+        }
+        two.start().await?;
+        until("a follower", || two.follows()).await?;
+        assert!(one.leads());
+        Ok(())
+    })
+}
+
 /// A write that landed though its answer was lost is the leader's own.
 #[test]
 fn an_uncertain_write_is_repeated_until_it_is_known() -> Result<()> {

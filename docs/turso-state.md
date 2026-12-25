@@ -115,7 +115,8 @@ compute their checksums on the way.
 
 Sync none of these files, whatever the engine asks. A server that starts reads only its
 *Reservoir's*[~][reservoir] backup and *Timeline*[~][timeline], never what an earlier one left in a file, so a
-crash can lose nothing that counts.
+crash can lose nothing that counts. Servers may share a folder for these files, each
+locking what it uses, so that one that starts can delete what a killed one left.
 
 ## Groups
 

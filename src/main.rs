@@ -824,6 +824,8 @@ async fn start(
 #[tokio::main]
 async fn main() -> Result<()> {
     let metrics = obs::init()?;
+    // Neither this nor the next sweep need finish before the server starts.
+    tokio::task::spawn_blocking(basinsync::scratch::sweep);
     s3::set_retries(0);
     basinsync::object_read::set_read_retry_limit(
         env::var("BASINSYNC_READ_RETRY_LIMIT")
@@ -848,6 +850,10 @@ async fn main() -> Result<()> {
     let bucket = Bucket::new(&required("S3_BUCKET")?, region, credentials)?
         .with_path_style()
         .with_request_timeout(Duration::from_secs(10))?;
+    tokio::spawn({
+        let bucket = bucket.clone();
+        async move { basinsync::follower::sweep(&bucket).await }
+    });
     let presence = match server_role::Listen::from_env()? {
         Some(listen) => Some(server_role::Presence::start(listen, &bucket).await?),
         None => None,

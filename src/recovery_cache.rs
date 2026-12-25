@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -28,11 +28,13 @@ struct Record {
 }
 struct Segment {
     id: u64,
+    /// It has no name, so it goes away with this.
     file: File,
     length: usize,
 }
 struct Ring {
-    directory: tempfile::TempDir,
+    /// Where to keep segments, if not in the scratch folder.
+    folder: Option<PathBuf>,
     segments: VecDeque<Segment>,
     records: BTreeMap<BigUint, Record>,
     inventory: Inventory,
@@ -52,19 +54,15 @@ fn checksum(milestone: &BigUint, bytes: &[u8]) -> [u8; 48] {
     hash.finalize().into()
 }
 impl Ring {
-    fn new(path: Option<&Path>, limit: usize, target: usize, inventory: Inventory) -> Result<Self> {
+    fn new(
+        folder: Option<PathBuf>,
+        limit: usize,
+        target: usize,
+        inventory: Inventory,
+    ) -> Result<Self> {
         ensure!(limit > 0 && target > 0, "invalid recovery disk limits");
-        let directory = if let Some(path) = path {
-            tempfile::Builder::new()
-                .prefix("basinsync-recovery-")
-                .tempdir_in(path)?
-        } else {
-            tempfile::Builder::new()
-                .prefix("basinsync-recovery-")
-                .tempdir()?
-        };
-        Ok(Self {
-            directory,
+        let mut ring = Self {
+            folder,
             segments: VecDeque::new(),
             records: BTreeMap::new(),
             inventory,
@@ -73,10 +71,22 @@ impl Ring {
             bytes: 0,
             next: 0,
             metrics: Arc::new(Metrics::default()),
-        })
+        };
+        // Find out now if there is nowhere to keep them.
+        ring.begin()?;
+        Ok(ring)
     }
-    fn path(&self, id: u64) -> PathBuf {
-        self.directory.path().join(format!("{id}.cache"))
+    /// Begin another segment.
+    fn begin(&mut self) -> Result<()> {
+        let id = self.next;
+        self.next = self.next.checked_add(1).context("cache segment overflow")?;
+        let file = crate::scratch::file_in(self.folder.as_deref())?;
+        self.segments.push_back(Segment {
+            id,
+            file,
+            length: 0,
+        });
+        Ok(())
     }
     fn evict(&mut self) -> Result<()> {
         if let Some(segment) = self.segments.pop_front() {
@@ -92,9 +102,6 @@ impl Ring {
             });
             drop(inventory);
             self.bytes -= segment.length;
-            let path = self.path(segment.id);
-            drop(segment);
-            std::fs::remove_file(path)?;
         }
         Ok(())
     }
@@ -112,18 +119,7 @@ impl Ring {
             .back()
             .is_none_or(|s| s.length > 0 && s.length.saturating_add(bytes.len()) > self.target)
         {
-            let id = self.next;
-            self.next = self.next.checked_add(1).context("cache segment overflow")?;
-            let file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(self.path(id))?;
-            self.segments.push_back(Segment {
-                id,
-                file,
-                length: 0,
-            });
+            self.begin()?;
         }
         let segment = self.segments.back_mut().unwrap();
         let offset = segment.length as u64;
@@ -191,8 +187,7 @@ impl Cache {
         let inventory = Arc::new(Mutex::new(BTreeMap::new()));
         let mirror = inventory.clone();
         let mut ring =
-            tokio::task::spawn_blocking(move || Ring::new(path.as_deref(), limit, target, mirror))
-                .await??;
+            tokio::task::spawn_blocking(move || Ring::new(path, limit, target, mirror)).await??;
         let metrics = ring.metrics.clone();
         let (writes, mut write_rx) = mpsc::channel::<WriteRequest>(2);
         let (reads, mut read_rx) = mpsc::channel::<ReadRequest>(1);
@@ -314,7 +309,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    async fn unavailable_cache_is_optional_and_drop_cleans_segments() -> Result<()> {
+    async fn unavailable_cache_is_optional_and_segments_have_no_names() -> Result<()> {
         assert!(
             Cache::new(Some(PathBuf::from("/no/such/cache/directory")), 64, 32)
                 .await
@@ -327,13 +322,8 @@ mod tests {
         let mut changed = cache.changed.clone();
         changed.changed().await?;
         assert_eq!(cache.reader(1u8.into()).await, Some(bytes.as_ref().clone()));
-        drop(cache);
-        for _ in 0..100 {
-            if std::fs::read_dir(directory.path())?.next().is_none() {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        anyhow::bail!("cache directory leaked")
+        // So a server that is killed leaves none behind.
+        assert!(std::fs::read_dir(directory.path())?.next().is_none());
+        Ok(())
     }
 }

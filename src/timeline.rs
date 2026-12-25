@@ -1562,8 +1562,11 @@ mod tests {
         // Pins outlive many more checkpoints, with page growth and repeated updates.
         for snapshot in checkpoints {
             let image = snapshot.view.image()?;
-            let (file, digest) = snapshot.view.export()?;
-            assert_eq!(std::fs::read(file.path())?, image);
+            let (mut file, digest) = snapshot.view.export()?;
+            let mut exported = vec![];
+            std::io::Seek::rewind(&mut file)?;
+            std::io::Read::read_to_end(&mut file, &mut exported)?;
+            assert_eq!(exported, image);
             assert_eq!(digest, event::digest(&image));
             let mut recovered = State {
                 milestone: snapshot.prefix.milestone.clone(),

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdirSync,readdirSync,statSync,openSync,writeSync,closeSync} from "node:fs";
+import {mkdirSync,readdirSync,readlinkSync,statSync,openSync,writeSync,closeSync} from "node:fs";
 import {PutObjectCommand} from "@aws-sdk/client-s3";
 import {fixture,eventually} from "./analogue-fixture";
 import {encodeBulkOrder,decodeBulkOrder,key,coordinateLength} from "./bulkorder";
@@ -67,7 +67,11 @@ try {
     const bucket=await archived(48),directory=`${f.artifacts}/cache`;mkdirSync(directory);
     const proxy=f.relay(async(request,next)=>{const path=new URL(request.url).pathname;if(request.method==="GET")await Bun.sleep(path.includes(`/${objectKeys.analogue}`)?900:3);return next();});
     const pending=f.recover(bucket,"bidirectional",proxy,false,{BASINSYNC_RECOVERY_DISK_DIRECTORY:directory});
-    const path=await eventually(async()=>{const folder=readdirSync(directory)[0];if(!folder)return null;const segment=readdirSync(`${directory}/${folder}`)[0];if(!segment)return null;const path=`${directory}/${folder}/${segment}`;return statSync(path).size>=events.at(-1)!.length?path:null;},p=>p!==null);
+    // Its files have no names, so find one that a process has open.
+    const list=(path:string)=>{try{return readdirSync(path).map(name=>`${path}/${name}`);}catch{return [];}};
+    const cached=(path:string)=>{try{return readlinkSync(path).startsWith(`${directory}/`)&&statSync(path).size>=events.at(-1)!.length;}catch{return false;}};
+    const path=await eventually(async()=>list("/proc").filter(path=>/\d$/.test(path)).flatMap(path=>list(`${path}/fd`)).find(cached)??null,p=>p!==null);
+    assert.deepEqual(readdirSync(directory),[],"a killed server would leave nothing");
     const fd=openSync(path!,"r+");try{writeSync(fd,new Uint8Array([0]),0,1,0);}finally{closeSync(fd);}
     const result=await pending;assert.equal(result.sha384,expected.sha384);assert(result.stats.cache_misses>0);
   }

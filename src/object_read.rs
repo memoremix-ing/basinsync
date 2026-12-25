@@ -127,6 +127,26 @@ pub fn if_present(bucket: &Bucket) -> Result<Bucket> {
     Ok(bucket.with_extra_headers(headers)?)
 }
 
+/// Whether an object is there, asked again and again. `seen` is when it was last modified,
+/// once known. If it hasn't been since, the answer is a 304, which some providers don't
+/// charge for.
+pub async fn remains(bucket: &Bucket, key: &str, seen: &mut Option<String>) -> Result<bool> {
+    let mut bucket = if_present(bucket)?;
+    if let Some(seen) = &seen {
+        let mut headers = bucket.extra_headers().clone();
+        headers.insert(header::IF_MODIFIED_SINCE, HeaderValue::from_str(seen)?);
+        bucket = bucket.with_extra_headers(headers)?;
+    }
+    let (head, status) = bucket.head_retrying(key).await?;
+    match status {
+        200 => *seen = head.last_modified,
+        304 => {}
+        404 | 412 => *seen = None,
+        _ => bail!("object existence HEAD returned HTTP {status}"),
+    }
+    Ok(matches!(status, 200 | 304))
+}
+
 pub async fn exists(bucket: &Bucket, key: &str) -> Result<bool> {
     let (head, status) = if_present(bucket)?.head_retrying(key).await?;
     match status {

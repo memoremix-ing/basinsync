@@ -51,7 +51,7 @@ impl Spool {
         }
         let full = |last: &Arc<Segment>| *coordinate >= &last.start + SEGMENT;
         if self.segments.last().is_none_or(full) {
-            let file = crate::turso::scratch_file()?;
+            let file = crate::scratch::file()?;
             let start = coordinate.clone();
             self.segments.push(Arc::new(Segment { start, file }));
         }

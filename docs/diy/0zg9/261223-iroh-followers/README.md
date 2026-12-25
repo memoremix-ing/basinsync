@@ -30,7 +30,8 @@ Keep a *Basin*[~][basin] or *Jet*[~][jet] that loses a race serving: it follows 
    and a *follower's*[~][follower] rebuilt state is always a prefix of the
    *Timeline*[~][timeline].
 2. Bind the endpoint, publish its addresses, and name it in every
-   *DeltaEvent*[~][delta-event].
+   *DeltaEvent*[~][delta-event]. Withdraw them for a server that was killed when the next
+   one starts beside it.
 3. Turn a lost race from an exit into a change of role, for each half on its own.
    Reuse startup's recovery to rebuild. Follow only the *leader*[~][leader], and send
    *followers*[~][follower] on to whoever wins.

@@ -222,7 +222,7 @@ async fn backup_graph(
         .map(|(id, (file, sha384))| {
             Ok((
                 (*id).into(),
-                crate::kernel::Node::new(file.as_file().metadata()?.len(), sha384.clone()),
+                crate::kernel::Node::new(file.metadata()?.len(), sha384.clone()),
             ))
         })
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
@@ -235,7 +235,7 @@ async fn backup_graph(
         crate::observability::measured(
             "upload",
             bucket.reservoir.operation("kernelspace", "jet_kernelspace"),
-            crate::kernel::upload(bucket, node, file.path(), headers),
+            crate::kernel::upload(bucket, node, file, headers),
         )
         .await?;
     }

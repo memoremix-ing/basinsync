@@ -76,11 +76,15 @@ events surviving, though *Timeline eviction*[~][timeline-eviction] comes later.
 
 Test pinned-image equality against full frame replay, snapshot-plus-suffix
 recovery, large and delayed uploads, concurrent backup workers, interrupted copies, lost
-replies, and corrupt backups. Run the *development checks*[~][development] and
+replies, corrupt backups, and servers that are killed beside others that share their
+folder. Run the *development checks*[~][development] and
 compare *background backup overhead*[~][0004-backup-overhead].
 
-`BASINSYNC_DATA_DIR` defaults to `.local/state`; writers may share it, each
-keeping its own databases in a private subdirectory.
+`BASINSYNC_SCRATCH_DIR` defaults to `.local/scratch`, and holds only files that a
+server may lose; none reads what an earlier one left. Servers may share it, each
+keeping its databases in private subdirectories, locked while in use. A server that
+starts deletes the subdirectories that nobody has locked, such as those of a killed
+one.
 `BASINSYNC_BACKUP_INTERVAL_MS` defaults to 1000, and the first periodic backup
 waits one interval; zero disables background backups for comparisons. Export with bounded buffers
 and stream uploads. *Epilogue compaction*[~][epilogue-compaction],

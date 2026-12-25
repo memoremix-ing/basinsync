@@ -90,9 +90,9 @@ holes forward even if archive reads remain pending.
 `BASINSYNC_RECOVERY_DISK_BYTES` defaults to 256 MiB (zero disables caching);
 `BASINSYNC_RECOVERY_DISK_SEGMENT_BYTES` defaults to 8 MiB. An oversized event
 gets a dedicated segment if it fits the total budget. `BASINSYNC_RECOVERY_DISK_DIRECTORY`
-optionally selects the temporary-file parent. Two queued writes and one active
-write have separate per-response memory limits. The directory is disposable
-after restart. See the *bidirectional measurements*[~][bidirectional].
+optionally selects where to keep it, in place of `BASINSYNC_SCRATCH_DIR`. Its files have
+no names, so none outlives the server. Two queued writes and one active
+write have separate per-response memory limits. See the *bidirectional measurements*[~][bidirectional].
 
 Compare exact recovered database images across all strategies, including overlapping
 and contained intervals, paginated listings, snapshot suffixes, corruption,

@@ -725,24 +725,6 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha384::digest(bytes))
 }
 
-/// Where this server keeps files that it may lose.
-fn local_root() -> Result<std::path::PathBuf> {
-    let root = std::env::var_os("BASINSYNC_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(".local/state"));
-    std::fs::create_dir_all(&root)?;
-    Ok(root)
-}
-fn local_directory() -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
-        .prefix("basinsync-")
-        .tempdir_in(local_root()?)?)
-}
-/// A file there without a name.
-pub(crate) fn scratch_file() -> Result<std::fs::File> {
-    Ok(tempfile::tempfile_in(local_root()?)?)
-}
-
 /// One version of a database's rows, read as needed.
 pub(crate) struct Rows {
     conn: Arc<Connection>,

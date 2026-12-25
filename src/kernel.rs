@@ -498,9 +498,10 @@ pub async fn restore(bucket: &Site, name: &str, node: &Node) -> Result<turso::St
 pub async fn upload(
     bucket: &Site,
     node: &Node,
-    path: &std::path::Path,
+    mut file: &std::fs::File,
     mut headers: axum::http::HeaderMap,
 ) -> Result<()> {
+    std::io::Seek::rewind(&mut file)?;
     headers.insert(
         axum::http::header::CONTENT_LENGTH,
         node.length.to_string().parse()?,
@@ -519,7 +520,7 @@ pub async fn upload(
     let mut request = bucket
         .http_client()
         .put(&access.url)
-        .body(tokio::fs::File::open(path).await?);
+        .body(tokio::fs::File::from_std(file.try_clone()?));
     for (key, value) in access.headers {
         request = request.header(key, value);
     }

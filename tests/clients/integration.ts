@@ -1060,7 +1060,7 @@ try {
   // Heap staging journals derived identifiers, never authentication material.
   await scenario("0zg3 shallow heap", "shallow heap reservations, partial errors, length-bound first-writer uploads, both generations, retries, Viewpoint checks, snapshots, service limits, and no persisted tokens", async () => {
     const b=await bucket(),stateDir=`${artifacts}/heap-state`;
-    const app=await server(b,endpoint,{BASINSYNC_DATA_DIR:stateDir});
+    const app=await server(b,endpoint,{BASINSYNC_SCRATCH_DIR:stateDir});
     const flow="0x-staging",secret=bytes("client-only-heap-secret-44b5317c76db0c09"),emptySecret=bytes("client-only-empty-node-secret-d9a812f"),oversize=bytes("oversized-client-token-"+"x".repeat(64));
     const id=(token:Uint8Array,height=0)=>`n-${lex(~BigInt(height))}/v.${lex(0n)}/t.${lex(BigInt(token.length))}/d_${sha384(token)}`;
     const owner=(f:string,v:bigint)=>`_a_${f}/v.${lex(0n)}/e.${lex(v)}`;
@@ -1124,14 +1124,14 @@ try {
     assert.equal(invalid.results,null);assert.equal(invalid.errors![0].code,"invalid_node");assert.equal(invalid.timelines.basin.milestone,6n);
     const empty=await reserved(await reserveHeap(app.url,flow,3n,[]));assert.equal(empty.errors,null);assert.equal(empty.results,null);assert.equal(empty.timelines.basin.milestone,6n);
     await stop(app.process);
-    const copying=await server(b,endpoint,{BASINSYNC_DATA_DIR:stateDir,BASINSYNC_BACKUP_INTERVAL_MS:"10"});
+    const copying=await server(b,endpoint,{BASINSYNC_SCRATCH_DIR:stateDir,BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),value=>value?.milestone===6n);assert(cp);
     for(let m=3n;m<=6n;m++)image=ingestWal(image,(editsAt(await get(b,m)).turso["default.turso"] as WalEdit).physical.segments);
     assert.deepEqual(cp.blob,image,"reservations and markers share physical recovery and snapshotting");
     assert.deepEqual(await inspectHeap(cp.blob,secret),original,"retries retain original node metadata");
     assert((await inspectHeap(cp.blob,secret,"another-flow")).retained);assert((await inspectHeap(cp.blob,secret,flow,3n)).retained);
     await stop(copying.process);
-    const restored=await server(b,endpoint,{BASINSYNC_DATA_DIR:stateDir});
+    const restored=await server(b,endpoint,{BASINSYNC_SCRATCH_DIR:stateDir});
     const beforeRetry=(await fullStatus(restored.url,flow)).timelines.basin.milestone;
     const replayed=await reserved(await reserveHeap(restored.url,flow,3n,[node()]));assert.equal(replayed.errors,null);assert.equal(replayed.timelines.basin.milestone,beforeRetry,"a recovered reservation's repeat publishes nothing");
     await stop(restored.process);
@@ -1144,6 +1144,21 @@ try {
     await createFlows(limited.url,"limits");
     const limits=await reserved(await reserveHeap(limited.url,"limits",2n,[node(bytes("12345")),{...node(bytes("1234")),auth:[1,0,bytes("1234")]},node(bytes("1234"))]));
     assert.equal(limits.errors![0].code,"token_limit");assert.equal(limits.errors![1].code,"height_limit");assert(limits.results![2]);await stop(limited.process);
+  });
+  await scenario("0zg3 backup recovery", "servers share a scratch folder, and the next to start deletes what a killed one left there", async () => {
+    const shared={BASINSYNC_SCRATCH_DIR:`${artifacts}/shared-scratch`};
+    const databases=()=>readdirSync(shared.BASINSYNC_SCRATCH_DIR).filter(name=>name.startsWith("database-"));
+    const killed=await server(await bucket(),endpoint,shared),before=databases();
+    const live=await server(await bucket(),endpoint,shared);
+    await status(await commit(live.url,"scratch",bytes("live"),1n),201);
+    killed.process.kill("SIGKILL");await killed.process.exited;
+    const left=databases().filter(name=>before.includes(name));assert(left.length>0,"a killed server leaves its databases");
+    const next=await server(await bucket(),endpoint,shared);
+    await eventually(async()=>databases().filter(name=>left.includes(name)),names=>names.length===0);
+    await status(await commit(live.url,"scratch",bytes("still live"),2n),201);
+    assert.deepEqual(await latestBlob((await fullStatus(live.url,"scratch")).latest!),bytes("still live"));
+    await stop(next.process);await stop(live.process);
+    assert.deepEqual(databases(),[],"servers that stop delete their own");
   });
   await scenario("0zg3 shallow heap", "a reservation creates its Flow, whose first commit retains what it staged", async () => {
     const b=await bucket(),flow="staged-first",input:HeapNode={auth:[0,0,bytes("staged-before-any-commit")],length:6,edges:[]};

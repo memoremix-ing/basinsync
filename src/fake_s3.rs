@@ -17,7 +17,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -39,7 +39,10 @@ pub enum Kind {
 enum Verdict {
     Serve,
     /// Serve, but answer only once this ends.
-    Land(oneshot::Receiver<()>),
+    Land {
+        stored: oneshot::Sender<()>,
+        answer: oneshot::Receiver<()>,
+    },
     /// Answer 500; a PUT first stores its bytes if `store` and its condition holds.
     Fail {
         store: bool,
@@ -62,16 +65,21 @@ impl Held {
     }
     /// Serve the request, but keep the answer until the returned sender is used
     /// or dropped.
-    pub fn land(self) -> oneshot::Sender<()> {
-        let (answer, answered) = oneshot::channel();
-        let _ = self.release.send(Verdict::Land(answered));
-        answer
+    pub async fn land(self) -> oneshot::Sender<()> {
+        let (stored, landed) = oneshot::channel();
+        let (release, answer) = oneshot::channel();
+        let _ = self.release.send(Verdict::Land { stored, answer });
+        let _ = landed.await;
+        release
     }
     /// Fail with 500, storing a PUT's bytes first if `store`.
     pub fn fail(self, store: bool) -> bool {
         self.release.send(Verdict::Fail { store }).is_ok()
     }
 }
+
+/// When every object was last modified.
+const MODIFIED: &str = "Thu, 01 Jan 2026 00:00:00 GMT";
 
 pub struct Object {
     pub bytes: Vec<u8>,
@@ -87,6 +95,8 @@ pub struct Object {
 pub struct Store {
     pub objects: BTreeMap<String, Object>,
     etags: u64,
+    /// Those that a read found not modified since the time it gave.
+    pub unmodified: BTreeSet<String>,
     /// The status of each bucket's last released gated request.
     pub last: BTreeMap<String, u16>,
     /// Keys that servers got, but not their clients, which say that they are.
@@ -129,7 +139,7 @@ impl Store {
     ) -> Response {
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
         let fail = match verdict {
-            Verdict::Serve | Verdict::Land(_) => None,
+            Verdict::Serve | Verdict::Land { .. } => None,
             Verdict::Fail { store } => Some(store),
         };
         if method != Method::PUT && fail.is_some() {
@@ -161,6 +171,10 @@ impl Store {
             } else {
                 (StatusCode::NOT_MODIFIED, [("etag", object.etag.clone())]).into_response()
             };
+        }
+        if header("if-modified-since") == Some(MODIFIED) && current.is_some() {
+            self.unmodified.insert(key.to_owned());
+            return StatusCode::NOT_MODIFIED.into_response();
         }
         if method == Method::PUT {
             if fail == Some(false) {
@@ -239,6 +253,7 @@ impl Store {
         };
         let headers = response.headers_mut();
         headers.insert("etag", object.etag.parse().unwrap());
+        headers.insert(header::LAST_MODIFIED, MODIFIED.parse().unwrap());
         headers.insert(header::CONTENT_LENGTH, length.into());
         for (name, value) in &object.meta {
             headers.insert(
@@ -352,8 +367,8 @@ async fn object(
     } else {
         Verdict::Serve
     };
-    let (verdict, answered) = match verdict {
-        Verdict::Land(answered) => (Verdict::Serve, Some(answered)),
+    let (verdict, landing) = match verdict {
+        Verdict::Land { stored, answer } => (Verdict::Serve, Some((stored, answer))),
         verdict => (verdict, None),
     };
     let response = {
@@ -364,8 +379,9 @@ async fn object(
         }
         response
     };
-    if let Some(answered) = answered {
-        let _ = answered.await;
+    if let Some((stored, answer)) = landing {
+        let _ = stored.send(());
+        let _ = answer.await;
     }
     response
 }

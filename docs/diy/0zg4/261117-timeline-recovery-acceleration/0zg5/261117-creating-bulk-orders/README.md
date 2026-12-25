@@ -26,8 +26,9 @@ concatenate complete *DeltaEvents*[~][delta-event] from the
 the *key layout*[~][object-keys]: complemented lower bounds sort descending,
 then complemented exclusive upper bounds sort descending.
 
-Write each event to a local file as it is prepared or replayed, where its
-*byte coordinate*[~][byte-coordinate] finds it, and tell a background worker what is
+Write each event to a file beside the databases as it is prepared or replayed, without a
+name, so that the system deletes it once the server ends, however that happens. Its
+*byte coordinate*[~][byte-coordinate] finds it there. Tell a background worker what is
 published. Omit any trailing *margins*[~][margin]
 after each *event's*[~][delta-event] outer footer and copy its outer
 *EnvBuf*[~][envbuf] unchanged before concatenation, preserving every event byte and digest. Keep a file until a backup covers its events and
