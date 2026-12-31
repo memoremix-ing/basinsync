@@ -1,17 +1,22 @@
 //! What a server's own upkeep of its Basin does, over an in-process S3.
 use super::*;
-use crate::server_rsocket::tests::{Server, orders, request, until, with_servers};
+use crate::{
+    server_role::tests::{Server, until, with_servers},
+    server_rsocket::tests::{orders, request},
+};
 use serde_json::{Value, json};
 
 /// A commit covers only events that its Flow has, archived or not, and no fewer than the
 /// marker before it.
 #[test]
 fn a_marker_covers_what_its_flow_has_and_no_less_than_the_one_before() -> Result<()> {
-    with_servers(async |_, mut one, _two| {
+    with_servers(async |[mut one, mut two, _]| {
         one.start().await?;
         one.commits("first").await?;
+        two.start().await?;
+        until("a follower", || two.follows()).await?;
         let refused = async |covers: u64, error: &str, latest: &str| -> Result<()> {
-            let (status, body) = one.commit_covering("a", 2, "", covers).await??;
+            let (status, body) = two.commit_covering("a", 2, "", covers).await??;
             assert_eq!((status, &body["error"]), (422, &json!(error)));
             assert_eq!(body["latest"], latest);
             Ok(())
@@ -22,7 +27,7 @@ fn a_marker_covers_what_its_flow_has_and_no_less_than_the_one_before() -> Result
         assert_eq!(sent.code(), "ok");
         assert!(orders(&one.fake).is_empty());
         refused(3, "covers_too_high", "0x2").await?;
-        let (status, body) = one.commit_covering("a", 2, "", 2).await??;
+        let (status, body) = two.commit_covering("a", 2, "", 2).await??;
         assert_eq!(status, 201, "{body}");
         let latest = async |server: &Server| -> Result<Value> {
             let (status, body) = server.status("a").await??;
@@ -31,6 +36,7 @@ fn a_marker_covers_what_its_flow_has_and_no_less_than_the_one_before() -> Result
             Ok(json!([latest["viewpoint"], latest["covers"]]))
         };
         assert_eq!(latest(&one).await?, json!(["0x2", "0x2"]));
+        two.crash();
         one.crash();
         one.start().await?;
         let (status, body) = one.commit_covering("a", 3, "", 1).await??;
@@ -48,7 +54,7 @@ fn a_marker_covers_what_its_flow_has_and_no_less_than_the_one_before() -> Result
 /// event: a marker covers what came just before it, and not what comes after.
 #[test]
 fn commits_and_deltas_share_one_order() -> Result<()> {
-    with_servers(async |_, mut one, _two| {
+    with_servers(async |[mut one, _, _]| {
         one.settings.batch_max = 64;
         one.settings.batch_wait = Duration::from_millis(20);
         one.start().await?;

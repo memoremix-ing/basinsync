@@ -1,6 +1,8 @@
 [basin]: <../docs/glossary/basin.md>
 [development]: <../docs/development.md>
 [flow]: <../docs/glossary/flow.md>
+[follower]: <../docs/glossary/follower.md>
+[iroh]: <../docs/glossary/iroh.md>
 [rsocket]: <../docs/glossary/rsocket.md>
 [turso]: <../docs/glossary/turso.md>
 
@@ -68,7 +70,16 @@ BASINSYNC_SERVER=target/release/basinsync \
 
 `drain=1` times a backup of everything once the clients stop, and `restart=1` times recovery;
 every run shows the server's peak memory.
+`follower=1` measures through a second server that follows the first, and
+`takeover=1` or `2` times that server's succession after a kill or a clean stop.
 Servers keep their files in `.local/scratch` under the directory it is started in.
+
+*Followers*[~][follower] are in four places: `src/follower.rs` has their messages
+and endpoint objects; `src/server_role.rs` runs a server through its terms of
+leading and following, over *iroh*[~][iroh]; `src/server_relay.rs` forwards the HTTP
+API; and `src/server_rsocket.rs` forwards channels. `src/server_role/tests.rs` runs up to
+three whole servers in one process over loopback. No driver replays
+`specs/follower.qnt` yet.
 
 ## The `rsocket/` crate
 

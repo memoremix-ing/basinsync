@@ -1,9 +1,10 @@
 //! The RSocket endpoint end to end: clients over TCP, and what their events come to in an
 //! in-process S3 whose requests the test decides.
 use super::*;
-use crate::fake_s3::{Fake, Gate, Held, Kind};
-use axum::{body::to_bytes, http::Request as WebRequest};
-use base64::Engine;
+use crate::{
+    fake_s3::{Fake, Held, Kind},
+    server_role::tests::{LISTED, Server, with_servers_held_at},
+};
 use basinsync::{
     analogue, checksum,
     deltaflow::{Append, Leases, Position, encode},
@@ -11,7 +12,6 @@ use basinsync::{
 };
 use basinsync_rsocket::socket::NoResponder;
 use std::{collections::BTreeMap, sync::Mutex};
-use tokio::runtime::Runtime;
 use tower::ServiceExt;
 
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
@@ -120,6 +120,10 @@ impl Client {
             channel: None,
         })
     }
+    /// Later requests take a channel of their own.
+    pub(crate) fn renew(&mut self) {
+        self.channel = None;
+    }
     pub(crate) async fn send(&mut self, request: Vec<u8>) -> Result<()> {
         let payload = Payload::new(request);
         match &mut self.channel {
@@ -180,232 +184,12 @@ pub(crate) fn request(flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
     encode(&appends).unwrap()
 }
 
-/// The only origin whose pages may connect.
-pub(crate) const LISTED: &str = "https://app.example";
-
-/// A server that runs what the binary does, in a runtime of its own, so that a crash drops
-/// every task.
-pub(crate) struct Server {
-    pub(crate) fake: Arc<Fake>,
-    pub(crate) name: String,
-    policy: Arc<Mutex<Policy>>,
-    inspect: Inspector,
-    held: mpsc::UnboundedReceiver<Held>,
-    pub(crate) settings: Settings,
-    process: Option<Process>,
-}
-/// Sees each request that is to be decided.
-type Inspector = Arc<Mutex<Box<dyn FnMut(&Held) + Send>>>;
-pub(crate) struct Process {
-    runtime: Runtime,
-    pub(crate) running: Running,
-    address: SocketAddr,
-}
-
-impl Server {
-    fn new(fake: &Arc<Fake>, (name, mut gate): Gate) -> Self {
-        let policy: Arc<Mutex<Policy>> = Arc::new(Mutex::new(Box::new(|_| Action::Serve)));
-        let (hold, held) = mpsc::unbounded_channel();
-        let decide = policy.clone();
-        let inspect: Inspector = Arc::new(Mutex::new(Box::new(|_| {})));
-        let inspector = inspect.clone();
-        tokio::spawn(async move {
-            while let Some(request) = gate.recv().await {
-                (inspector.lock().unwrap())(&request);
-                let action = (decide.lock().unwrap())(&request);
-                match action {
-                    Action::Serve => drop(request.serve()),
-                    Action::Fail { store } => drop(request.fail(store)),
-                    Action::Hold => drop(hold.send(request)),
-                }
-            }
-        });
-        Self {
-            fake: fake.clone(),
-            name,
-            policy,
-            inspect,
-            held,
-            settings: settings(),
-            process: None,
-        }
-    }
-    pub(crate) fn when(&self, policy: impl FnMut(&Held) -> Action + Send + 'static) {
-        *self.policy.lock().unwrap() = Box::new(policy);
-    }
-    /// See every request, whatever is decided of it.
-    pub(crate) fn inspect(&self, inspect: impl FnMut(&Held) + Send + 'static) {
-        *self.inspect.lock().unwrap() = Box::new(inspect);
-    }
-    pub(crate) fn serve(&self) {
-        self.when(|_| Action::Serve);
-    }
-    pub(crate) fn hold_events(&self) {
-        self.when(|held| match is_event(held) {
-            true => Action::Hold,
-            false => Action::Serve,
-        });
-    }
-    pub(crate) async fn held(&mut self) -> Held {
-        let held = timeout(PATIENCE, self.next_held()).await;
-        held.expect("no request to hold")
-    }
-    /// Everything that is held by now.
-    pub(crate) fn all_held(&mut self) -> Vec<Held> {
-        std::iter::from_fn(|| self.held.try_recv().ok()).collect()
-    }
-    pub(crate) fn bucket(&self) -> Bucket {
-        self.fake.bucket(&self.name)
-    }
-    /// The same, however long that takes, beside something else that ends.
-    pub(crate) async fn next_held(&mut self) -> Held {
-        self.held.recv().await.unwrap()
-    }
-
-    pub(crate) async fn start(&mut self) -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        let bucket = Box::new(self.bucket());
-        let settings = self.settings.clone();
-        let started = runtime.spawn(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let address = listener.local_addr()?;
-            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-            let plan = Plan {
-                recovery: Default::default(),
-                heap_limits: Default::default(),
-                settings,
-                origins: Arc::new([LISTED.into()]),
-                metrics: recorder.handle(),
-            };
-            let running = crate::start(bucket, plan).await?;
-            tokio::spawn(axum::serve(listener, running.router.clone()).into_future());
-            Ok::<_, anyhow::Error>((running, address))
-        });
-        let started = async { timeout(PATIENCE, started).await?? }.await;
-        let (running, address) = match started {
-            Ok(started) => started,
-            Err(error) => {
-                // Dropping it here would panic, and hide why.
-                runtime.shutdown_background();
-                return Err(error);
-            }
-        };
-        self.process = Some(Process {
-            runtime,
-            running,
-            address,
-        });
-        Ok(())
-    }
-    /// Start with other settings.
-    pub(crate) async fn start_with(&mut self, settings: Settings) -> Result<()> {
-        self.settings = settings;
-        self.start().await
-    }
-    pub(crate) fn process(&self) -> &Process {
-        self.process.as_ref().expect("server not running")
-    }
-    pub(crate) fn crash(&mut self) {
-        if let Some(process) = self.process.take() {
-            process.runtime.shutdown_background();
-        }
-        while self.held.try_recv().is_ok() {}
-    }
-    /// Stop as when told to.
-    pub(crate) async fn stop(&mut self) -> Result<()> {
-        let process = self.process.take().context("not running")?;
-        let drained = timeout(PATIENCE, process.running.drain()).await;
-        process.runtime.shutdown_background();
-        drained?
-    }
-    pub(crate) fn milestone(&self) -> BigUint {
-        let published = &self.process().running.app.published;
-        published.borrow().milestone().clone()
-    }
-
-    /// Ask the API, as a task that outlives this server's process.
-    pub(crate) fn ask(
-        &self,
-        method: &str,
-        target: &str,
-        kind: &str,
-        body: Vec<u8>,
-    ) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
-        let request = WebRequest::builder()
-            .method(method)
-            .uri(target)
-            .header("content-type", kind);
-        let request = request.body(Body::from(body)).unwrap();
-        let router = self.process().running.router.clone();
-        tokio::spawn(async move {
-            // Some stay open while other servers start and work.
-            let Ok(response) = timeout(PATIENCE * 3, router.oneshot(request)).await?;
-            let status = response.status().as_u16();
-            let body = to_bytes(response.into_body(), usize::MAX).await?;
-            Ok((status, serde_json::from_slice(&body).unwrap_or_default()))
-        })
-    }
-    /// Create `flow` by its first commit.
-    pub(crate) fn commit(
-        &self,
-        flow: &str,
-    ) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
-        self.commit_blob(flow, &format!("blob of {flow}"))
-    }
-    fn commit_blob(
-        &self,
-        flow: &str,
-        blob: &str,
-    ) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
-        self.commit_covering(flow, 1, blob, 0)
-    }
-    pub(crate) fn commit_covering(
-        &self,
-        flow: &str,
-        viewpoint: u64,
-        blob: &str,
-        covers: u64,
-    ) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
-        let digest = base64::prelude::BASE64_STANDARD.encode(Sha384::digest(blob));
-        let details = serde_json::json!({
-            "flow": flow, "viewpoint": format!("0x{viewpoint:x}"), "edges": [],
-            "sha384": format!("0%{digest}"), "covers": format!("0x{covers:x}"),
-        });
-        let part = |name, body: &str| {
-            format!("--X\r\ncontent-disposition: form-data; name=\"{name}\"\r\n\r\n{body}\r\n")
-        };
-        let body = part("details", &details.to_string()) + &part("blob", blob) + "--X--\r\n";
-        let kind = "multipart/form-data; boundary=X";
-        self.ask("PUT", "/api/v0/epilogue", kind, body.into())
-    }
-    pub(crate) async fn commits(&self, flow: &str) -> Result<()> {
-        let (status, body) = self.commit(flow).await??;
-        anyhow::ensure!(status == 201, "{} on {flow}: {status} {body}", self.name);
-        Ok(())
-    }
-    pub(crate) fn status(
-        &self,
-        flow: &str,
-    ) -> tokio::task::JoinHandle<Result<(u16, serde_json::Value)>> {
-        let target = format!("/api/v0/epilogue/status?flow={flow}");
-        self.ask("GET", &target, "", vec![])
-    }
-    pub(crate) async fn client(&self) -> Result<Client> {
-        Client::connect(self.process().address).await
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.crash();
-    }
-}
-
 /// Commit to a Flow as some other server.
 pub(crate) async fn commit(bucket: &Bucket, flow: &str) -> Result<()> {
-    let state = timeline::recover(bucket).await?;
+    commit_as(&Site::new(bucket), flow).await
+}
+pub(crate) async fn commit_as(site: &Site, flow: &str) -> Result<()> {
+    let state = timeline::recover(site).await?;
     let prefix = state.prefix();
     let marker = Marker {
         covers: "0".into(),
@@ -420,36 +204,32 @@ pub(crate) async fn commit(bucket: &Bucket, flow: &str) -> Result<()> {
         markers: BTreeMap::from([(flow.into(), marker)]),
     }];
     let prepared = state.into_stager().prepare(commands)?;
-    prepared.publish(bucket, &prefix).await?;
+    prepared.publish(site, &prefix).await?;
     Ok(())
 }
 
 /// Reserve a node for a Flow as some other server.
 async fn reserve(bucket: &Bucket, flow: &str) -> Result<()> {
-    let state = timeline::recover(bucket).await?;
+    let site = Site::new(bucket);
+    let state = timeline::recover(&site).await?;
     let prefix = state.prefix();
     let node = serde_json::json!({ "roots": [0], "auth": [0, 0, "0*"], "length": 0, "edges": [] });
     let stage = serde_json::json!([0, "stage", { "flow": flow, "viewpoint": "0x1" }]);
     let request = serde_json::json!({ "retainers": [stage], "nodes": [node] }).to_string();
     let request = basinsync::heap::Request::parse(request.as_bytes(), &Default::default()).unwrap();
     let (prepared, _) = state.into_stager().prepare_heap(&request)?;
-    prepared.unwrap().publish(bucket, &prefix).await?;
+    prepared.unwrap().publish(&site, &prefix).await?;
     Ok(())
 }
 
-/// Two servers, and one S3 that has Flows `a` and `b`, where the test decides requests on
-/// what the servers write but nodes.
-pub(crate) fn with_servers<F: Future<Output = Result<()>>>(
+/// Two servers that neither follow nor are followed, and one S3 that has Flows `a` and `b`,
+/// where the test decides requests on what the servers write but nodes.
+fn with_servers<F: Future<Output = Result<()>>>(
     test: impl FnOnce(Arc<Fake>, Server, Server) -> F,
 ) -> Result<()> {
-    let runtime = Runtime::new()?;
-    let (fake, mut gates) = Fake::start(&runtime, &[BASIN, FLOWS], &["one", "two"]);
-    let fake = Arc::new(fake);
-    runtime.block_on(async {
-        let [one, two] = ["one", "two"].map(|name| Server::new(&fake, gates.remove(name).unwrap()));
-        for flow in ["a", "b"] {
-            commit(&two.bucket(), flow).await?;
-        }
+    with_servers_held_at(&[BASIN, FLOWS], async |[mut one, mut two, _]| {
+        (one.alone, two.alone) = (true, true);
+        let fake = one.fake.clone();
         let unarchived = Arc::<Mutex<Vec<String>>>::default();
         for server in [&one, &two] {
             let (fake, unarchived) = (fake.clone(), unarchived.clone());
@@ -460,7 +240,7 @@ pub(crate) fn with_servers<F: Future<Output = Result<()>>>(
                 }
             });
         }
-        test(fake.clone(), one, two).await?;
+        test(fake, one, two).await?;
         assert_eq!(*unarchived.lock().unwrap(), Vec::<String>::new());
         Ok(())
     })
@@ -594,6 +374,30 @@ fn untaken_replies_do_not_hold_requests() -> Result<()> {
         assert!((25..60).contains(&last), "{last}");
         decided(last).await
     })
+}
+
+/// Untaken replies are held only while there is room, beyond the first of each channel.
+#[test]
+fn untaken_replies_are_bounded() {
+    let replies = Memory::new(1000, 0);
+    let lane = |settled: usize| {
+        let mut lane = Lane::default();
+        for _ in 0..10 {
+            lane.push(Entry::Open(None, Waiting::Unapplied));
+        }
+        let kept = (0..settled).map(|_| lane.settle(&replies, vec![0; 300], false).is_ok());
+        let kept = kept.filter(|kept| *kept).count();
+        (lane, kept)
+    };
+    let (mut greedy, kept) = lane(10);
+    assert_eq!(kept, 3);
+    let (modest, kept) = lane(1);
+    assert_eq!(kept, 1);
+    drop(modest);
+    greedy.pop();
+    assert!(greedy.settle(&replies, vec![0; 300], false).is_ok());
+    drop(greedy);
+    assert_eq!(replies.held(), 0);
 }
 
 /// Another server may create a Flow, or append to it, at any time.
@@ -757,8 +561,12 @@ fn a_busy_server_told_to_stop_ends_every_channel() -> Result<()> {
                 Ok::<_, anyhow::Error>(())
             });
         }
-        let queue = one.process().running.app.queue.clone();
-        until("a full queue", || queue.capacity() == 0).await?;
+        let route = one.process().running.app.route.clone();
+        until(
+            "a full queue",
+            || matches!(&route.current().role, Role::Leading(reign) if reign.queue.capacity() == 0),
+        )
+        .await?;
         // Let channels reach it.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let held = one.held().await;
@@ -929,7 +737,7 @@ pub(crate) fn is_order(key: &str) -> bool {
 /// Check that the published index names every BulkOrder there is, and the ETag of each
 /// it calls complete. Returns how many it does not.
 async fn check_index(bucket: &Bucket, fake: &Fake) -> Result<usize> {
-    let state = timeline::recover(bucket).await?;
+    let state = timeline::recover(&Site::new(bucket)).await?;
     let mut found = orders(fake);
     let mut unfinished = 0;
     for planned in state.bulk_orders()? {

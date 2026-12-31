@@ -12,8 +12,8 @@ the *development notes*[~][development].
 
 ## Databases
 
-Keep every database on disk, through the VFS (`src/turso/cow.rs`): in servers, in
-recovery, and in tests. Never open one in memory, nor read a whole image
+Keep every database on disk, through the VFS (`src/turso/cow.rs`): on leaders and
+followers, in recovery, and in tests. Never open one in memory, nor read a whole image
 into memory; to change or replay one, write only the pages that change.
 *Files*[~][docs/turso-state] says what this gives. Tests may read a whole image into
 memory to compare it or to copy it to another file, but still open it on disk.

@@ -1,0 +1,38 @@
+{
+ "forwarding": [
+  {"run": {"clients": 1, "depth": 1}, "result": {"events_per_second": 13, "gets": 1, "p50_ms": 76.4, "p99_ms": 79.5, "peak_mib": 49, "requests_per_second": 13, "timeline_bytes": 9008424, "timeline_events": 58}},
+  {"run": {"clients": 1, "depth": 1, "follower": 1}, "result": {"events_per_second": 13, "gets": 3, "p50_ms": 77.4, "p99_ms": 81.5, "peak_mib": 57, "requests_per_second": 13, "timeline_bytes": 9024528, "timeline_events": 58}},
+  {"run": {"clients": 1, "depth": 1}, "result": {"events_per_second": 13, "gets": 1, "p50_ms": 76.4, "p99_ms": 79.0, "peak_mib": 52, "requests_per_second": 13, "timeline_bytes": 9008424, "timeline_events": 58}},
+  {"run": {"clients": 1, "depth": 1, "follower": 1}, "result": {"events_per_second": 13, "gets": 3, "p50_ms": 77.4, "p99_ms": 78.7, "peak_mib": 58, "requests_per_second": 13, "timeline_bytes": 8890952, "timeline_events": 57}},
+  {"run": {"clients": 1, "depth": 1}, "result": {"events_per_second": 13, "gets": 1, "p50_ms": 76.7, "p99_ms": 78.5, "peak_mib": 48, "requests_per_second": 13, "timeline_bytes": 9008424, "timeline_events": 58}},
+  {"run": {"clients": 1, "depth": 1, "follower": 1}, "result": {"events_per_second": 13, "gets": 3, "p50_ms": 77.6, "p99_ms": 79.6, "peak_mib": 57, "requests_per_second": 13, "timeline_bytes": 8890952, "timeline_events": 57}}
+ ],
+ "follower_waits": [
+  {"run": {"depth": 4}, "result": {"events_per_second": 794, "gets": 1, "p50_ms": 82.3, "p99_ms": 119.7, "peak_mib": 58, "requests_per_second": 794, "timeline_bytes": 10790616, "timeline_events": 56}},
+  {"run": {"depth": 4, "follower": 1}, "result": {"events_per_second": 794, "gets": 3, "p50_ms": 71.0, "p99_ms": 142.4, "peak_mib": 72, "requests_per_second": 794, "timeline_bytes": 17537048, "timeline_events": 107}},
+  {"run": {}, "result": {"events_per_second": 2961, "gets": 1, "p50_ms": 76.7, "p99_ms": 148.6, "peak_mib": 66, "requests_per_second": 2961, "timeline_bytes": 22001856, "timeline_events": 98}},
+  {"run": {"follower": 1}, "result": {"events_per_second": 2455, "gets": 3, "p50_ms": 108.6, "p99_ms": 149.0, "peak_mib": 68, "requests_per_second": 2455, "timeline_bytes": 21677736, "timeline_events": 107}},
+  {"run": {"depth": 4, "wait_ms": 5}, "result": {"events_per_second": 794, "gets": 1, "p50_ms": 85.0, "p99_ms": 92.9, "peak_mib": 56, "requests_per_second": 794, "timeline_bytes": 10790664, "timeline_events": 56}},
+  {"run": {"depth": 4, "follower": 1, "wait_ms": 5}, "result": {"events_per_second": 773, "gets": 3, "p50_ms": 85.9, "p99_ms": 116.1, "peak_mib": 63, "requests_per_second": 773, "timeline_bytes": 12085392, "timeline_events": 66}},
+  {"run": {"wait_ms": 5}, "result": {"events_per_second": 2906, "gets": 1, "p50_ms": 88.4, "p99_ms": 101.6, "peak_mib": 61, "requests_per_second": 2906, "timeline_bytes": 15752496, "timeline_events": 53}},
+  {"run": {"follower": 1, "wait_ms": 5}, "result": {"events_per_second": 2966, "gets": 3, "p50_ms": 75.4, "p99_ms": 147.7, "peak_mib": 69, "requests_per_second": 2966, "timeline_bytes": 21706024, "timeline_events": 98}},
+  {"run": {"depth": 4, "wait_ms": 10}, "result": {"events_per_second": 752, "gets": 1, "p50_ms": 89.6, "p99_ms": 93.0, "peak_mib": 53, "requests_per_second": 752, "timeline_bytes": 10269360, "timeline_events": 53}},
+  {"run": {"depth": 4, "follower": 1, "wait_ms": 10}, "result": {"events_per_second": 730, "gets": 3, "p50_ms": 90.8, "p99_ms": 97.2, "peak_mib": 68, "requests_per_second": 730, "timeline_bytes": 10214624, "timeline_events": 53}},
+  {"run": {"wait_ms": 10}, "result": {"events_per_second": 2906, "gets": 1, "p50_ms": 87.6, "p99_ms": 106.4, "peak_mib": 65, "requests_per_second": 2906, "timeline_bytes": 15752448, "timeline_events": 53}},
+  {"run": {"follower": 1, "wait_ms": 10}, "result": {"events_per_second": 2618, "gets": 3, "p50_ms": 95.5, "p99_ms": 155.9, "peak_mib": 75, "requests_per_second": 2618, "timeline_bytes": 14758832, "timeline_events": 52}}
+ ],
+ "takeover": [
+  {"run": {"takeover": 2}, "result": {"attempts": 1, "seconds": 1.11}},
+  {"run": {"takeover": 2}, "result": {"attempts": 1, "seconds": 0.61}},
+  {"run": {"takeover": 2}, "result": {"attempts": 1, "seconds": 1.11}},
+  {"run": {"takeover": 2}, "result": {"attempts": 1, "seconds": 1.48}},
+  {"run": {"takeover": 1}, "result": {"attempts": 2, "seconds": 23.7}},
+  {"run": {"takeover": 1}, "result": {"attempts": 2, "seconds": 21.35}},
+  {"run": {"takeover": 1}, "result": {"attempts": 2, "seconds": 23.69}},
+  {"run": {"takeover": 1}, "result": {"attempts": 2, "seconds": 26.05}},
+  {"run": {"takeover": 1, "timeout_ms": 2000}, "result": {"attempts": 2, "seconds": 11.95}},
+  {"run": {"takeover": 1, "timeout_ms": 2000}, "result": {"attempts": 2, "seconds": 11.95}},
+  {"run": {"takeover": 1, "timeout_ms": 2000}, "result": {"attempts": 2, "seconds": 11.95}},
+  {"run": {"takeover": 1, "timeout_ms": 2000}, "result": {"attempts": 2, "seconds": 11.96}}
+ ]
+}

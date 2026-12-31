@@ -18,6 +18,9 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   `../docs/deltaflow-protocol.md`: update ids, pipelined and null requests, and the
   BulkOrders of whole deltas, and of the Basin's own events, that a backup waits for. It
   leaves recovery to `timeline.qnt`, and has no driver or clean room yet;
+- `follower.qnt`: servers that follow whoever beats them, redirect each other to the
+  leader, forward requests, apply broadcast updates, and take over, following
+  `../docs/follower-protocol.md`. It has no driver or clean room yet;
 - `orders.qnt`: that enough happens, where the others check that nothing wrong does. Once
   servers stop failing, every client event reaches a BulkOrder, and the servers then stop
   journaling too. It follows `../docs/basin-backup.md`;
@@ -39,7 +42,7 @@ up to 2 client events, two servers, and 2 failures in `orders`. `check.py` alway
 to 5 steps of `epilogue` and `timeline` and 6 of `heap` (for kit v2, `epilogue`
 takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
 minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes.
-`deltaflow` has none in 3 steps; more were not tried.
+`deltaflow` and `follower` have none in 3 steps; more were not tried of either.
 Deeper behaviour is only simulated.
 
 ## History

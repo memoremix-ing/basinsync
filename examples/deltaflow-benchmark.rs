@@ -3,14 +3,17 @@
 //! Runs the server binary named by `BASINSYNC_SERVER` against an in-process S3 that
 //! delays every request, with clients that each keep `depth` requests unanswered
 //! on Flows of their own. Each argument is one run, `name=value` pairs joined by
-//! commas over the defaults below; each prints one JSON line. `commits` has other
-//! clients commit over HTTP meanwhile. `drain` times a backup of everything, and
-//! `restart` recovery.
+//! commas over the defaults below; each prints one JSON line. `follower=1` measures
+//! through a second server, and `takeover` that server's succession. `commits`
+//! has other clients commit over HTTP meanwhile. `drain` times a backup of everything,
+//! and `restart` recovery.
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use basinsync::{
     deltaflow::{Append, Position, encode},
-    envbuf, epilogue, event, timeline,
+    envbuf, epilogue, event,
+    follower::Site,
+    timeline,
 };
 use basinsync_rsocket::{Payload, Setup, connection::Limits, socket::NoResponder, websocket};
 use fake_s3::Fake;
@@ -28,7 +31,7 @@ use tokio::{
 #[path = "../src/fake_s3.rs"]
 mod fake_s3;
 
-const DEFAULTS: [(&str, u64); 13] = [
+const DEFAULTS: [(&str, u64); 16] = [
     ("batch", 256),
     ("wait_ms", 2),
     ("latency_ms", 30),
@@ -39,6 +42,12 @@ const DEFAULTS: [(&str, u64); 13] = [
     ("bytes", 256),
     ("seconds", 3),
     ("backup_ms", 1000),
+    // 1: clients use a server that follows another.
+    ("follower", 0),
+    // Instead of throughput, time how long a follower takes to answer after its
+    // leader is killed (1) or told to stop (2).
+    ("takeover", 0),
+    ("timeout_ms", 10_000),
     // Clients that meanwhile commit to Flows of their own, one CommitMarker at a time.
     ("commits", 0),
     // 1: then wait for a backup of all of it, and time that.
@@ -123,10 +132,11 @@ async fn create_flows(bucket: &s3::Bucket, names: Vec<String>) -> Result<()> {
             markers: BTreeMap::from([(flow, marker.clone())]),
         })
         .collect();
+    let site = Site::new(bucket);
     let state = timeline::State::default();
     let prefix = state.prefix();
     let prepared = state.into_stager().prepare(commands)?;
-    prepared.publish(bucket, &prefix).await?;
+    prepared.publish(&site, &prefix).await?;
     Ok(())
 }
 
@@ -232,6 +242,21 @@ async fn ready(address: &str) -> Result<()> {
     Ok(())
 }
 
+/// Append one event to the Flow that no client uses, on a connection of its own.
+async fn append(address: &str, at: Position) -> Result<()> {
+    let append = Append {
+        update: if at.update.is_empty() { "one" } else { "two" }.into(),
+        at,
+        events: vec![envbuf::nest(&envbuf::wrap(b"event")?)?],
+        ..Default::default()
+    };
+    let request = encode(&BTreeMap::from([("extra".into(), append)]))?;
+    let limits = Limits::default();
+    let socket = websocket::connect(&url(address), &Setup::default(), limits, NoResponder).await?;
+    let (_sender, mut receiver) = socket.request_channel(Payload::new(request), 1)?;
+    accepted(receiver.recv().await)
+}
+
 fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
     let runtime = tokio::runtime::Runtime::new()?;
     let (fake, mut gates) = Fake::start(&runtime, &["kernelspace/", "userspace/"], &["bench"]);
@@ -247,9 +272,10 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
     });
     let bucket = fake.bucket(&name);
     let flows = (0..run["clients"]).flat_map(|id| (0..run["flows"]).map(move |i| flow(id, i)));
+    let flows = flows.chain(["extra".into()]);
     runtime.block_on(create_flows(&bucket, flows.collect()))?;
 
-    let start = || -> Result<(Server, String)> {
+    let start = |iroh: bool| -> Result<(Server, String)> {
         let http = format!("127.0.0.1:{}", free_port()?);
         let server = std::env::var("BASINSYNC_SERVER").context("set BASINSYNC_SERVER")?;
         let mut command = Command::new(server);
@@ -271,11 +297,60 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
             ),
             ("RUST_LOG", "error"),
         ]);
+        if iroh {
+            command.envs([
+                ("BASINSYNC_IROH_LISTEN", "127.0.0.1:0"),
+                (
+                    "BASINSYNC_LEADER_TIMEOUT_MS",
+                    &run["timeout_ms"].to_string(),
+                ),
+            ]);
+        }
         let server = Server(command.stdout(Stdio::null()).spawn()?);
         runtime.block_on(ready(&http))?;
         Ok((server, http))
     };
-    let (mut server, served) = start()?;
+    let paired = run["follower"] != 0 || run["takeover"] != 0;
+    let (mut leader, http) = start(paired)?;
+    let mut served = http.clone();
+    let _follower = if paired {
+        // A follower finds its leader by the latest event.
+        runtime.block_on(append(&served, Position::default()))?;
+        let (follower, address) = start(true)?;
+        served = address;
+        Some(follower)
+    } else {
+        None
+    };
+    if run["takeover"] != 0 {
+        // Let it finish looking for its leader.
+        std::thread::sleep(Duration::from_secs(1));
+        let stopped = Instant::now();
+        if run["takeover"] == 1 {
+            leader.0.kill()?;
+        } else {
+            let pid = leader.0.id().to_string();
+            Command::new("kill").args(["-TERM", &pid]).status()?;
+        }
+        let at = Position {
+            milestone: 1u8.into(),
+            update: b"one".to_vec(),
+        };
+        let attempts = runtime.block_on(async {
+            for attempt in 1.. {
+                if append(&served, at.clone()).await.is_ok() {
+                    return attempt;
+                }
+            }
+            0
+        });
+        let result = serde_json::json!({
+            "seconds": (stopped.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+            "attempts": attempts,
+        });
+        runtime.shutdown_background();
+        return Ok(serde_json::json!({"run": run, "result": result}));
+    }
     let url = url(&served);
     let (mut latencies, mut committed): (Vec<f64>, Vec<f64>) = runtime.block_on(async {
         // Leave out the first second, while Flows are looked up and credit grows.
@@ -353,7 +428,7 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
             count(&|key| key.starts_with("userspace/") && !key.contains("/epilogue/")),
         )
     };
-    let peak = peak_memory(&server)?;
+    let peak = peak_memory(&leader)?;
     let (gets, backups) = {
         let store = fake.store();
         let backups = store.objects.keys();
@@ -364,10 +439,10 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
     let restarted = if run["restart"] == 0 {
         None
     } else {
-        server.0.kill()?;
-        server.0.wait()?;
+        leader.0.kill()?;
+        leader.0.wait()?;
         let began = Instant::now();
-        let (after, _) = start()?;
+        let (after, _) = start(paired)?;
         let taken = (began.elapsed().as_secs_f64() * 1e3).round();
         drop(after);
         Some(taken)

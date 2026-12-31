@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use basinsync::{analogue, recovery, timeline};
+use basinsync::{analogue, follower::Site, recovery, timeline};
 use s3::{Bucket, Region, creds::Credentials};
 use std::io::{Read, Write};
 
@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
                 config.mode = recovery::Mode::parse(mode)?;
             }
             let started = std::time::Instant::now();
-            let state = timeline::recover_with(&bucket, config).await?;
+            let state = timeline::recover_with(&Site::new(&bucket), config).await?;
             let elapsed = started.elapsed();
             let database = state.database.context("empty recovery")?;
             let flows: std::collections::BTreeMap<_, _> = database

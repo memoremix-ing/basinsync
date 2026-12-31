@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, FromRequest, Multipart, Query, State, multipart::MultipartRejection,
@@ -15,6 +15,7 @@ use basinsync::{
     cleanup,
     details::CommitDetails,
     event::{self, Marker},
+    follower::Site,
     heap::{self, Position},
     lexidecimal::Viewpoint,
     observability as obs, timeline,
@@ -23,7 +24,7 @@ use s3::{Bucket, Region, creds::Credentials};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::{env, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tracing::Instrument;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -32,10 +33,15 @@ const PIPELINE_BATCHES: usize = 2;
 #[cfg(test)]
 mod fake_s3;
 mod server_pipeline;
+mod server_relay;
+mod server_role;
 mod server_rsocket;
 
 struct App {
-    queue: mpsc::Sender<Message>,
+    route: server_role::Route,
+    /// Bounds the writes a server that may follow holds, if it is one.
+    held: Option<Arc<Semaphore>>,
+    report: server_role::Report,
     admission: Arc<Semaphore>,
     published: watch::Receiver<timeline::Prefix>,
     bucket: Box<Bucket>,
@@ -46,6 +52,9 @@ struct App {
 }
 
 type Shared = Arc<App>;
+
+/// The term that decides a request.
+type Current = Extension<Arc<server_role::Term>>;
 
 #[derive(Clone, Serialize)]
 struct ApiError {
@@ -147,7 +156,12 @@ impl IntoResponse for ApiFailure {
         let Self { failure, timelines } = self;
         match failure {
             Failure::Error(status, body) => {
-                (status, Json(ApiResponse { body, timelines })).into_response()
+                let stopped = body.error == STOPPED;
+                let mut response = (status, Json(ApiResponse { body, timelines })).into_response();
+                if stopped {
+                    response.extensions_mut().insert(server_relay::Stopped);
+                }
+                response
             }
             Failure::Mismatch(body) => {
                 (StatusCode::CONFLICT, Json(ApiResponse { body, timelines })).into_response()
@@ -278,6 +292,7 @@ struct ShownMarker {
 
 async fn commit(
     State(app): State<Shared>,
+    Extension(term): Current,
     form: Result<Multipart, MultipartRejection>,
 ) -> Response {
     let result = async {
@@ -289,7 +304,7 @@ async fn commit(
         let mut request = Commit::read(form, &app.heap_limits).await?;
         if !request.marker.edges.is_empty() {
             let (reply, received) = oneshot::channel();
-            app.queue
+            term.queue()?
                 .send(Message::InspectCommit { request, reply })
                 .await
                 .map_err(|_| stopped())?;
@@ -305,7 +320,7 @@ async fn commit(
         let (reply, result) = oneshot::channel();
         let queued = tracing::enabled!(tracing::Level::DEBUG)
             .then(|| (request.flow.clone(), request.viewpoint.decimal()));
-        app.queue
+        term.queue()?
             .send(Message::Commit(QueuedCommit {
                 request,
                 reply,
@@ -323,10 +338,11 @@ async fn commit(
     app.respond(StatusCode::CREATED, result)
 }
 
+const STOPPED: &str = "stopped";
 fn stopped() -> Failure {
     Failure::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        "stopped",
+        STOPPED,
         "publication stopped; the outcome may be unknown",
     )
 }
@@ -418,15 +434,19 @@ impl Message {
         }
     }
 }
-/// The Basin's pipeline, backups, and archive.
+/// The Basin's pipeline, backups, and archive, while this server leads.
 struct Worker {
+    /// Set once another server is known to lead, before anything is answered so.
+    lost: watch::Sender<Option<basinsync::follower::Lost>>,
+    /// Gets each published event, if the server may have followers.
+    updates: broadcast::Sender<server_role::Update>,
     maintenance: mpsc::Sender<Message>,
-    bucket: Box<Bucket>,
+    bucket: Site,
     state: timeline::State,
     settings: Settings,
 }
 
-/// What the Basin works with.
+/// What a leader works with.
 #[derive(Clone)]
 struct Settings {
     cleanup: server_pipeline::CleanupConfig,
@@ -447,6 +467,7 @@ struct FlowQuery {
 
 async fn epilogue_status(
     State(app): State<Shared>,
+    Extension(term): Current,
     query: Result<Query<FlowQuery>, QueryRejection>,
 ) -> Response {
     let result = async {
@@ -456,7 +477,7 @@ async fn epilogue_status(
         basinsync::epilogue::check_flow_key(&flow, &Viewpoint::first()).map_err(Failure::bad)?;
         tracing::Span::current().record("flow", &flow);
         let (reply, result) = oneshot::channel();
-        app.queue
+        term.queue()?
             .send(Message::Status {
                 flow,
                 reply,
@@ -470,7 +491,11 @@ async fn epilogue_status(
     app.respond(StatusCode::OK, result)
 }
 
-async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -> Response {
+async fn heap_reserve(
+    State(app): State<Shared>,
+    Extension(term): Current,
+    body: axum::extract::Request,
+) -> Response {
     let result = async {
         let admission = obs::measured(
             "admission",
@@ -491,7 +516,7 @@ async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -
             .any(|n| !n.node.edges.is_empty())
         {
             let (reply, inspected) = oneshot::channel();
-            app.queue
+            term.queue()?
                 .send(Message::InspectHeap { request, reply })
                 .await
                 .map_err(|_| stopped())?;
@@ -510,7 +535,7 @@ async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -
             tracing::Span::current().record("viewpoint", viewpoint.decimal());
         }
         let (reply, result) = oneshot::channel();
-        app.queue
+        term.queue()?
             .send(Message::Reserve(QueuedReservation {
                 request,
                 admission,
@@ -595,7 +620,11 @@ fn router(app: Shared) -> Router {
                 "method_not_allowed",
                 "method not allowed",
             ))
-        });
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            server_relay::relay,
+        ));
     Router::new()
         .nest("/api/v0", api)
         .route(
@@ -610,6 +639,7 @@ fn router(app: Shared) -> Router {
                 )
             }),
         )
+        .route("/health", get(server_relay::health))
         .layer(axum::middleware::from_fn(obs::http))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(app)
@@ -632,6 +662,8 @@ struct Running {
     basin_stop: watch::Sender<bool>,
     /// Says that the Basin failed.
     failure: watch::Receiver<bool>,
+    followers: Option<tokio::task::JoinHandle<()>>,
+    followers_stop: watch::Sender<bool>,
 }
 
 impl Running {
@@ -641,18 +673,33 @@ impl Running {
     /// Take no more requests, and finish those taken.
     async fn drain(self) -> Result<()> {
         self.app.admission.close();
+        if let Some(held) = &self.app.held {
+            held.close();
+        }
         self.app.rsocket.drain().await;
         self.basin_stop.send_replace(true);
-        self.basin.await.context("Basin supervisor panicked")?
+        let basin = self.basin.await.context("Basin supervisor panicked")?;
+        self.followers_stop.send_replace(true);
+        if let Some(followers) = self.followers {
+            followers.await.context("follower listener panicked")?;
+        }
+        basin
     }
 }
 
-/// Recover the Basin, and take requests.
-async fn start(bucket: Box<Bucket>, plan: Plan) -> Result<Running> {
+/// Recover the Basin, and let this server lead, or follow whoever does.
+async fn start(
+    bucket: Box<Bucket>,
+    peers: Option<(&server_role::Presence, server_role::Peers)>,
+    plan: Plan,
+) -> Result<Running> {
+    let (presence, peers) = peers.unzip();
+    let mut site = Site::new(&bucket);
+    site.identity = presence.map(server_role::Presence::identity);
     let state = obs::measured(
         "recovery",
         "basin",
-        timeline::recover_with(&bucket, plan.recovery),
+        timeline::recover_with(&site, plan.recovery),
     )
     .await
     .context("recover Basin Timeline")?;
@@ -660,33 +707,44 @@ async fn start(bucket: Box<Bucket>, plan: Plan) -> Result<Running> {
     timeline::key(&next)?;
     tracing::info!(next_milestone = %next, "Basin recovered");
     let capacity = (plan.settings.batch_max * PIPELINE_BATCHES).max(32);
-    let (queue, receiver) = mpsc::channel(capacity);
-    let (publishing, published) = watch::channel(state.prefix());
+    let station = server_role::Station::new(site, plan.settings, &state, peers);
+    let route = station.route();
+    let published = station.published();
+    let rsocket =
+        server_rsocket::Listener::new(published.clone(), route.clone(), plan.origins, capacity);
+    let endpoint = rsocket.endpoint.clone();
     let app = Arc::new(App {
-        rsocket: Arc::new(server_rsocket::Listener::new(
-            queue.clone(),
-            published.clone(),
-            plan.origins,
-            capacity,
-        )),
-        queue: queue.clone(),
+        route,
+        rsocket: Arc::new(rsocket),
+        held: presence.map(|_| Arc::new(Semaphore::new(capacity))),
+        report: station.report(),
         admission: Arc::new(Semaphore::new(capacity)),
         published,
-        bucket: bucket.clone(),
+        bucket,
         heap_limits: plan.heap_limits,
         heap_heads: Arc::new(Semaphore::new(8)),
         metrics: plan.metrics,
     });
-    let worker = Worker {
-        maintenance: queue,
-        bucket,
-        state,
-        settings: plan.settings,
-    };
+    let router = router(app.clone());
+    let (followers_stop, leaving) = watch::channel(false);
+    let followers = presence.map(|presence| {
+        let clerk = server_relay::Clerk {
+            router: router.clone(),
+            admission: app.admission.clone(),
+            endpoint,
+        };
+        let listener = presence.endpoint.clone();
+        tokio::spawn(server_role::receive(
+            listener,
+            station.post(),
+            clerk,
+            leaving,
+        ))
+    });
     let (basin_stop, basin_stopped) = watch::channel(false);
     let (failing, failure) = watch::channel(false);
     let basin = tokio::spawn(async move {
-        let job = tokio::spawn(worker.run(receiver, publishing, basin_stopped));
+        let job = tokio::spawn(station.run(state, basin_stopped));
         let result = job.await.context("Basin panicked").and_then(|r| r);
         if let Err(error) = &result {
             tracing::error!(error = format!("{error:#}"), "Basin stopped");
@@ -695,18 +753,20 @@ async fn start(bucket: Box<Bucket>, plan: Plan) -> Result<Running> {
         result
     });
     Ok(Running {
-        router: router(app.clone()),
         app,
+        router,
         basin,
         basin_stop,
         failure,
+        followers,
+        followers_stop,
     })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let metrics = obs::init()?;
-    // This need not finish before the server starts.
+    // Neither this nor the next sweep need finish before the server starts.
     tokio::task::spawn_blocking(basinsync::scratch::sweep);
     s3::set_retries(0);
     basinsync::object_read::set_read_retry_limit(
@@ -732,6 +792,14 @@ async fn main() -> Result<()> {
     let bucket = Bucket::new(&required("S3_BUCKET")?, region, credentials)?
         .with_path_style()
         .with_request_timeout(Duration::from_secs(10))?;
+    tokio::spawn({
+        let bucket = bucket.clone();
+        async move { basinsync::follower::sweep(&bucket).await }
+    });
+    let presence = match server_role::Listen::from_env()? {
+        Some(listen) => Some(server_role::Presence::start(listen, &bucket).await?),
+        None => None,
+    };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_timeout = Duration::from_millis(
         env::var("BASINSYNC_SHUTDOWN_TIMEOUT_MS")
@@ -825,6 +893,10 @@ async fn main() -> Result<()> {
         settings.archive.target_bytes > 0,
         "BulkOrder byte target must be positive"
     );
+    let peers = match &presence {
+        Some(presence) => Some(server_role::Peers::from_env(presence)?),
+        None => None,
+    };
     let origins = env::var("BASINSYNC_WEBSOCKET_ORIGINS").unwrap_or_default();
     let origins = origins.split(',').map(|origin| origin.trim().to_owned());
     let plan = Plan {
@@ -834,7 +906,7 @@ async fn main() -> Result<()> {
         origins: origins.filter(|origin| !origin.is_empty()).collect(),
         metrics,
     };
-    let running = start(bucket, plan).await?;
+    let running = start(bucket, presence.as_ref().zip(peers), plan).await?;
     let telemetry_upkeep = tokio::spawn(obs::upkeep(
         running.app.metrics.clone(),
         shutdown_rx.clone(),
@@ -865,7 +937,7 @@ async fn main() -> Result<()> {
         false => shutdown_timeout,
     };
     shutdown_tx.send_replace(true);
-    tokio::time::timeout(timeout, async {
+    let drained = tokio::time::timeout(timeout, async {
         let worker = running.drain().await;
         let served = match served {
             Some(result) => result,
@@ -879,7 +951,11 @@ async fn main() -> Result<()> {
     })
     .await
     .context("shutdown drain timed out; in-flight outcomes require recovery")
-    .and_then(|drained| drained)
+    .and_then(|drained| drained);
+    if let Some(presence) = presence {
+        let _ = tokio::time::timeout(Duration::from_secs(5), presence.stop()).await;
+    }
+    drained
 }
 
 #[cfg(test)]

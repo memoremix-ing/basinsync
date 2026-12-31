@@ -35,6 +35,16 @@ fn invalid_sender(bucket: &Bucket) -> watch::Sender<Option<String>> {
 pub fn invalid_entries(bucket: &Bucket) -> watch::Receiver<Option<String>> {
     invalid_sender(bucket).subscribe()
 }
+/// A zero-byte object where an entry was expected.
+#[derive(Debug)]
+pub struct InvalidEntry(String);
+impl std::fmt::Display for InvalidEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "zero-byte invalid entry at {}", self.0)
+    }
+}
+impl std::error::Error for InvalidEntry {}
+
 /// Record a zero-byte object found where an entry was expected. Servers do not
 /// interpret these, so the commit worker stops as after a lost race.
 pub fn invalid_entry(bucket: &Bucket, key: &str) -> anyhow::Error {
@@ -46,7 +56,7 @@ pub fn invalid_entry(bucket: &Bucket, key: &str) -> anyhow::Error {
         }
         first
     });
-    anyhow::anyhow!("zero-byte invalid entry at {key}")
+    InvalidEntry(key.into()).into()
 }
 /// Check a short sequence object: zero bytes is an invalid entry, and anything
 /// else below the EnvBuf floor must be a tombstone.

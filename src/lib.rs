@@ -13,6 +13,7 @@ mod fake_s3;
 mod feeds;
 pub mod flexbuffer;
 pub mod flow_orders;
+pub mod follower;
 pub mod heap;
 pub mod json0;
 pub mod lexidecimal;

@@ -11,6 +11,16 @@ pub fn set_read_retry_limit(limit: u32) {
     READ_RETRY_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A read failed on its last attempt, though a later one may succeed.
+#[derive(Debug)]
+pub struct Unreachable(String);
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the bucket cannot be read: {}", self.0)
+    }
+}
+impl std::error::Error for Unreachable {}
+
 fn transient(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
 }
@@ -32,7 +42,7 @@ where
             Err(error) => error.to_string(),
         };
         if attempt >= limit {
-            bail!("the bucket cannot be read: {failure}");
+            return Err(Unreachable(failure).into());
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(std::time::Duration::from_secs(5));
@@ -115,6 +125,36 @@ pub fn if_present(bucket: &Bucket) -> Result<Bucket> {
     let mut headers = bucket.extra_headers().clone();
     headers.insert(header::IF_MATCH, HeaderValue::from_static("*"));
     Ok(bucket.with_extra_headers(headers)?)
+}
+
+/// Whether an object is there, asked again and again. `seen` is when it was last modified,
+/// once known. If it hasn't been since, the answer is a 304, which some providers don't
+/// charge for.
+pub async fn remains(bucket: &Bucket, key: &str, seen: &mut Option<String>) -> Result<bool> {
+    let mut bucket = if_present(bucket)?;
+    if let Some(seen) = &seen {
+        let mut headers = bucket.extra_headers().clone();
+        headers.insert(header::IF_MODIFIED_SINCE, HeaderValue::from_str(seen)?);
+        bucket = bucket.with_extra_headers(headers)?;
+    }
+    let (head, status) = bucket.head_retrying(key).await?;
+    match status {
+        200 => *seen = head.last_modified,
+        304 => {}
+        404 | 412 => *seen = None,
+        _ => bail!("object existence HEAD returned HTTP {status}"),
+    }
+    Ok(matches!(status, 200 | 304))
+}
+
+/// Delete an object, if it is there.
+pub async fn delete(bucket: &Bucket, key: &str) -> Result<()> {
+    let status = bucket.delete_object(key).await?.status_code();
+    ensure!(
+        matches!(status, 200..=299 | 404),
+        "DELETE returned HTTP {status}"
+    );
+    Ok(())
 }
 
 pub async fn exists(bucket: &Bucket, key: &str) -> Result<bool> {

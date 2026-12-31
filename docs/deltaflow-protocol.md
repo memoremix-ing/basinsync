@@ -115,7 +115,9 @@ ones are fragmented, and its credit is the server's admission limit: grant only
 what admission can hold. Separate channels are independent. However much credit is
 out, hold at most about 512 MiB of all clients' requests: past that, stop reading
 from connections. A client that leaves replies untaken still has its requests
-decided, so that they do not keep that room.
+decided, so that they do not keep that room. A reply to a request that names many
+*Flows*[~][flow] is long too, so hold at most about 128 MiB of untaken ones: past that, end with
+an `APPLICATION_ERROR` any channel that leaves more than one.
 
 Browsers don't apply CORS to WebSockets, so refuse with 403 every upgrade whose `Origin`
 `BASINSYNC_WEBSOCKET_ORIGINS`, comma-separated, does not list. The default lists none. A client

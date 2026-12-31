@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use basinsync::{
     deltaflow::{Append, Position, encode},
     envbuf, epilogue, event,
+    follower::Site,
     recovery::{Config, Mode},
     timeline,
 };
@@ -13,13 +14,15 @@ use basinsync_rsocket::{
     websocket,
 };
 use fake_s3::Fake;
-use s3::Bucket;
 use std::{
     collections::BTreeMap,
     process::{Child, Command, ExitStatus, Stdio},
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{sleep, timeout},
+};
 
 #[path = "../src/fake_s3.rs"]
 mod fake_s3;
@@ -92,6 +95,16 @@ impl Server {
         ensure!(reply.error.is_none(), "{:?}", reply.error);
         Ok((sender, receiver))
     }
+    /// The status and text of a page.
+    async fn get(&self, path: &str) -> Result<(u16, String)> {
+        let mut stream = tokio::net::TcpStream::connect(&self.address).await?;
+        let request = format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        timeout(PATIENCE, stream.read_to_string(&mut response)).await??;
+        let status = response.split(' ').nth(1).context("no status")?.parse()?;
+        Ok((status, response))
+    }
     /// Ask it to stop, as a supervisor would.
     async fn terminate(mut self) -> Result<ExitStatus> {
         let pid = self.process.id().to_string();
@@ -114,7 +127,7 @@ impl Server {
 }
 
 /// Create `flow`, as another server would.
-async fn seed(bucket: &Bucket) -> Result<()> {
+async fn seed(site: &Site) -> Result<()> {
     let state = timeline::State::default();
     let prefix = state.prefix();
     let marker = event::Marker {
@@ -129,7 +142,7 @@ async fn seed(bucket: &Bucket) -> Result<()> {
     let prepared = state.into_stager().prepare(vec![event::FlowCommand {
         markers: BTreeMap::from([("flow".into(), marker)]),
     }])?;
-    prepared.publish(bucket, &prefix).await?;
+    prepared.publish(site, &prefix).await?;
     Ok(())
 }
 
@@ -140,8 +153,8 @@ fn the_binary_stops_with_clients_connected() -> Result<()> {
     let (fake, gates) = Fake::start(&runtime, &[], &["stops"]);
     let name = &gates["stops"].0;
     runtime.block_on(async {
-        let bucket = fake.bucket(name);
-        seed(&bucket).await?;
+        let site = Site::new(&fake.bucket(name));
+        seed(&site).await?;
 
         let backing_up = [("BASINSYNC_BACKUP_ON_SHUTDOWN", "true")];
         let server = Server::start(&fake, name, &backing_up).await?;
@@ -159,9 +172,9 @@ fn the_binary_stops_with_clients_connected() -> Result<()> {
         drop(server);
 
         // The first server backed its event up when it stopped; the second left a tail.
-        let backup = epilogue::latest_checkpoint(&bucket).await?;
+        let backup = epilogue::latest_checkpoint(&site).await?;
         let covered = backup.context("no backup")?.milestone;
-        let expected = timeline::recover(&bucket).await?;
+        let expected = timeline::recover(&site).await?;
         assert!(covered >= 2u8.into() && covered < expected.milestone);
         let latest = expected.flow("flow")?.context("no Flow")?;
         assert_eq!(latest.at.milestone, 2u8.into());
@@ -175,9 +188,76 @@ fn the_binary_stops_with_clients_connected() -> Result<()> {
                 mode,
                 ..Config::default()
             };
-            let recovered = timeline::recover_with(&bucket, config).await?;
+            let recovered = timeline::recover_with(&site, config).await?;
             assert_eq!(recovered.prefix(), expected.prefix(), "{mode:?}");
         }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    runtime.shutdown_background();
+    Ok(())
+}
+
+/// Two binaries given endpoints serve as one, and leave no trace of their
+/// endpoints once they stop.
+#[test]
+fn binaries_follow_and_succeed_each_other() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (fake, gates) = Fake::start(&runtime, &[], &["pair"]);
+    let name = &gates["pair"].0;
+    runtime.block_on(async {
+        seed(&Site::new(&fake.bucket(name))).await?;
+        let endpoints = || {
+            let store = fake.store();
+            let keys = store.objects.keys();
+            keys.filter(|key| key.starts_with("kernelspace/endpoints/"))
+                .count()
+        };
+        // Succession must not need the timeout.
+        let environment = [
+            ("BASINSYNC_IROH_LISTEN", "127.0.0.1:0"),
+            ("BASINSYNC_LEADER_TIMEOUT_MS", "600000"),
+        ];
+        let one = Server::start(&fake, name, &environment).await?;
+        one.append(Position::default(), "first").await?;
+        let two = Server::start(&fake, name, &environment).await?;
+        let at = |milestone: u8, update: &str| Position {
+            milestone: milestone.into(),
+            update: update.into(),
+        };
+        two.append(at(1, "first"), "second").await?;
+        let leading = |metrics: &str| {
+            let line = "\nbasinsync_leading ";
+            let value = metrics
+                .split(line)
+                .nth(1)
+                .and_then(|rest| rest.chars().next());
+            value.context("no role")
+        };
+        for (server, leads) in [(&one, '1'), (&two, '0')] {
+            assert_eq!(leading(&server.get("/metrics").await?.1)?, leads);
+            assert_eq!(server.get("/health").await?.0, 200);
+        }
+        assert_eq!(endpoints(), 2);
+        assert!(one.terminate().await?.success());
+        assert_eq!(endpoints(), 1);
+        two.append(at(2, "second"), "third").await?;
+        let status = two.get("/api/v0/epilogue/status?flow=flow").await?;
+        assert_eq!(status.0, 200);
+        assert!(two.terminate().await?.success());
+        assert_eq!(endpoints(), 0);
+
+        // One that is killed can't delete its own, so the next beside it does.
+        drop(Server::start(&fake, name, &environment).await?);
+        assert_eq!(endpoints(), 1);
+        let next = Server::start(&fake, name, &environment).await?;
+        timeout(PATIENCE, async {
+            while endpoints() != 1 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert!(next.terminate().await?.success());
+        assert_eq!(endpoints(), 0);
         Ok::<_, anyhow::Error>(())
     })?;
     runtime.shutdown_background();

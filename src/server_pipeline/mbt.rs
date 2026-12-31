@@ -467,7 +467,7 @@ impl PipelineDriver {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let bucket = server.bucket.clone();
+        let bucket = Site::new(&server.bucket);
         let config = basinsync::recovery::Config {
             mode: basinsync::recovery::Mode::Sequential,
             ..Default::default()
@@ -489,7 +489,9 @@ impl PipelineDriver {
         let (queue, receiver) = mpsc::channel(32);
         let worker = Worker {
             maintenance: queue.clone(),
-            bucket: Box::new(server.bucket.clone()),
+            lost: watch::Sender::new(None),
+            updates: broadcast::Sender::new(1),
+            bucket: Site::new(&server.bucket),
             state,
             settings: Settings {
                 cleanup: CleanupConfig {
