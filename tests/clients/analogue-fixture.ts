@@ -1,6 +1,6 @@
 import {checkRows} from "./rows";
 import assert from "node:assert/strict";
-import {mkdirSync,mkdtempSync,openSync,closeSync,readFileSync} from "node:fs";
+import {existsSync,mkdirSync,mkdtempSync,openSync,closeSync,readFileSync} from "node:fs";
 import {createServer} from "node:net";
 import {resolve} from "node:path";
 import {spawn} from "bun";
@@ -8,14 +8,12 @@ import {S3Client,CreateBucketCommand,ListBucketsCommand,PutObjectCommand,HeadObj
 import {s3Fixture} from "./s3-fixture";
 import {key} from "./timeline";
 import {all,wrap} from "./envbuf";
-import {editsAt,coordinateLength,trimMargins,entryDigest,type WalEdit} from "./events";
-import {ingestWal} from "./wal";
+import {entryDigest} from "./events";
 import {encode as lex} from "./lexidecimal";
 import {encode as flexEncode} from "./flexbuffer";
 import {commit,parseResponse,sha384,type CommitResponse} from "./client";
 import {fromKey as orderFromKey} from "./bulkorder";
 import {committedKeys} from "./listing";
-import {append as crcAppend,hex as crcHex} from "./crc32c";
 import { objectKeys } from "./object-keys";
 
 /** Fail clearly when an awaited server action never happens (e.g. a feature is missing). */
@@ -55,25 +53,22 @@ export async function fixture(label="analogue"){
     if(input){await process.stdin!.write(input);process.stdin!.end();}
     const [bytes,error,code]=await Promise.all([new Response(process.stdout).arrayBuffer(),new Response(process.stderr).text(),process.exited]);assert.equal(code,0,error);return new Uint8Array(bytes);
   }
-  async function recover(Bucket:string,mode:string,s3Endpoint=endpoint,release=false,extra:Record<string,string>={}){return JSON.parse(new TextDecoder().decode(await binary(mode==="default"?["--recover"]:["--recover",mode],{S3_BUCKET:Bucket,S3_ENDPOINT:s3Endpoint,...extra},undefined,release))) as {kernel_sha384:string|null;crc32c:string;coordinate:string;elapsed_ms:number;milestone:string;sha384:string;flows:Record<string,string>;stats:{cache_evictions:number;peak_disk_bytes:number;descending_gets:number;cache_hits:number;cache_bypasses:number;cache_misses:number;coordinate_range_gets:number;peak_bulk_downloads:number;peak_bulk_reserved_bytes:number;rejected_orders:number;bulk_gets:number;manifest_gets:number;peak_manifest_reads:number}};}
+  async function recover(Bucket:string,mode:string,s3Endpoint=endpoint,release=false,extra:Record<string,string>={},images?:string){return JSON.parse(new TextDecoder().decode(await binary(mode==="default"?["--recover"]:["--recover",mode,...(images?[images]:[])],{S3_BUCKET:Bucket,S3_ENDPOINT:s3Endpoint,...extra},undefined,release))) as {turso_version:string;crc32c:string;coordinate:string;elapsed_ms:number;milestone:string;state:Record<string,string>;flows:Record<string,string>;stats:{cache_evictions:number;peak_disk_bytes:number;descending_gets:number;cache_hits:number;cache_bypasses:number;cache_misses:number;coordinate_range_gets:number;peak_bulk_downloads:number;peak_bulk_reserved_bytes:number;rejected_orders:number;bulk_gets:number;manifest_gets:number;peak_manifest_reads:number}};}
   async function generate(count:number,size:number){const bytes=await binary(["--generate",String(count),String(size)]);const frames=all(bytes).filter(frame=>frame.format===4);return frames.map((frame,i)=>bytes.slice(frame.start,frames[i+1]?.start??bytes.length));}
   /** Buckets with events that no server wrote. */
   const wrote:string[]=[];
   async function seed(Bucket:string,events:Uint8Array[],lowest=1){wrote.push(Bucket);let next=0;await Promise.all(Array.from({length:4},async()=>{while(next<events.length){const n=next++;await s3.send(new PutObjectCommand({Bucket,Key:key(BigInt(n+lowest)),Body:events[n],IfNoneMatch:"*"}));}}));}
-  // A fixed-prefix test fixture: no live backup producer may occupy the seeded suffix.
+  // A fixed-prefix test fixture: no live backup producer may occupy the seeded suffix, so recovery of the prefix gives the images.
   async function checkpoint(Bucket:string,events:Uint8Array[]){
-    const images:Record<string,Uint8Array>={};let coordinate=0,crc32c=0;
-    for(const event of events){
-      for(const [id,raw] of Object.entries(editsAt(event).turso)){const edit=raw as WalEdit;images[id]=ingestWal(images[id]??edit.logical.base!,edit.physical.segments);}
-      coordinate+=coordinateLength(event);crc32c=crcAppend(crc32c,trimMargins(event));
-    }
+    const directory=mkdtempSync(`${artifacts}/images-`),recovered=await recover(Bucket,"sequential",endpoint,false,{},directory);
+    assert.equal(recovered.milestone,String(events.length));
     const databases:Record<string,{id:string;revision:string;length:number;sha384:string}>={};
-    for(const [name,image] of Object.entries(images)){
-      const token=crypto.getRandomValues(new Uint8Array(16)),node={id:`n-${lex(-1n)}/v.${lex(0n)}/t.${lex(16n)}/d_${sha384(token)}/b.${lex(BigInt(image.length))}`,revision:crypto.randomUUID(),length:image.length,sha384:sha384(image)};databases[name]=node;
+    for(const name of ["default.turso","kernel.turso"].filter(name=>existsSync(`${directory}/${name}`))){
+      const image=new Uint8Array(readFileSync(`${directory}/${name}`)),token=crypto.getRandomValues(new Uint8Array(16)),node={id:`n-${lex(-1n)}/v.${lex(0n)}/t.${lex(16n)}/d_${sha384(token)}/b.${lex(BigInt(image.length))}`,revision:crypto.randomUUID(),length:image.length,sha384:sha384(image)};databases[name]=node;
       await s3.send(new PutObjectCommand({Bucket,Key:`${objectKeys.kernelHeap}young/${node.id}/${node.revision}`,Body:image,Metadata:{sha384:node.sha384}}));
     }
     assert.deepEqual(Object.keys(databases).sort(),["default.turso","kernel.turso"]);
-    const graph={version:editsAt(events.at(-1)!).turso["default.turso"].version,milestone:String(events.length),coordinate:String(coordinate),crc32c:crcHex(crc32c),parent:entryDigest(events.at(-1)!),databases};
+    const graph={version:recovered.turso_version,milestone:recovered.milestone,coordinate:recovered.coordinate,crc32c:recovered.crc32c,parent:entryDigest(events.at(-1)!),databases};
     const blob=new Uint8Array(flexEncode(graph)),Key=`${objectKeys.basinEpilogue}${lex(~1n)}`;
     await s3.send(new PutObjectCommand({Bucket,Key,Body:wrap(blob,0),Metadata:{milestone:graph.milestone,coordinate:graph.coordinate,crc32c:graph.crc32c,"event-sha384":graph.parent,sha384:sha384(blob),"turso-version":graph.version}}));
     return s3.send(new HeadObjectCommand({Bucket,Key}));

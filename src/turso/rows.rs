@@ -1,5 +1,5 @@
 //! What is in the Basin's tables as rows that any engine can take.
-use super::{LogicalFrames, Rows, State};
+use super::{Rows, writer::Writer};
 use crate::rows::{Change, Changes, Collection, Field, Index, Key, Row, Schemas, Summary, Value};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -379,35 +379,60 @@ pub(crate) fn summarize(
     }
     Ok(summary)
 }
-/// What a transaction changed: what `before` and `after` have for each key that it touched.
+/// What a transaction changed: what `before` and `after` have for each key that it logged in `frame`.
 pub(crate) fn between(
     database: &str,
-    logical: &LogicalFrames,
+    frame: &[u8],
     before: &Rows,
     after: &Rows,
 ) -> Result<Changes> {
     let mut changes = Changes::default();
-    for frame in &logical.frames {
-        for (name, key) in touched(database, &frame.0)? {
-            let Some(table) = tables(database).find(|table| table.name == name) else {
-                ensure!(
-                    name == "basin",
-                    "a change of {name}, which has no collection"
-                );
-                continue;
-            };
-            let at = (table.collection.id, key);
-            let change = (table.get(before, &at.1)?, table.get(after, &at.1)?);
-            if change.0 != change.1 {
-                changes.rows.insert(at, change);
-            }
+    for (name, key) in touched(database, frame)? {
+        let Some(table) = tables(database).find(|table| table.name == name) else {
+            ensure!(
+                name == "basin",
+                "a change of {name}, which has no collection"
+            );
+            continue;
+        };
+        let at = (table.collection.id, key);
+        let change = (table.get(before, &at.1)?, table.get(after, &at.1)?);
+        if change.0 != change.1 {
+            changes.rows.insert(at, change);
         }
     }
     Ok(changes)
 }
-/// Make the changes of a database to its rows.
-fn replay(changes: &Changes, database: &str, conn: &Arc<Connection>) -> Result<()> {
-    let rows = Rows::of(conn.clone());
+/// Check that `changes` are of these databases alone, and have the schemas of those that are new.
+pub(crate) fn validate(changes: &Changes, databases: &[&mut Writer]) -> Result<()> {
+    let new = databases.iter().filter(|database| database.is_new());
+    let schema: BTreeMap<_, _> = new
+        .flat_map(|database| schemas(database.name()))
+        .map(|(id, it)| (id, (None, Some(it))))
+        .collect();
+    ensure!(
+        changes.schema == schema,
+        "schemas other than those this server has"
+    );
+    let known: BTreeSet<_> = (databases.iter())
+        .flat_map(|database| tables(database.name()))
+        .map(|table| table.collection.id)
+        .collect();
+    ensure!(
+        changes.rows.keys().all(|(id, _)| known.contains(id)),
+        "rows of a database that the event doesn't change"
+    );
+    Ok(())
+}
+/// Delete every row of a database.
+pub(super) fn clear(database: &str, rows: &Rows) -> Result<()> {
+    for table in tables(database) {
+        rows.each(&format!("DELETE FROM {}", table.name), [], |_| Ok(true))?;
+    }
+    Ok(())
+}
+/// Make the changes of a database to its rows, each of which has to be what it was.
+pub(super) fn replay(changes: &Changes, database: &str, rows: &Rows) -> Result<()> {
     // First all that goes, so that nothing unique is there twice in between.
     let change = |table: &'static Table| {
         let id = table.collection.id;
@@ -416,7 +441,7 @@ fn replay(changes: &Changes, database: &str, conn: &Arc<Connection>) -> Result<(
     };
     for (table, key, (old, _)) in tables(database).flat_map(change) {
         ensure!(
-            table.get(&rows, key)? == *old,
+            table.get(rows, key)? == *old,
             "{} has another row than was there",
             table.name
         );
@@ -438,59 +463,6 @@ fn replay(changes: &Changes, database: &str, conn: &Arc<Connection>) -> Result<(
     }
     Ok(())
 }
-/// A database that an event changes.
-pub(crate) struct Replayed<'a> {
-    pub name: &'a str,
-    /// What it was, or for its first edit what that starts from.
-    pub before: Option<&'a State>,
-    pub logical: &'a LogicalFrames,
-    pub after: &'a State,
-}
-/// Check that rows say all that pages changed in the databases.
-pub(crate) fn verify(changes: &Changes, databases: &[Replayed], after: &Summary) -> Result<()> {
-    let mut made = Changes::default();
-    for it in databases {
-        let before = it.before.context("no database to change")?.connection();
-        let now = it.after.connection();
-        made.then(match it.logical.base {
-            Some(_) => all(it.name, now)?,
-            None => {
-                let [before, now] = [before, now].map(|conn| Rows::of(conn.clone()));
-                between(it.name, it.logical, &before, &now)?
-            }
-        })?;
-    }
-    ensure!(made == *changes, "rows that aren't what the pages change");
-    if cfg!(test) {
-        replays(changes, databases, after)?;
-    }
-    Ok(())
-}
-/// Rows alone have to make what pages do. That reads every row, which takes long.
-fn replays(changes: &Changes, databases: &[Replayed], after: &Summary) -> Result<()> {
-    let [mut pages, mut rows] = [Summary::default(), Summary::default()];
-    for it in databases {
-        pages = summarize(pages, it.name, it.after.connection())?;
-        let before = it.before.context("no database to change")?;
-        let (alone, store) = before.branch(None)?;
-        alone.conn.execute("BEGIN CONCURRENT")?;
-        if it.logical.base.is_some() {
-            for table in tables(it.name) {
-                alone.conn.execute(format!("DELETE FROM {}", table.name))?;
-            }
-        }
-        replay(changes, it.name, &alone.conn)?;
-        alone.conn.execute("COMMIT")?;
-        rows = summarize(rows, it.name, alone.settle(&store)?.connection())?;
-    }
-    let (pages, rows, after) = (pages.state(), rows.state(), after.state());
-    assert_eq!(pages, rows, "rows make something else than pages");
-    for (group, digest) in pages {
-        assert_eq!(after[&group], digest, "the digest of {group}");
-    }
-    Ok(())
-}
-
 // Turso's logical frames, as far as they say which rows a transaction touched.
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -661,7 +633,7 @@ mod tests {
             (AUTH, crate::auth::SCHEMA),
         ];
         for (database, schema) in databases {
-            let state = State::genesis_schema(database, schema)?;
+            let state = super::super::State::genesis_schema(database, schema)?;
             let rows = Rows::of(state.connection().clone());
             let text = |row: &turso_core::Row, n| Ok(row.get::<String>(n)?);
             let sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso%'";

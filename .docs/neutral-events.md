@@ -1,6 +1,7 @@
 [0003-portable-prior-rows]: <../docs/diy/0zg2/261023-turso-reservoir-vfs/benchmark/0003-portable-prior-rows.md>
 [0003-zset-experiments]: <../docs/diy/0zg2/261023-turso-reservoir-vfs/benchmark/0003-zset-experiments.md>
 [basin]: <../docs/glossary/basin.md>
+[basin-rows]: <../docs/basin-rows.md>
 [dbsp]: <https://arxiv.org/abs/2203.16684>
 [deltaflow-protocol]: <../docs/deltaflow-protocol.md>
 [flow]: <../docs/glossary/flow.md>
@@ -8,14 +9,13 @@
 [pixeltable]: <https://github.com/pixeltable/pixeltable>
 [storage-plan]: <storage-plan.md>
 [turso]: <turso.md>
-[turso-state]: <../docs/turso-state.md>
 
 # Events that any engine can replay
 
-A design note. Nothing here is built.
+A design note. Events *have rows*[~][basin-rows] since; the rest isn't built.
 
-An event has the pages that *Turso*[~][turso] wrote, so only the same engine, at the same
-layout, can replay it. It could have the rows that changed instead: a table, a key, and the
+An event had the pages that *Turso*[~][turso] wrote, so only the same engine, at the same
+layout, could replay it. It could have the rows that changed instead: a table, a key, and the
 row or its absence. A replica would apply those with whichever engine it has.
 
 A spike drove the server's own code over 8,192 *Flows*[~][flow] and 18,590 nodes of made-up data, a
@@ -132,7 +132,7 @@ Before building it:
 - how keys are encoded, so that their bytes sort as they do in the tables. Two task tables
   have Viewpoints as decimal text, which doesn't;
 - which values an edit states, such as revisions and times, that replay must not work out again;
-- what shows that a replica has diverged. The digests of *pages*[~][turso-state] do today, but a file's
+- what shows that a replica has diverged. The digests of pages did, but a file's
   bytes depend on how commits were grouped. It would be a digest of rows, or of edits, and it has
   to come before the pages go;
 - where a BulkOrder's ETag goes. A change of it alone rewrites the whole row, with a manifest of about 17 KB

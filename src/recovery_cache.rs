@@ -109,7 +109,7 @@ impl Ring {
         if bytes.len() > self.limit {
             return Ok(false);
         }
-        let coordinate = crate::event::coordinate(bytes).ok().flatten();
+        let coordinate = crate::event::coordinate(bytes).ok();
         let digest = checksum(&milestone, bytes);
         while self.bytes.saturating_add(bytes.len()) > self.limit {
             self.evict()?;

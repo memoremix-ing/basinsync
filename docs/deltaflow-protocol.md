@@ -258,7 +258,7 @@ the *Basin's*[~][basin] own are gone, so they are planned before they are upload
    `BASINSYNC_BULK_TARGET_BYTES`, or 8,192 events, so that no `manifest` grows large, but
    only between two deltas. So one may pass either by a request, and each ends
    with an *update id*[~][update-id].
-2. Once the event whose `ingestturso` has those rows is *published*[~][publication],
+2. Once the event that has those rows is *published*[~][publication],
    upload them, in any order, with *conditional creation*[~][conditional-write].
    Take their events from disk, not from S3, and stream them from there
    with a `Content-MD5` made while planning, so that neither a backup's size nor a

@@ -15,19 +15,13 @@ use tokio::sync::watch;
 
 /// The markers that an event has for each Flow.
 fn markers(bytes: &[u8]) -> Result<BTreeMap<String, Vec<event::Marker>>> {
-    let commits: Vec<_> = match event::decode_entry(bytes)? {
-        event::Entry::Legacy(command) => vec![command.markers],
-        event::Entry::Wal { commands, .. } => {
-            let commands = commands.into_iter().map(|(_, command)| command);
-            let commits = commands.filter_map(|command| match command {
-                event::Command::Commit(commit) => Some(commit.markers),
-                event::Command::Deltaflow(_) => None,
-            });
-            commits.collect()
-        }
-    };
+    let commands = event::decode_entry(bytes)?.commands.into_iter();
+    let commits = commands.filter_map(|(_, command)| match command {
+        event::Command::Commit(commit) => Some(commit.markers),
+        event::Command::Deltaflow(_) => None,
+    });
     let mut flows = BTreeMap::<String, Vec<_>>::new();
-    for (flow, marker) in commits.into_iter().flatten() {
+    for (flow, marker) in commits.flatten() {
         flows.entry(flow).or_default().push(marker);
     }
     Ok(flows)
@@ -125,10 +119,7 @@ async fn publish_roots(
     snapshot: &Snapshot,
     cache: &mut crate::kernel::roots::Cache,
 ) -> Result<()> {
-    let Some(view) = &snapshot.kernel_view else {
-        return Ok(());
-    };
-    let view = view.clone();
+    let view = snapshot.kernel_view.clone();
     let commits = tokio::task::spawn_blocking(move || crate::kernel::committed(&view)).await??;
     let latest = epilogue::latest_checkpoint(bucket).await?;
     for index in commits {
@@ -191,8 +182,7 @@ impl Cadence {
             return Ok(true);
         }
         // It could fetch these BulkOrders in place of the events that they have.
-        let kernel = snapshot.kernel_view.as_ref();
-        let kernel = kernel.context("no kernel.turso")?.connect()?;
+        let kernel = snapshot.kernel_view.connect()?;
         let orders = kernel::orders::after(&kernel, milestone)?.into_iter();
         let orders = orders.filter(|planned| !planned.etag.is_empty());
         let orders: Vec<_> = orders
@@ -245,13 +235,7 @@ async fn backup_graph(
     let auth = snapshot.auth_view.clone();
     let views = [
         (turso::ID, snapshot.view.clone()),
-        (
-            crate::kernel::ID,
-            snapshot
-                .kernel_view
-                .clone()
-                .context("missing kernel snapshot")?,
-        ),
+        (crate::kernel::ID, snapshot.kernel_view.clone()),
     ];
     let images = tokio::task::spawn_blocking(move || {
         let mut images = std::collections::BTreeMap::new();

@@ -375,21 +375,19 @@ fn sample_userspace(snapshot: &crate::timeline::Snapshot) -> Result<()> {
 fn sample(snapshot: &crate::timeline::Snapshot) -> Result<()> {
     sample_userspace(snapshot)?;
     let space = "kernelspace";
-    if let Some(view) = &snapshot.kernel_view {
-        let kernel = view.connect()?;
-        sample_queue(
-            &kernel,
-            space,
-            "marking",
-            "SELECT count(*),min(prioritized) FROM marking_tasks",
-        )?;
-        sample_queue(
-            &kernel,
-            space,
-            "promotion",
-            "SELECT count(*),min(marked) FROM kernelspace_nodes WHERE promoted='' AND marked>'' AND freed=''",
-        )?;
-    }
+    let kernel = snapshot.kernel_view.connect()?;
+    sample_queue(
+        &kernel,
+        space,
+        "marking",
+        "SELECT count(*),min(prioritized) FROM marking_tasks",
+    )?;
+    sample_queue(
+        &kernel,
+        space,
+        "promotion",
+        "SELECT count(*),min(marked) FROM kernelspace_nodes WHERE promoted='' AND marked>'' AND freed=''",
+    )?;
     gauge!("basinsync_background_sample_timestamp_seconds")
         .set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
     Ok(())

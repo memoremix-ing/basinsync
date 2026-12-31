@@ -88,7 +88,7 @@ The `(promoted, marked)` index queues *promotion*[~][node-promotion] where
 deleting young, then record `promoted`. Require the storage endpoint to
 COPY any object accepted by a single PUT; retry failures without relaying bytes.
 Keep object I/O outside the writer;
-journal mutations through *Timeline*[~][timeline] ingestion frames.
+journal mutations through the *Timeline*[~][timeline].
 
 Once the entire graph is promoted, conditionally create its *PromotionSign*[~][promotion-sign]
 as one empty *margin*[~][margin] at the uncomplemented

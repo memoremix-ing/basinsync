@@ -36,24 +36,12 @@ impl World {
         Ok(())
     }
     pub(super) fn apply(&mut self, prepared: timeline::Prepared) -> Result<()> {
-        let event::Entry::Wal { edit, .. } = event::decode_entry(prepared.bytes())? else {
-            unreachable!()
-        };
-        let base = self
-            .replay
-            .database
-            .as_ref()
-            .map(State::image)
-            .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
-        let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
-        self.snapshot = prepared.snapshot();
+        self.snapshot = Some(prepared.snapshot());
         self.log.push(prepared.bytes().to_vec());
         self.replay
-            .apply_entry(prepared.milestone().clone(), prepared.bytes())?;
-        assert_eq!(self.db().image()?, logical.image()?);
-        Ok(())
+            .apply_entry(prepared.milestone().clone(), prepared.bytes())
     }
-    pub(super) fn db(&self) -> &State {
+    pub(super) fn db(&self) -> &writer::Writer {
         self.replay.database.as_ref().unwrap()
     }
     /// Make a Flow with no marker.

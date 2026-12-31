@@ -1,6 +1,10 @@
 //! Reservoir object namespaces and durable Basin recovery anchors.
 use crate::object_read::Retrying;
-use crate::{event, lexidecimal::Viewpoint, turso};
+use crate::{
+    event,
+    lexidecimal::Viewpoint,
+    turso::{self, writer::Writer},
+};
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderValue};
 use num_bigint::BigUint;
@@ -314,47 +318,43 @@ impl Checkpoint {
             event::digest(blob) == self.sha384,
             "backup checksum mismatch"
         );
-        // Before there were nodes, the marker had the database itself.
-        let (database, kernel_database, auth_database) = if blob.starts_with(b"SQLite format 3\0") {
-            (turso::State::from_image(blob)?, None, None)
-        } else {
-            let graph = crate::kernel::Graph::decode(blob)?;
-            ensure!(
-                graph.milestone == self.milestone.to_string()
-                    && graph.coordinate == self.coordinate.to_string()
-                    && graph.crc32c == crate::checksum::format(self.crc32c)
-                    && graph.parent == self.digest,
-                "backup graph prefix mismatch"
-            );
-            let restore = |id| crate::kernel::restore(bucket, id, &graph.databases[id]);
-            let auth = async {
-                match graph.databases.get(crate::auth::ID) {
-                    Some(_) => restore(crate::auth::ID).await.map(Some),
-                    None => Ok(None),
-                }
-            };
-            let (primary, kernel, auth) =
-                tokio::try_join!(restore(turso::ID), restore(crate::kernel::ID), auth)?;
-            ensure!(
-                kernel.milestone()? == self.milestone.to_string(),
-                "kernel backup Milestone mismatch"
-            );
-            (primary, Some(kernel), auth)
+        let graph = crate::kernel::Graph::decode(blob)?;
+        ensure!(
+            graph.milestone == self.milestone.to_string()
+                && graph.coordinate == self.coordinate.to_string()
+                && graph.crc32c == crate::checksum::format(self.crc32c)
+                && graph.parent == self.digest,
+            "backup graph prefix mismatch"
+        );
+        let restore = async |id| {
+            let state = crate::kernel::restore(bucket, id, &graph.databases[id]).await?;
+            Writer::resume(state)
         };
+        let auth = async {
+            match graph.databases.get(crate::auth::ID) {
+                Some(_) => restore(crate::auth::ID).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let (database, kernel_database, auth_database) =
+            tokio::try_join!(restore(turso::ID), restore(crate::kernel::ID), auth)?;
+        ensure!(
+            kernel_database.milestone()? == self.milestone.to_string(),
+            "kernel backup Milestone mismatch"
+        );
         ensure!(
             database.milestone()? == self.milestone.to_string(),
             "backup database Milestone mismatch"
         );
         let auth = match &auth_database {
-            Some(state) => crate::auth::Directory::open(state.connection().clone())?,
+            Some(state) => crate::auth::Directory::open(state.snapshot()?.connect()?)?,
             None => Default::default(),
         };
         ensure!(
             auth.milestone <= self.milestone,
             "auth backup Milestone mismatch"
         );
-        // Its rows aren't counted yet: the events after it may still be from before events had any.
-        Ok(crate::timeline::State {
+        crate::timeline::State {
             auth: auth.into(),
             auth_database,
             milestone: self.milestone.clone(),
@@ -362,9 +362,10 @@ impl Checkpoint {
             crc32c: self.crc32c,
             head: Some(self.digest.clone()),
             database: Some(database),
-            kernel_database,
+            kernel_database: Some(kernel_database),
             ..Default::default()
-        })
+        }
+        .summarized()
     }
 }
 
@@ -582,69 +583,6 @@ mod tests {
         ] {
             assert!(replicate(other.clone()).is_err(), "{other:?}");
         }
-        Ok(())
-    }
-    /// A history from before events had rows can go on after its backup, first without them.
-    #[test]
-    fn backups_take_events_from_before_there_were_rows() -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        let (fake, gates) = crate::fake_s3::Fake::start(&runtime, &[], &["s"]);
-        let bucket = fake.bucket(&gates["s"].0);
-        let command = |viewpoint: &str| event::FlowCommand {
-            markers: [(
-                "f".into(),
-                event::Marker {
-                    leases: None,
-                    covers: "0".into(),
-                    context: Default::default(),
-                    edges: Default::default(),
-                    verified: Default::default(),
-                    viewpoint: viewpoint.into(),
-                    sha384: event::digest(b"a"),
-                    blob: b"a".into(),
-                },
-            )]
-            .into(),
-        };
-        let mut writer = turso::wal::Writer::open(turso::State::genesis()?)?;
-        let mut old = |base: u8, parent: Option<&str>| {
-            let commands = vec![command(&(base + 1).to_string())];
-            let edit = writer.prepare(&base.into(), parent, &commands)?;
-            event::encode_wal(commands, edit)
-        };
-        let first = old(0, None)?;
-        let digest = event::entry_digest(&first)?;
-        let second = old(1, Some(&digest))?;
-
-        let mut state = crate::timeline::State::default();
-        state.apply_entry(1u8.into(), &first)?;
-        let image = state.database.as_ref().unwrap().image()?;
-        let cp = Checkpoint {
-            crc32c: state.crc32c,
-            coordinate: state.coordinate.clone(),
-            viewpoint: Viewpoint::first(),
-            milestone: 1u8.into(),
-            digest,
-            sha384: event::digest(&image),
-            version: turso::VERSION.into(),
-        };
-        let (key, bytes) = (
-            cp.viewpoint.key(BASIN_PREFIX)?,
-            crate::envbuf::wrap(&image)?,
-        );
-        let put = crate::sequence::put_feed(&bucket, &key, &bytes, cp.headers()?);
-        assert_eq!(runtime.block_on(put)?.status_code(), 200);
-
-        let mut loaded = runtime.block_on(cp.load(&bucket))?;
-        loaded.apply_entry(2u8.into(), &second)?;
-        let mut leader = loaded.counted()?.into_stager();
-        let third = leader.prepare(vec![command("3")])?;
-        let mut loaded = runtime.block_on(cp.load(&bucket))?;
-        loaded.apply_entry(2u8.into(), &second)?;
-        loaded.apply_entry(3u8.into(), third.bytes())?;
-        assert_eq!(loaded.prefix(), leader.prefix());
         Ok(())
     }
     #[test]

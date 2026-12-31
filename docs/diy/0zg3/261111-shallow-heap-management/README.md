@@ -5,6 +5,7 @@ prerequisites:
 
 [access-token]: <../../../glossary/access-token.md>
 [basin]: <../../../glossary/basin.md>
+[basin-rows]: <../../../basin-rows.md>
 [commit-marker]: <../../../glossary/commit-marker.md>
 [context]: <../../../glossary/context.md>
 [dag]: <../../../glossary/dag.md>
@@ -19,7 +20,6 @@ prerequisites:
 [retainer]: <../../../glossary/retainer.md>
 [revision]: <../../../glossary/revision.md>
 [timeline]: <../../../glossary/timeline.md>
-[turso]: <../../../glossary/turso.md>
 [userspace]: <../../../glossary/userspace.md>
 [viewpoint]: <../../../glossary/viewpoint.md>
 [young-generation]: <../../../glossary/young-generation.md>
@@ -104,10 +104,10 @@ while retaining valid entries in the same transaction.
 
 Derive ids before queuing work. Never persist *access tokens*[~][access-token],
 including in logs or the *Timeline*[~][timeline]. Persist reservation changes
-through the existing *Turso*[~][turso] frame-ingestion command; a repeated
+as *rows*[~][basin-rows]; a repeated
 reservation that changes nothing publishes no event unless its staging area's `heartbeat`
 is over an hour old. Return actions
-only after ordered publication; recover through captured frames.
+only after ordered publication; recover them by replay.
 
 Test staging and uploading before a *Flow's*[~][flow] first commit, and that this commit
 keeps the *Flow's*[~][flow] *revision*[~][revision]. A retainer at another

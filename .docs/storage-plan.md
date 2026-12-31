@@ -24,8 +24,8 @@ reasons, and the *first spike*[~][storage-spike] the other measurements and the 
 
 ## What an event has
 
-`ingestrows` takes the place of `ingestturso` in *each event*[~][basin-timeline], with one set of edits instead of
-one for each database. The first step built it, beside `ingestturso`, and *Basin rows*[~][basin-rows] has the format. It differs from what was
+*Each event*[~][basin-timeline] says what it changes in one `ingestrows`, for all databases, where it had an engine's pages for each.
+*Basin rows*[~][basin-rows] has the format. It differs from what was
 proposed here in three ways:
 
 - `state` is by group, `basin` and `auth`. Clients can read events with their markers, and one digest for everything would have let them
@@ -52,9 +52,9 @@ How large whole events are, with their commands:
 
 | | MB |
 | --- | --- |
-| Now | 776 |
+| With pages, as before | 776 |
 | of which pages | 730 |
-| Now without the pages, so with only Turso's logical log | 46 |
+| Without them, so with only Turso's logical log | 46 |
 | As rows, old and new, with names | about 26 |
 
 So dropping the pages gives nearly all of it. About 16 MB are commands, which stay as they are. (The last is a sum, not a
@@ -242,14 +242,30 @@ Each is a PR, with every check of the *development notes*[~][development].
 
 | | What | Done when |
 | --- | --- | --- |
-| 1, done | Write `ingestrows` beside `ingestturso`, with the schema apart | In every test, each event replayed from its rows gives what its pages give, in all tables. The spike never saw two: `kernel_compactions` and the kernel's `bulk_orders`. Random changes of schema among edits of rows replay, undo, and add up |
-| 2 | Drop `ingestturso`, and with it page capture and the `Legacy` format | All suites pass on rows alone. Events with thousands of edits replay slower on Turso, up to 25 times when seeding |
+| 1, done | Write `ingestrows` beside the pages, with the schema apart | In every test, each event replayed from its rows gives what its pages give, in all tables. The spike never saw two: `kernel_compactions` and the kernel's `bulk_orders`. Random changes of schema among edits of rows replay, undo, and add up |
+| 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
 | 3 | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
 | 4 | The interface, over Turso, then one rule at a time with its proof, beside its SQL. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite |
 | 5 | redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 The third comes before the port because it guards it: the port rewrites the rules that delete data, and the *specs of
 those*[~][diy/0zgf/261230-test-suite-audit] aren't tied to the server yet.
+
+## Replay without pages
+
+`recovery-fixture --recover`, from VersityGW on the same machine, two-ended, medians of four runs:
+
+| | Bytes an event | Recovery |
+| --- | --- | --- |
+| 600 events of one commit, with pages | 285,008 | 4.3 s |
+| The same with rows alone | 1,839 | 0.9 s |
+| 25 events of up to 256 commits, 6,144 in all, with pages | 1,022,000 | 2.2 s |
+| The same with rows alone | 197,000 | 2.6 s |
+
+One commit after another took 32 ms with rows alone and 40 with pages, by the median of 100. With 32 clients at once the runs varied more than the two
+did. A server batches at most 256 commits, so the events that replayed 25 times slower in the spike, which only its seeding
+made, don't arise. Replay has to checkpoint now and then. When it did so only where something read a snapshot, 3,000 events took 13.5 s and 54 MB, as the engine
+looks through every version of a row since the last checkpoint; with one for every 256 changed rows, 4.6 s and 34 MB.
 
 ## A rule to change
 

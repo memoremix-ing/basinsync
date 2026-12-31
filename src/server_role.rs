@@ -553,7 +553,6 @@ impl Station {
         let (queue, receiver) = mpsc::channel(self.capacity);
         let (losing, mut lost) = watch::channel(None::<Lost>);
         behind(BigUint::ZERO);
-        let state = state.counted()?;
         self.published.send_replace(state.prefix());
         let worker = Worker {
             maintenance: queue.clone(),

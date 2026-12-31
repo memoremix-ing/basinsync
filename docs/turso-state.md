@@ -1,112 +1,49 @@
 [auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
+[basin-rows]: <basin-rows.md>
 [delta-event]: <glossary/delta-event.md>
 [deltaflow-protocol]: <deltaflow-protocol.md>
 [follower]: <glossary/follower.md>
 [leader]: <glossary/leader.md>
 [logical-frame]: <glossary/logical-frame.md>
-[message-schemas]: <message-schemas.md>
 [milestone]: <glossary/milestone.md>
-[physical-frame]: <glossary/physical-frame.md>
-[sha384]: <glossary/sha384.md>
 [timeline]: <glossary/timeline.md>
 [turso]: <glossary/turso.md>
 [turso-source]: <https://github.com/tursodatabase/turso/tree/032f5bb2c7e74107f7ef9b66d576312379000a88>
 [virtual-file-system]: <glossary/virtual-file-system.md>
-[wal]: <glossary/wal.md>
 
-# Materialized state edits
+# Materialized state
 
 Materialize state in *Turso*[~][turso] at upstream *revision 032f5bb*[~][turso-source]
 (crate `turso_core`, release 0.9.0-pre.1), with default features off and `fs`,
 `conn_raw_api`, and `uuid` enabled. Open each database with `PRAGMA page_size = 16384`
-and `PRAGMA journal_mode = mvcc`, and enable portable logical changes on its
-connection (`connection.set_portable_logical_changes_enabled(true)`). Disable automatic checkpoints; checkpoint explicitly after each
-transaction, capturing its *physical WAL*[~][wal] writes before the checkpoint
-truncates them.
+and `PRAGMA journal_mode = mvcc`. Disable automatic checkpoints; checkpoint explicitly.
 
-An `sts/0/databasin/ingestturso` command carries `{ turso: { [id]: edit } }`,
-keyed by database id. Every event carries an edit for both `default.turso` and
-`kernel.turso`, since every event's transaction records its *Milestone*[~][milestone]
-in each database's `basin` row. An event that *changes who may do what*[~][auth-protocol] has one for
-`auth.turso` too, which skips every other. Every edit must:
+Events have no part of these files, only the *rows that they change*[~][basin-rows], so what a server has in them
+is its own affair, but for the images in a *backup*[~][basin-backup]. Their `version` is
+`0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88`, and readers refuse images of versions that they cannot open.
 
-- name its build in `version`, `0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88`,
-  and readers reject versions they cannot apply;
-- apply an edit to the previous state to reproduce the new rows exactly;
-- bind each edit to its base and resulting *Milestones*[~][milestone] and to
-  the hexadecimal *SHA-384*[~][sha384] of the preceding encoded
-  *DeltaEvent*[~][delta-event] (`null` at the beginning), and
-  bind the first edit to a verified initial image;
-- apply all of a group's edits, or none, as described below.
+Every event's transaction records its *Milestone*[~][milestone] in the `basin` row of
+`default.turso` and of `kernel.turso`. An event that *changes who may do what*[~][auth-protocol] has rows of
+`auth.turso` too, which skips every other. The rows of a new database are those that its schema starts with, and
+its first event says them all.
 
-Edits carry these bindings in `physical`:
-
-```ts
-type TursoEdit = {
-  version: string;
-  logical: {
-    base: Uint8Array | null;
-    header: Uint8Array;    // 56 bytes
-    frames: [Uint8Array];  // exactly one frame
-  };
-  physical: {
-    format: "sqlite-wal/1"; base: Decimal; milestone: Decimal;
-    parent: Hex384 | null; base_sha384: Hex384 | null;
-    segments: [Uint8Array, ...Uint8Array[]];
-  };
-};
-```
-
-```cddl
-turso-edit = {
-  version: tstr,
-  logical: { base: bstr / null, header: bstr .size 56, frames: [bstr] },
-  physical: {
-    format: "sqlite-wal/1", base: decimal, milestone: decimal,
-    parent: hex384 / null, base_sha384: hex384 / null, segments: [+ bstr],
-  },
-}
-```
-
-Shared definitions such as `command` and `decimal`, and TypeScript ones such as
-`Command` and `Decimal`, are in the *message schemas*[~][message-schemas].
-
-`logical.header` is the 56-byte native log header;
-`logical.frames` holds one entry: the transaction's complete *logical frame*[~][logical-frame],
-including portable changes, as the log stores it after that header. An edit
-covers one database's single transaction for one *Timeline event*[~][delta-event]:
-batched requests share that transaction, and each database's edit joins the
-same command, so the group applies together. All byte payloads are binary blobs.
-
-Readers check the logical header and frame, including their magic numbers, lengths,
-and chained checksums, then install the physical pages on the
-previous image; both describe the same transaction, so either reproduces its rows.
-Each `physical.segments` entry is a complete *physical WAL*[~][wal] segment,
-including its header, *page frames*[~][physical-frame], and commit boundary. Validate native checksums,
-salts, page size, and committed boundaries before installing pages.
-
-`physical.base` and `physical.milestone` are consecutive decimal
-*Milestones*[~][milestone], except that an edit of `auth.turso` has its last edit's
-as `base`, or zero. `parent` is the hexadecimal *SHA-384*[~][sha384] of the
-preceding encoded *DeltaEvent*[~][delta-event], or `null` at the
-beginning. Each database's first edit also carries the initialized database in
-`logical.base` and its checksum in `base_sha384`; both are `null` thereafter. That
-image holds every table, index, and seed row the tutorials define, checkpointed
-before its first transaction; readers adopt whichever image the event carries. This binds replay
-to a verified initial image and ordered history without hashing whole database
-files per transaction.
+To know which rows a transaction changed, enable portable logical changes on the connection that leads
+(`connection.set_portable_logical_changes_enabled(true)`) and read the transaction's *logical frame*[~][logical-frame], which names
+them. Take what they were from the version before it, and what they are from the one after, and leave out those that are the same.
 
 ## Files
 
 Keep every database in a file, whether a server leads, follows, or recovers. Never hold
 one in memory, nor a whole image of one, however small it is.
 
-Replay an event by installing its pages in the files of the state before it, through a
+Replay an event by making its rows' changes in a transaction for each database, in the files of the state before it, through a
 copy-on-write *VFS*[~][virtual-file-system]: its work grows with what the event changed,
-not with the database. Check the new version while the prior one can still be read, and
-go on from the prior one if the event is refused. A database that no event carries, such as
+not with the database. Check each old row on the way, and the new state in the open transactions; if the event is refused,
+roll all of them back. Commit only once every database has passed, and stop if one then fails. Checkpoint when a version has
+to be pinned, or once 256 changed rows wait for it, not after each event: until then the engine keeps every version of them in
+memory, and a row with many takes long to read. A database that no event carries, such as
 the index of *recent events*[~][deltaflow-protocol], goes forward and back with those that do. A *follower*[~][follower] that starts to
 *lead*[~][leader] writes to the files it has. Branch a database, when needed, by sharing
 its unchanged pages. Stream a *backup's*[~][basin-backup] images to and from files, and

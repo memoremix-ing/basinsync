@@ -746,7 +746,7 @@ mod tests {
         let mut stager = State::default().into_stager();
         let created = batch::tests::create(&mut stager, &["a"])?;
         let (event, appended) = append(&mut stager, 4)?;
-        let snapshot = appended.snapshot().context("no snapshot")?;
+        let snapshot = appended.snapshot();
         let mut journal = vec![created, appended];
         let planned = |start: &End, events: usize| {
             let mut draft = Draft::new(start.clone());
@@ -811,7 +811,7 @@ mod tests {
         for prepared in &journal {
             replayed.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
             // A reader is shown an object once it is known to be there.
-            let rows = Rows::of(prepared.snapshot().context("no snapshot")?.view.connect()?);
+            let rows = Rows::of(prepared.snapshot().view.connect()?);
             let found = find(&rows, ("a", &uuid::Uuid::nil()), &1u8.into(), None)?;
             shown.push(found.map(|part| part.range));
             let known = replayed
@@ -1128,7 +1128,7 @@ mod tests {
                     if model[flow].events.is_empty() {
                         continue;
                     }
-                    let snapshot = last.snapshot().context("no snapshot")?;
+                    let snapshot = last.snapshot();
                     let ready = source(&snapshot)?.plan(FLOWS[flow], 200)?;
                     let ready = ready.iter().map(|ready| Planned::of(FLOWS[flow], ready));
                     let planned: Vec<_> = ready.collect();
@@ -1205,7 +1205,7 @@ mod tests {
                         steps.push_front(Step::Archive);
                         steps.push_front(Step::Plan(flow));
                     } else if let Some((last, _)) = journal.last() {
-                        archived = last.snapshot().map(|last| (last, count(&model)));
+                        archived = Some((last.snapshot(), count(&model)));
                     }
                     continue;
                 }
@@ -1225,7 +1225,7 @@ mod tests {
                     let committed = stager.prepare_kernel(backup)?.0;
                     // If it has every event, nothing is kept for longer.
                     if events == count(&model) {
-                        let after = committed.snapshot().context("no snapshot")?;
+                        let after = committed.snapshot();
                         assert!(after.feeds.flows()?.is_empty());
                     }
                     committed
@@ -1236,7 +1236,7 @@ mod tests {
         let mut follower = State::default();
         for (prepared, model) in &journal {
             // Later events have not changed what an earlier snapshot has.
-            check(&prepared.snapshot().context("no snapshot")?, model)?;
+            check(&prepared.snapshot(), model)?;
             follower.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
             check(&follower.snapshot()?.context("no snapshot")?, model)?;
         }

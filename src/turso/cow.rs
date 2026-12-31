@@ -1,12 +1,13 @@
 use super::*;
 use anyhow::Context;
+use sha2::{Digest, Sha384};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::{fs, io::Write};
 use turso_core::io::PlatformIO;
 use turso_core::{
     Clock, MonotonicInstant, WallClockInstant,
-    io::{FileId, FileSyncType},
+    io::{FileId, FileSyncType, MemoryIO},
 };
 
 pub(crate) struct Store {
@@ -195,21 +196,6 @@ impl Store {
             size,
         }))
     }
-    fn write(self: &Arc<Self>, size: u64, pages: &BTreeMap<u64, Vec<u8>>) -> Result<()> {
-        let io = self.io();
-        let file = io.open_file(&self.path, OpenFlags::default(), false)?;
-        for (number, data) in pages {
-            let page = Arc::new(Buffer::new_temporary(data.len()));
-            page.as_mut_slice().copy_from_slice(data);
-            let at = (number - 1) * PAGE_SIZE as u64;
-            io.wait_for_completion(file.pwrite(at, page, Completion::new_write(|_| {}))?)?;
-        }
-        if file.size()? > size {
-            io.wait_for_completion(file.truncate(size, Completion::new_write(|_| {}))?)?;
-        }
-        ensure!(file.size()? == size, "uncovered database growth");
-        Ok(())
-    }
     pub(crate) fn seal(&self) {
         self.state.lock().unwrap().generation += 1;
     }
@@ -299,24 +285,6 @@ impl Drop for View {
     }
 }
 impl View {
-    /// The version after this one: `pages` replace its own, and its file has `size` bytes.
-    /// This one can still be read. If its file already has a later version, as when that
-    /// was refused, the new one is in a branch.
-    pub(crate) fn install(
-        self: &Arc<Self>,
-        size: u64,
-        pages: &BTreeMap<u64, Vec<u8>>,
-    ) -> Result<Arc<View>> {
-        let store = match self.latest() {
-            Some(store) => store,
-            None => Store::fork(self.clone())?,
-        };
-        let written = store.write(size, pages);
-        // Even if that failed: the file no longer has this version.
-        store.seal();
-        written?;
-        store.pin()
-    }
     pub(crate) fn size(&self) -> u64 {
         self.size
     }
@@ -324,10 +292,6 @@ impl View {
     #[cfg(test)]
     pub(crate) fn path(&self) -> &str {
         self.store.path()
-    }
-    /// The SHA-384 of its file.
-    pub(crate) fn digest(self: &Arc<Self>) -> Result<String> {
-        self.copy_to(&mut std::io::sink())
     }
     /// The file that has it, if no later version is there.
     pub(crate) fn latest(self: &Arc<Self>) -> Option<Arc<Store>> {
@@ -644,7 +608,7 @@ mod tests {
         for value in 0..200u16 {
             let recent = store.pin()?;
             let bytes = vec![(value % 251) as u8; PAGE_SIZE];
-            write_file(&*io, &*file, &bytes)?;
+            write(&*io, &*file, 0, &bytes)?;
             store.seal();
             drop(recent);
             assert_eq!(store.retained().0, 1);
@@ -693,13 +657,13 @@ mod tests {
             Ok((out.bytes, digest))
         });
         wait.recv()?;
-        write_file(&*io, &*file, &vec![9; original.len() * 2])?;
+        write(&*io, &*file, 0, &vec![9; original.len() * 2])?;
         io.wait_for_completion(file.truncate(10, Completion::new_write(|_| {}))?)?;
         store.seal();
         resume.send(())?;
         let (bytes, digest) = copy.join().unwrap()?;
         assert_eq!(bytes, original);
-        assert_eq!(digest, hash(&original));
+        assert_eq!(digest, crate::event::digest(&original));
         assert_eq!(store.retained().0, 0);
         Ok(())
     }
@@ -725,6 +689,14 @@ impl FileExt for fs::File {
         file.seek(SeekFrom::Start(pos))?;
         file.write_all(bytes)
     }
+}
+
+#[cfg(test)]
+fn write(io: &dyn IO, file: &dyn File, at: u64, data: &[u8]) -> Result<()> {
+    let buffer = Arc::new(Buffer::new_temporary(data.len()));
+    buffer.as_mut_slice().copy_from_slice(data);
+    io.wait_for_completion(file.pwrite(at, buffer, Completion::new_write(|_| {}))?)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -798,7 +770,7 @@ mod branch_tests {
             inner: Arc::new(Unsyncable(PlatformIO::new()?)),
             store: store.clone(),
         });
-        let native = Native::connect_at(io, store.path().into(), None, true)?;
+        let native = Native::connect_at(io, store.path().into(), true)?;
         native
             .conn
             .execute("UPDATE basin SET milestone = '1' WHERE id = 1")?;
@@ -809,45 +781,39 @@ mod branch_tests {
     proptest::proptest! {
         // Each run draws new cases; set PROPTEST_CASES for a deeper search.
         #![proptest_config(proptest::test_runner::Config::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(32)))]
-        /// Installing pages on any version, even one with later versions, changes no other
-        /// version, and a refused install changes none. Only an older version needs a new file.
+        /// Writing after any version, even one with later versions, changes no other version. Only
+        /// an older version needs a new file.
         #[test]
-        fn installs_on_any_version_leave_the_others(
-            installs in proptest::collection::vec(
-                (0usize..64, 1usize..7, proptest::collection::btree_set(0usize..6, 0..4), proptest::bool::weighted(0.2)),
+        fn writes_after_any_version_leave_the_others(
+            writes in proptest::collection::vec(
+                (0usize..64, 1usize..7, proptest::collection::btree_set(0usize..6, 0..4)),
                 1..24,
             ),
         ) {
             let first = vec![0; PAGE_SIZE * 3];
             let mut versions = vec![(Store::temporary(&first).unwrap().pin().unwrap(), first)];
-            for (n, (from, size, mut changed, refused)) in installs.into_iter().enumerate() {
+            for (n, (from, size, mut changed)) in writes.into_iter().enumerate() {
                 // Mostly go on from the newest version, as replay does.
                 let from = if from < 40 { versions.len() - 1 } else { from % versions.len() };
                 let (view, mut image) = versions[from].clone();
                 changed.retain(|&page| page < size);
                 let had = image.len() / PAGE_SIZE;
                 changed.extend(had..size);
-                let pages = changed.iter().map(|&page| {
-                    let data = vec![n as u8 + 1; PAGE_SIZE];
-                    (page as u64 + 1, data)
-                }).collect();
+                image.resize(PAGE_SIZE * size, 0);
                 let latest = view.latest();
-                let bytes = (PAGE_SIZE * size) as u64;
-                if refused {
-                    // Its file cannot be longer than its pages make it.
-                    let longer = bytes.max(view.size()) + PAGE_SIZE as u64;
-                    proptest::prop_assert!(view.install(longer, &pages).is_err());
-                } else {
-                    let next = view.install(bytes, &pages).unwrap();
-                    image.resize(PAGE_SIZE * size, 0);
-                    for page in changed {
-                        image[page * PAGE_SIZE..][..PAGE_SIZE].fill(n as u8 + 1);
-                    }
-                    if let Some(store) = latest {
-                        proptest::prop_assert_eq!(next.path(), store.path());
-                    }
-                    versions.push((next, image));
+                proptest::prop_assert!(latest.is_some() || from != versions.len() - 1);
+                let store = latest.unwrap_or_else(|| Store::fork(view).unwrap());
+                let io = store.io();
+                let file = io.open_file(store.path(), OpenFlags::default(), false).unwrap();
+                for page in changed {
+                    let at = page * PAGE_SIZE;
+                    image[at..][..PAGE_SIZE].fill(n as u8 + 1);
+                    write(&*io, &*file, at as u64, &[n as u8 + 1; PAGE_SIZE]).unwrap();
                 }
+                let cut = file.truncate(image.len() as u64, Completion::new_write(|_| {})).unwrap();
+                io.wait_for_completion(cut).unwrap();
+                store.seal();
+                versions.push((store.pin().unwrap(), image));
                 for (view, image) in &versions {
                     proptest::prop_assert!(&view.image().unwrap() == image);
                 }

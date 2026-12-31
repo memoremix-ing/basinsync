@@ -72,7 +72,7 @@ Writes from a drained pipeline always probe; for status, honor the
 *Basin*[~][basin] backup and refresh, every time: catch-up must not rely on covered
 events surviving, though *Timeline eviction*[~][timeline-eviction] comes later.
 
-Test pinned-image equality against full frame replay, snapshot-plus-suffix
+Test pinned-image equality against full replay, snapshot-plus-suffix
 recovery, large and delayed uploads, concurrent backup workers, interrupted copies, lost
 replies, corrupt backups, and servers that are killed beside others that share their
 folder. Run the *development checks*[~][development] and

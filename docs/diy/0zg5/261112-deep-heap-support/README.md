@@ -52,7 +52,7 @@ Recheck in every batch's transaction that the parent's row is still freed with
 the same *revision*[~][revision]. Only after the removal of all outbound edges is
 published may its exact *young-generation*[~][young-generation] object be deleted;
 remove `userspace_nodes` only after confirmed deletion and no remaining edges in either direction.
-Persist changes through *Timeline*[~][timeline] ingestion frames.
+Persist changes through the *Timeline*[~][timeline].
 
 Test shared descendants, immutable child sets, height and *degree*[~][node-degree]
 limits, cached *etags*[~][etag], both generations, missing/unverifiable children, slow HEADs,

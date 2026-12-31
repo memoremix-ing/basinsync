@@ -7,18 +7,9 @@ import { encode as lex } from "./lexidecimal";
 export type Marker={viewpoint:string;sha384:string;blob:Uint8Array;edges:string[];context:Record<string,string>;covers:string;leases:Uint8Array[]|null};
 export type FlowMarker={flow:string;marker:Marker};
 export type BlobRange=FlowMarker&{offset:number;length:number};
-const namespace="sync.memoremix.com",command="sts/0/databasin/commitflow",ingest="sts/0/databasin/ingestturso",rows="sts/0/databasin/ingestrows";
+const namespace="sync.memoremix.com",command="sts/0/databasin/commitflow",rows="sts/0/databasin/ingestrows";
 export const manifestPath="sts/0/databasin/rangemanifest";
-export type LogicalFrames={base:Uint8Array|null;header:Uint8Array;frames:Uint8Array[]};
-export type TursoEdit={version:string;logical:LogicalFrames;physical:{before:string;after:string;size:number;pages:{number:number;data:Uint8Array}[]}};
-export type WalEdit={version:string;logical:LogicalFrames;physical:{format:"sqlite-wal/1";base:string;milestone:string;parent:string|null;base_sha384:string|null;segments:Uint8Array[]}};
-export type Edits<D=TursoEdit|WalEdit>={turso:Record<string,D>};
 
-export function encodeEvent(markers:Record<string,Marker>,edits?:Edits<TursoEdit>):Uint8Array {
-  const owned:Record<string,Marker>=Object.create(null);
-  for(const [flow,marker] of Object.entries(markers))owned[flow]={...marker,blob:new Uint8Array(marker.blob)};
-  return encode([[Symbol.species,namespace,command,{markers:owned,...(edits?{updates:edits}:{})}]]);
-}
 export function encodeTuples(commands:(unknown[]|{margin:Uint8Array})[],coordinate?:bigint):Uint8Array {
   const envelopes:Record<string,unknown>=Object.create(null),chunks:Uint8Array[]=[];let end=0,lastMargin:string|null=null;
   for(const tuple of commands){
@@ -29,37 +20,39 @@ export function encodeTuples(commands:(unknown[]|{margin:Uint8Array})[],coordina
   }
   chunks.push(wrap(encode([Symbol.species,namespace,manifestPath,{envelopes,...(coordinate===undefined?{}:{coordinate})}])));return wrap(concat(chunks),NESTED);
 }
-export function encodeWalEvent(commands:Record<string,Marker>[],edit:WalEdit):Uint8Array {
-  return encodeTuples([...commands.map(markers=>[Symbol.species,namespace,command,{markers}]),[Symbol.species,namespace,ingest,{turso:{"default.turso":edit}}]]);
+/** An event of these markers, whose rows are of no database. */
+export function encodeEvent(commands:Record<string,Marker>[],coordinate?:bigint):Uint8Array {
+  const edits={rules:"1",milestone:"1",parent:null,state:{},schema:[],edits:{}};
+  return encodeTuples([...commands.map(markers=>[Symbol.species,namespace,command,{markers}]),[Symbol.species,namespace,rows,edits]],coordinate);
+}
+/** The event with other rows, and each other envelope's bytes as they are, where its rows say they are. */
+export function withRows(bytes:Uint8Array,edits:unknown):Uint8Array {
+  const {content}=eventEnvelope(bytes),frames=all(content),at=frames.length-2;assert(frames[at].format!==MARGIN);
+  const tuple=(n:number)=>toReference(new Uint8Array(frames[n].content).buffer).toObject() as any[],manifest=tuple(frames.length-1);assert.equal(tuple(at)[2],rows);
+  const kept=content.subarray(0,frames[at].start),command=wrap(encode([Symbol.species,namespace,rows,edits])),envelopes={...manifest[3].envelopes};
+  delete envelopes[lex(BigInt(frames[at].end))];envelopes[lex(BigInt(kept.length+command.length))]=[Symbol.species,namespace,rows];
+  return wrap(concat([kept,command,wrap(encode([Symbol.species,namespace,manifestPath,{...manifest[3],envelopes}]))]),NESTED);
 }
 export function eventTuples(bytes:Uint8Array):unknown[][] {
-  if(bytes[0]===0x65&&bytes[1]===0x6e&&bytes[2]===0x56)return readable(eventEnvelope(bytes).content).map(e=>toReference(new Uint8Array(e.content).buffer).toObject() as unknown[]).slice(0,-1);
-  return toReference(new Uint8Array(bytes).buffer).toObject() as unknown[][];
+  return readable(eventEnvelope(bytes).content).map(e=>toReference(new Uint8Array(e.content).buffer).toObject() as unknown[]).slice(0,-1);
 }
 function tuples(bytes:Uint8Array):{tuple:Reference;base:number}[] {
-  let commands:{tuple:Reference;base:number}[];
-  const enveloped=bytes[0]===0x65&&bytes[1]===0x6e&&bytes[2]===0x56;
-  if(enveloped){
-    const physical=all(eventEnvelope(bytes).content),frames=physical.filter(e=>e.format!==MARGIN);assert(frames.length>=2);
-    assert.equal(physical.at(-1)!.end,frames.at(-1)!.end,"margins must be outside the event envelope");
-    const refs=frames.map(e=>{assert.equal(e.format,5);return toReference(new Uint8Array(e.content).buffer);});
-    const manifest=refs.pop()!;assert.equal(manifest.get(0).symbolValue(),Symbol.species);assert.equal(manifest.get(1).stringValue(),namespace);assert.equal(manifest.get(2).stringValue(),manifestPath);
-    const index=manifest.get(3).get("envelopes").toObject() as Record<string,unknown>;
-    let expected=refs.length;
-    for(let n=0;n<physical.length&&physical[n].start<frames.at(-1)!.start;n++){
-      if(physical[n].format===MARGIN&&physical[n+1].format!==MARGIN){assert.equal(index[lex(BigInt(physical[n].end))],null);expected++;}
-    }
-    assert.equal(Object.keys(index).length,expected);
-    for(let n=0;n<refs.length;n++)assert.deepEqual(index[lex(BigInt(frames[n].end))],[Symbol.species,namespace,refs[n].get(2).stringValue()]);
-    commands=refs.map((tuple,n)=>({tuple,base:8+frames[n].contentStart}));
-  }else{
-    const root=toReference(new Uint8Array(bytes).buffer);assert(root.isVector()&&root.length()>0);
-    commands=Array.from({length:root.length()},(_,n)=>({tuple:root.get(n),base:0}));
+  const inner=all(eventEnvelope(bytes).content),frames=inner.filter(e=>e.format!==MARGIN);assert(frames.length>=2);
+  assert.equal(inner.at(-1)!.end,frames.at(-1)!.end,"margins must be outside the event envelope");
+  const refs=frames.map(e=>{assert.equal(e.format,5);return toReference(new Uint8Array(e.content).buffer);});
+  const manifest=refs.pop()!;assert.equal(manifest.get(0).symbolValue(),Symbol.species);assert.equal(manifest.get(1).stringValue(),namespace);assert.equal(manifest.get(2).stringValue(),manifestPath);
+  const index=manifest.get(3).get("envelopes").toObject() as Record<string,unknown>;
+  let expected=refs.length;
+  for(let n=0;n<inner.length&&inner[n].start<frames.at(-1)!.start;n++){
+    if(inner[n].format===MARGIN&&inner[n+1].format!==MARGIN){assert.equal(index[lex(BigInt(inner[n].end))],null);expected++;}
   }
-  commands.forEach(({tuple},n)=>{assert(tuple.isVector()&&tuple.length()===4);assert.equal(tuple.get(0).symbolValue(),Symbol.species);assert.equal(tuple.get(1).stringValue(),namespace);const path=tuple.get(2).stringValue();if(n+1===commands.length&&(enveloped||commands.length>1))assert.equal(path,ingest);else if(path===rows)assert.equal(n+2,commands.length);else assert(path===command||path==="sts/0/databasin/commitkernel");});return commands;
+  assert.equal(Object.keys(index).length,expected);
+  for(let n=0;n<refs.length;n++)assert.deepEqual(index[lex(BigInt(frames[n].end))],[Symbol.species,namespace,refs[n].get(2).stringValue()]);
+  const commands=refs.map((tuple,n)=>({tuple,base:8+frames[n].contentStart}));
+  commands.forEach(({tuple},n)=>{assert(tuple.isVector()&&tuple.length()===4);assert.equal(tuple.get(0).symbolValue(),Symbol.species);assert.equal(tuple.get(1).stringValue(),namespace);const path=tuple.get(2).stringValue();if(n+1===commands.length)assert.equal(path,rows);else assert(path===command||path==="sts/0/databasin/commitkernel");});return commands;
 }
 export function rangesAt(bytes:Uint8Array):BlobRange[] {
-  const commands=tuples(bytes);if(commands.at(-1)?.tuple.get(2).stringValue()===ingest)commands.pop();const entries:BlobRange[]=[];
+  const commands=tuples(bytes),entries:BlobRange[]=[];
   for(const {tuple,base} of commands){
     if(tuple.get(2).stringValue()!==command)continue;
     const markers=tuple.get(3).get("markers");assert(markers.isMap());
@@ -79,8 +72,6 @@ export function entriesAt(bytes:Uint8Array):FlowMarker[]{return rangesAt(bytes).
 export function markerAt(bytes:Uint8Array,flow:string,viewpoint?:string):Marker {
   const matches=entriesAt(bytes).filter(e=>e.flow===flow&&(viewpoint===undefined||e.marker.viewpoint===viewpoint));assert.equal(matches.length,1,"marker selector must identify one Viewpoint");return matches[0].marker;
 }
-export function editsAt(bytes:Uint8Array):Edits {const commands=tuples(bytes),last=commands.at(-1)!.tuple;return (last.get(2).stringValue()===ingest?last.get(3):last.get(3).get("updates")).toObject() as Edits;}
-export function legacyEditsAt(bytes:Uint8Array):Edits<TursoEdit>{const edits=editsAt(bytes);for(const edit of Object.values(edits.turso))assert("pages" in edit.physical);return edits as Edits<TursoEdit>;}
 
 export function commandFrames(bytes:Uint8Array) {
   return all(eventEnvelope(bytes).content).map(e=>({...e,start:e.start+8,contentStart:e.contentStart+8,end:e.end+8}));

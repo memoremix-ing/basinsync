@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { encode, decode } from "./diffuse16";
-import { encodeEvent, markerAt } from "./events";
+import { commandFrames, encodeEvent, markerAt } from "./events";
 import { toReference } from "./flexbuffer";
 import { sha384 } from "./client";
 import { vectors } from "./vectors";
@@ -23,8 +23,8 @@ test("FlexBuffers uses a unary command vector and exact binary blobs", () => {
   const blob = backing.subarray(1,4);
   for (const flow of ["雪/a", "__proto__", "constructor"]) {
     const marker = { viewpoint:"18446744073709551616", sha384:sha384(blob), edges:[],context:{}, covers:"7", leases:null, blob };
-    const bytes = encodeEvent({[flow]:marker});
-    const tuple = toReference(bytes).get(0);
+    const bytes = encodeEvent([{[flow]:marker}]);
+    const tuple = toReference(new Uint8Array(commandFrames(bytes)[0].content).buffer);
     expect(tuple.length()).toBe(4);
     expect(tuple.get(0).isSymbol()).toBe(true);
     expect(tuple.get(0).symbolValue()).toBe(Symbol.species);

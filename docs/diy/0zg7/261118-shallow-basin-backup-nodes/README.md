@@ -7,6 +7,7 @@ prerequisites:
 [access-token]: <../../../glossary/access-token.md>
 [basin]: <../../../glossary/basin.md>
 [basin-backup]: <../../../basin-backup.md>
+[basin-rows]: <../../../basin-rows.md>
 [basin-timeline]: <../../../basin-timeline.md>
 [bulk-order]: <../../../glossary/bulk-order.md>
 [byte-coordinate]: <../../../glossary/byte-coordinate.md>
@@ -31,7 +32,6 @@ prerequisites:
 [revision]: <../../../glossary/revision.md>
 [timeline]: <../../../glossary/timeline.md>
 [turso]: <../../../glossary/turso.md>
-[turso-state]: <../../../turso-state.md>
 [userspace]: <../../../glossary/userspace.md>
 [viewpoint]: <../../../glossary/viewpoint.md>
 [virtual-file-system]: <../../../glossary/virtual-file-system.md>
@@ -42,8 +42,8 @@ prerequisites:
 Add `kernel.turso` alongside `default.turso`, using the same *Turso*[~][turso]
 settings and *Reservoir VFS*[~][virtual-file-system]. Keep client-driven
 *UserSpace*[~][userspace] in the latter and server-driven *KernelSpace*[~][kernelspace]
-in the former. Capture both databases' *edits*[~][turso-state] in one
-`ingestturso` tuple, sharing one *Timeline*[~][timeline] publication.
+in the former. Put both databases' *rows*[~][basin-rows] in one
+`ingestrows` tuple, sharing one *Timeline*[~][timeline] publication.
 
 Pin both databases before each speculative group. If any participant fails,
 discard the group and reopen every writer on sparse writable branches of those

@@ -5,9 +5,9 @@ import {commit,epilogueStatus,sha384} from "./client";
 import {toObject} from "./flexbuffer";
 import {message} from "./envbuf";
 import {fromKey,key} from "./timeline";
-import {editsAt,eventTuples,entriesAt,manifestRange,trimMargins,type WalEdit} from "./events";
+import {eventTuples,entriesAt,manifestRange,trimMargins,withRows} from "./events";
 import {append,hex} from "./crc32c";
-import {ingestWal} from "./wal";
+import {Basin,replay,rowsAt,sameRows,tablesIn,type Named} from "./rows";
 import { objectKeys } from "./object-keys";
 import { passed } from "./scenarios";
 import { committedObjects } from "./listing";
@@ -37,32 +37,34 @@ try {
   const root=(await latest(bucket))!;
   assert.deepEqual(Object.keys(root.graph.databases).sort(),["default.turso","kernel.turso"]);
   assert.equal(root.metadata.sha384,sha384(message(root.body)));
-  // All published groups contain both databases, including reserve-only/commitkernel groups.
+  // Some events only reserve, or only commit, what the backup needs.
   const listed=await committedObjects(f.s3,bucket,objectKeys.timeline);
   const keys=listed.map(o=>o.Key!).sort((a,b)=>Number(fromKey(a)-fromKey(b)));
-  const images:Record<string,Uint8Array>={};let reserved=false,committed=false;const atSnapshot:Record<string,Uint8Array>={};
-  for(const key of keys){const r=await object(bucket,key),edits=editsAt(r.body).turso;assert.deepEqual(Object.keys(edits).sort(),["default.turso","kernel.turso"]);
-    for(const [id,raw] of Object.entries(edits)){const d=raw as WalEdit;images[id]=ingestWal(images[id]??d.logical.base!,d.physical.segments);}
-    if(fromKey(key)===BigInt(root.graph.milestone))for(const [id,bytes] of Object.entries(images))atSnapshot[id]=bytes.slice();
+  let reserved=false,committed=false;
+  for(const key of keys){const r=await object(bucket,key);
     if(entriesAt(r.body).length===0&&eventTuples(r.body).every(t=>t[2]!=="sts/0/databasin/commitkernel"))reserved=true;
     if(eventTuples(r.body).some(t=>t[2]==="sts/0/databasin/commitkernel"))committed=true;
   }
   assert(reserved&&committed);
-  for(const [id,node] of Object.entries(root.graph.databases)){const r=await nodeObject(bucket,node);assert.equal(r.body.length,node.length);assert.equal(sha384(r.body),node.sha384);assert.deepEqual(r.body,atSnapshot[id]);}
+  const basin=await replay(f.s3,bucket,BigInt(root.graph.milestone));
+  for(const [id,node] of Object.entries(root.graph.databases)){
+    const r=await nodeObject(bucket,node);assert.equal(r.body.length,node.length);assert.equal(sha384(r.body),node.sha384);
+    const {milestone,tables}=tablesIn(r.body,`${f.artifacts}/${id}`);assert.equal(milestone,root.graph.milestone);sameRows(id as "default.turso"|"kernel.turso",tables,basin);
+  }
   const before=await f.recover(bucket,"sequential");
   const damaged=root.graph.databases["kernel.turso"],stored=await nodeObject(bucket,damaged),bad=stored.body.slice();bad[100]^=1;
   await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:stored.key,Body:bad,Metadata:stored.metadata}));
   // A corrupt image discards its whole pair: recovery uses an older anchor or the Timeline.
   for(const corrupt of [bad,bad.slice(1)]){
     await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:stored.key,Body:corrupt,Metadata:stored.metadata}));
-    const replayed=await f.recover(bucket,"sequential");assert.deepEqual([replayed.sha384,replayed.kernel_sha384,replayed.milestone,replayed.crc32c],[before.sha384,before.kernel_sha384,before.milestone,before.crc32c]);
+    const replayed=await f.recover(bucket,"sequential");assert.deepEqual([replayed.state,replayed.milestone,replayed.crc32c],[before.state,before.milestone,before.crc32c]);
   }
   await f.s3.send(new DeleteObjectCommand({Bucket:bucket,Key:stored.key}));
   await assert.rejects(()=>f.recover(bucket,"sequential"),"missing companion image must fail the whole recovery");
   await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:stored.key,Body:stored.body,Metadata:stored.metadata}));
   // Evict only the covered prefix, preserving the backup's own reservation/commit suffix.
   for(const key of keys)if(fromKey(key)<=BigInt(root.graph.milestone))await f.s3.send(new DeleteObjectCommand({Bucket:bucket,Key:key}));
-  const after=await f.recover(bucket,"bulk-parallel");assert.equal(after.sha384,before.sha384);assert.equal(after.kernel_sha384,before.kernel_sha384);assert(before.kernel_sha384);assert.equal(after.crc32c,before.crc32c);assert.equal(after.coordinate,before.coordinate);
+  const after=await f.recover(bucket,"bulk-parallel");assert.deepEqual(after.state,before.state);assert.equal(after.crc32c,before.crc32c);assert.equal(after.coordinate,before.coordinate);
   const recovered=await f.server(bucket);assert.equal((await epilogueStatus(recovered.url,"kernel")).latest!.viewpoint,2n);assert.equal((await commit(recovered.url,"kernel",new Uint8Array([5]),3n)).status,201);await f.stop(recovered.process);
   // A durable commitkernel survives loss of its root PUT reply and restart.
   const interrupted=await f.bucket();let reject=true;const attempted=Promise.withResolvers<void>();
@@ -124,7 +126,7 @@ try {
   const unreadable=f.relay(async(request,next)=>request.method==="GET"&&decodeURIComponent(new URL(request.url).pathname).includes(newest.id)?new Response("unavailable",{status:500}):next());
   await assert.rejects(()=>f.recover(layered,"sequential",unreadable),"a failed read is not a mismatch");
   await corrupt(newest);const fallback=await f.recover(layered,"sequential");
-  assert.deepEqual([fallback.sha384,fallback.kernel_sha384,fallback.milestone,fallback.crc32c],[intact.sha384,intact.kernel_sha384,intact.milestone,intact.crc32c]);
+  assert.deepEqual([fallback.state,fallback.milestone,fallback.crc32c],[intact.state,intact.milestone,intact.crc32c]);
   const healed=await f.server(layered,{BASINSYNC_BACKUP_INTERVAL_MS:"30"});assert.equal((await commit(healed.url,"layered",new Uint8Array([3]),3n)).status,201);
   await eventually(()=>latest(layered),cp=>!!cp&&BigInt(cp.graph.milestone)>BigInt(newer.graph.milestone));await f.stop(healed.process);
   const stale=(await committedObjects(f.s3,layered,objectKeys.kernelHeap));
@@ -150,10 +152,13 @@ try {
   assert.equal((await commit(present.url,"promoted",new Uint8Array([1]),1n)).status,201);
   const presentRoot=await eventually(()=>latest(promoted),Boolean);assert(presentRoot);await f.stop(present.process);
   assert.deepEqual(Object.values(presentRoot.graph.databases).map(n=>nodeKey(n)).sort(),[...swapped].sort(),"the first backup's root commits");
-  // A first event whose initial image is padded supplies a large database, not a second server backup mode.
-  const large=await f.bucket(),fixture=Bun.spawn([`${f.root}/target/debug/examples/frame-fixture`,"--padded"],{stdin:"pipe",stdout:"pipe",stderr:"inherit"});
-  fixture.stdin.write(JSON.stringify({large:{viewpoint:"1",blob:[1],sha384:sha384(new Uint8Array([1])),context:{},edges:[],covers:"0",leases:null}}));fixture.stdin.end();
-  const payload=new Uint8Array(await new Response(fixture.stdout).arrayBuffer());assert.equal(await fixture.exited,0);const range=manifestRange(payload)!;await f.s3.send(new PutObjectCommand({Bucket:large,Key:key(1n),Body:payload,IfNoneMatch:"*",Metadata:{coordinate:"0","base-crc32c":hex(0),crc32c:hex(append(0,trimMargins(payload))),"manifest-range":`bytes=${range.start}-${range.end-1}`}}));
+  // A first event with one large row makes a large database, not a second server backup mode.
+  const large=await f.bucket(),small=await f.bucket(),writer=await f.server(small);
+  assert.equal((await commit(writer.url,"large",new Uint8Array([1]),1n)).status,201);await f.stop(writer.process);
+  const plain=(await object(small,key(1n))).body,rows=rowsAt(plain);
+  const padding:Named={id:"padding",content_length:1,reserved:"2026-01-01 00:00:00",etag:"",promoted:"",revision:crypto.randomUUID(),context:JSON.stringify({padding:"x".repeat(9*1024*1024)})};
+  rows.edits.userspace_nodes={key:["id"],rows:[[null,padding]]};rows.state=new Basin().change(rows);
+  const payload=withRows(plain,rows),range=manifestRange(payload)!;await f.s3.send(new PutObjectCommand({Bucket:large,Key:key(1n),Body:payload,IfNoneMatch:"*",Metadata:{coordinate:"0","base-crc32c":hex(0),crc32c:hex(append(0,trimMargins(payload))),"manifest-range":`bytes=${range.start}-${range.end-1}`}}));
   let largePuts=0,posts=0;
   const observing=f.relay(async(request,next)=>{const path=new URL(request.url).pathname;if(path.includes(`/${objectKeys.kernelHeap}young/`)){if(request.method==="POST")posts++;if(request.method==="PUT"&&Number(request.headers.get("content-length"))>8*1024*1024){largePuts++;assert.equal(request.headers.get("if-none-match"),"*");}}return next();});
   const big=await f.server(large,{BASINSYNC_BACKUP_INTERVAL_MS:"30"},observing);

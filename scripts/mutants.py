@@ -286,9 +286,9 @@ class Builds:
 
     def all(self):
         code, errors, text = self.cargo("test", "--workspace", "--lib", "--bins", "--test", "binary", "--test",
-                                        "websocket", "--no-run")
+                                        "events", "--test", "websocket", "--no-run")
         if code == 0:
-            code, errors, text = self.cargo("build", "--bin", "basinsync", "--example", "frame-fixture")
+            code, errors, text = self.cargo("build", "--bin", "basinsync")
         return code, errors, text
 
 

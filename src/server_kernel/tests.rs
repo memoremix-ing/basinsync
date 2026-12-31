@@ -115,10 +115,7 @@ fn find(fake: &Fake) -> Result<Found> {
     for (key, object) in under("kernelspace/basin/timeline/") {
         let milestone: u64 = timeline::from_key(key)?.try_into()?;
         let says = object.bytes != TOMBSTONE;
-        if says
-            && let event::Entry::Wal { commands, .. } = event::decode_entry(&object.bytes)?
-            && !commands.is_empty()
-        {
+        if says && !event::decode_entry(&object.bytes)?.commands.is_empty() {
             found.asked = found.asked.max(milestone);
         }
         found.events.insert(milestone, says);

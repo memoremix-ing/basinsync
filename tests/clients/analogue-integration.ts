@@ -36,7 +36,7 @@ try{
     return response;
   });
   for(const mode of ["default","parallel","bulk","range","hedged","bulk-parallel","range-parallel","range-prefetch","bidirectional"]){
-    calls.length=0;const restored=await f.recover(bucket,mode,traced);assert.equal(restored.sha384,baseline.sha384);assert.equal(restored.coordinate,baseline.coordinate);assert.equal(restored.crc32c,baseline.crc32c);assert.deepEqual(restored.flows,baseline.flows);
+    calls.length=0;const restored=await f.recover(bucket,mode,traced);assert.deepEqual(restored.state,baseline.state);assert.equal(restored.coordinate,baseline.coordinate);assert.equal(restored.crc32c,baseline.crc32c);assert.deepEqual(restored.flows,baseline.flows);
     if(mode!=="parallel")assert(calls.some(c=>c.method==="GET"&&c.url.pathname.includes(`/${objectKeys.analogue}`)),`${mode} used BulkOrders`);
     if(mode==="range"||mode==="range-parallel"||mode==="range-prefetch")assert(!calls.some(c=>c.method==="HEAD"&&c.url.pathname.includes(`/${objectKeys.analogue}`)),"key locates the manifest without HEAD");
     const singles=calls.filter(c=>c.method==="GET"&&c.url.pathname.includes(`/${objectKeys.timeline}`)).length;
@@ -50,24 +50,24 @@ try{
     assert.notEqual(decoded.range.end,a.range.end);assert.equal(name,indexedKey(1n,65n,a.range.start,a.index.coordinate));
     await f.s3.send(new PutObjectCommand({Bucket:b,Key:name,Body:alternative,IfNoneMatch:"*",Metadata:{"bulkmanifest-range":`bytes=${decoded.range.start}-${decoded.range.end-1}`}}));
     await assert.rejects(()=>f.s3.send(new PutObjectCommand({Bucket:b,Key:indexedKey(1n,65n,a.range.start,a.index.coordinate),Body:original,IfNoneMatch:"*"})),(error:any)=>error.$metadata?.httpStatusCode===412);
-    for(const mode of ["bulk-parallel","range","range-prefetch"])assert.equal((await f.recover(b,mode)).sha384,baseline.sha384);
+    for(const mode of ["bulk-parallel","range","range-prefetch"])assert.deepEqual((await f.recover(b,mode)).state,baseline.state);
     let puts=0;const observed=f.relay(async(request,next)=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.analogue}`))puts++;return next();});
     const resumed=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"10"},observed);await f.stop(resumed.process);assert.equal(puts,0,"resume adopts an equivalent manifest with a different encoded length");
   }
   // A stronger but corrupt candidate must not install a false prefix or poison fallback.
   const corrupt=encodeBulkOrder(1n,events),offset=boundary(decodeBulkOrder(corrupt).index,11)+rangesAt(events[11])[0].offset;corrupt[offset]^=1;
   await put(1,65,corrupt);
-  for(const mode of ["bulk","range","hedged","bulk-parallel","range-parallel","range-prefetch","bidirectional"]){const restored=await f.recover(bucket,mode);assert.equal(restored.sha384,baseline.sha384);}
+  for(const mode of ["bulk","range","hedged","bulk-parallel","range-parallel","range-prefetch","bidirectional"]){const restored=await f.recover(bucket,mode);assert.deepEqual(restored.state,baseline.state);}
   await f.s3.send(new DeleteObjectCommand({Bucket:bucket,Key:key(1n,65n)}));
   const malformed=encodeBulkOrder(1n,events);malformed[malformed.length-1]^=1;
   await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:key(1n,66n),Body:malformed}));
-  assert.equal((await f.recover(bucket,"bulk")).sha384,baseline.sha384);
+  assert.deepEqual((await f.recover(bucket,"bulk")).state,baseline.state);
   const denied=f.relay(async(request,next)=>new URL(request.url).pathname.includes(`/${objectKeys.analogue}`)?new Response(null,{status:503}):next());
-  assert.equal((await f.recover(bucket,"bulk",denied)).sha384,baseline.sha384);
+  assert.deepEqual((await f.recover(bucket,"bulk",denied)).state,baseline.state);
   // Discovery can be arbitrarily slow without preventing direct Timeline progress.
   const gate=Promise.withResolvers<void>();let blocked=false;
   const slow=f.relay(async(request,next)=>{if(new URL(request.url).searchParams.get("prefix")===objectKeys.analogue){blocked=true;await gate.promise;}return next();});
-  const fast=await f.recover(bucket,"bulk",slow);assert.equal(fast.sha384,baseline.sha384);assert(blocked);gate.resolve();
+  const fast=await f.recover(bucket,"bulk",slow);assert.deepEqual(fast.state,baseline.state);assert(blocked);gate.resolve();
   {
     const anchored=await f.bucket();await f.seed(anchored,events.slice(0,16));
     await f.checkpoint(anchored,events.slice(0,16));await f.seed(anchored,events.slice(16),17);
@@ -75,11 +75,11 @@ try{
     await f.s3.send(new PutObjectCommand({Bucket:anchored,Key:key(1n,65n),Body:body,Metadata:{"bulkmanifest-range":`bytes=${decoded.range.start}-${decoded.range.end-1}`}}));
     const reads:{path:string;range:string|null}[]=[];
     const observed=f.relay(async(request,next)=>{if(request.method==="GET")reads.push({path:new URL(request.url).pathname,range:request.headers.get("range")});return next();});
-    assert.equal((await f.recover(anchored,"range",observed)).sha384,baseline.sha384);
-    const twoEnded=await f.recover(anchored,"bidirectional",observed);assert.equal(twoEnded.sha384,baseline.sha384);assert.equal(twoEnded.coordinate,baseline.coordinate);assert.equal(twoEnded.crc32c,baseline.crc32c);
+    assert.deepEqual((await f.recover(anchored,"range",observed)).state,baseline.state);
+    const twoEnded=await f.recover(anchored,"bidirectional",observed);assert.deepEqual(twoEnded.state,baseline.state);assert.equal(twoEnded.coordinate,baseline.coordinate);assert.equal(twoEnded.crc32c,baseline.crc32c);
     assert(reads.some(r=>r.path.includes(`/${objectKeys.analogue}`)&&r.range&&Number(r.range.split("-")[0].slice(6))>=boundary(decoded.index,16)&&Number(r.range.split("-")[0].slice(6))<decoded.range.start),"fetch a useful suffix without its checkpointed prefix");
     assert(!reads.some(r=>r.path.includes(`/${objectKeys.timeline}`)&&timelineFromKey(r.path.slice(r.path.indexOf(objectKeys.timeline)))<=16n),"never re-read the snapshot prefix");
-    const capped=await f.recover(anchored,"range",undefined,false,{BASINSYNC_RECOVERY_MAX_BYTES:String(decoded.range.start-boundary(decoded.index,16))});assert.equal(capped.sha384,baseline.sha384);assert(capped.stats.bulk_gets>0,"a Range suffix can fit even when the full object exceeds the per-response cap");
+    const capped=await f.recover(anchored,"range",undefined,false,{BASINSYNC_RECOVERY_MAX_BYTES:String(decoded.range.start-boundary(decoded.index,16))});assert.deepEqual(capped.state,baseline.state);assert(capped.stats.bulk_gets>0,"a Range suffix can fit even when the full object exceeds the per-response cap");
     await f.s3.send(new DeleteObjectCommand({Bucket:anchored,Key:key(1n,65n)}));
     for(const [low,high] of [[1,25],[25,41],[41,57],[57,65]]){
       const body=encodeBulkOrder(BigInt(low),events.slice(low-1,high-1)),{range}=decodeBulkOrder(body);
@@ -87,7 +87,7 @@ try{
     }
     let individual=0;
     const delayed=f.relay(async(request,next)=>{const url=new URL(request.url);if(url.searchParams.get("prefix")===objectKeys.analogue)await Bun.sleep(40);if(request.method==="GET"&&url.pathname.includes(`/${objectKeys.timeline}`)){individual++;await Bun.sleep(20);}return next();});
-    assert.equal((await f.recover(anchored,"bulk",delayed)).sha384,baseline.sha384);
+    assert.deepEqual((await f.recover(anchored,"bulk",delayed)).state,baseline.state);
     assert(individual<12,`a speculative discovery frontier must retain orders ending behind it: ${individual} individual GETs`);
   }
   // Complete the second order while the first is blocked. Completed future
@@ -123,7 +123,7 @@ try{
         }finally{active--;}
       });
       const restored=await f.recover(b,fault==="none"?"default":"bulk-parallel",observed);
-      assert.equal(restored.sha384,baseline.sha384);assert(second,"LIST discovers the next order before its predecessor finishes");assert.equal(peak,2);assert(!premature,"a completed future order retains its prefetch slot");assert.equal(restored.stats.peak_bulk_downloads,2);
+      assert.deepEqual(restored.state,baseline.state);assert(second,"LIST discovers the next order before its predecessor finishes");assert.equal(peak,2);assert(!premature,"a completed future order retains its prefetch slot");assert.equal(restored.stats.peak_bulk_downloads,2);
       assert.equal(restored.stats.rejected_orders,fault==="none"?0:1,"out-of-order completion is buffered, not ingested early");
     }
     // Footer probes can run beyond the two event-data slots. Hold the first
@@ -144,14 +144,14 @@ try{
           return next();
         }finally{activeData--;}
       });
-      const restored=await f.recover(b,"range-prefetch",ahead);assert.equal(restored.sha384,baseline.sha384);assert.equal(heads,0);assert.equal(seen.size,4);assert.equal(peakData,2);assert(!premature,"future data remains bounded while manifest probes run ahead");assert(restored.stats.peak_bulk_downloads<=2);assert(restored.stats.peak_manifest_reads<=8);
-      const one=await f.recover(b,"range-prefetch",undefined,false,{BASINSYNC_RECOVERY_MANIFEST_CONCURRENCY:"1"});assert.equal(one.sha384,baseline.sha384);assert.equal(one.stats.peak_manifest_reads,1);
+      const restored=await f.recover(b,"range-prefetch",ahead);assert.deepEqual(restored.state,baseline.state);assert.equal(heads,0);assert.equal(seen.size,4);assert.equal(peakData,2);assert(!premature,"future data remains bounded while manifest probes run ahead");assert(restored.stats.peak_bulk_downloads<=2);assert(restored.stats.peak_manifest_reads<=8);
+      const one=await f.recover(b,"range-prefetch",undefined,false,{BASINSYNC_RECOVERY_MANIFEST_CONCURRENCY:"1"});assert.deepEqual(one.state,baseline.state);assert.equal(one.stats.peak_manifest_reads,1);
     }
     const budget=Math.max(...[...bodies.values()].map(body=>body.length));
     const tight=await f.recover(b,"bulk-parallel",undefined,false,{BASINSYNC_RECOVERY_BULK_BUFFER_BYTES:String(budget)});
-    assert.equal(tight.sha384,baseline.sha384);assert(tight.stats.peak_bulk_reserved_bytes<=budget,"in-flight and buffered archives share a byte budget");
-    const singles=await f.recover(b,"bulk-parallel",undefined,false,{BASINSYNC_RECOVERY_BULK_CONCURRENCY:"1"});assert.equal(singles.sha384,baseline.sha384);assert.equal(singles.stats.peak_bulk_downloads,1);
-    const none=await f.recover(b,"range-parallel",undefined,false,{BASINSYNC_RECOVERY_BULK_BUFFER_BYTES:"1"});assert.equal(none.sha384,baseline.sha384);assert.equal(none.stats.bulk_gets,0,"oversized orders fall back without blocking recovery");
+    assert.deepEqual(tight.state,baseline.state);assert(tight.stats.peak_bulk_reserved_bytes<=budget,"in-flight and buffered archives share a byte budget");
+    const singles=await f.recover(b,"bulk-parallel",undefined,false,{BASINSYNC_RECOVERY_BULK_CONCURRENCY:"1"});assert.deepEqual(singles.state,baseline.state);assert.equal(singles.stats.peak_bulk_downloads,1);
+    const none=await f.recover(b,"range-parallel",undefined,false,{BASINSYNC_RECOVERY_BULK_BUFFER_BYTES:"1"});assert.deepEqual(none.state,baseline.state);assert.equal(none.stats.bulk_gets,0,"oversized orders fall back without blocking recovery");
   }
   passed("0zg4 bulk orders", "Rust/TS BulkOrder interoperability, overlapping and contained intervals, bounded recovery modes, exact images, range suffixes, corruption fallback, and nonblocking discovery");
 

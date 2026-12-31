@@ -387,7 +387,7 @@ async fn publish(
                     let span=batch.trace.span.clone();
                     async {
                     batch.trace.publishing();
-                    let snapshot = batch.prepared.as_ref().and_then(|p| p.snapshot());
+                    let snapshot = batch.prepared.as_ref().map(|p| p.snapshot());
                     let mut update = None;
                     let next = match batch.prepared.take() {
                         Some(prepared) => match obs::measured("publish", "timeline", prepared.publish_with_bytes(&bucket, &prefix)).await {
@@ -1554,7 +1554,7 @@ impl Worker {
         published: watch::Sender<timeline::Prefix>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        self.state.open_writers()?;
+        self.state.open()?;
         let targets = self.snapshots;
         targets.send_replace(self.state.snapshot()?);
         let snapshots = targets.subscribe();

@@ -452,13 +452,6 @@ impl Directory {
         self.select(&sql, values, read_grant)
     }
 
-    pub(crate) fn is_empty(&self) -> Result<bool> {
-        let nothing = Filter::default();
-        Ok(self.milestone == BigUint::ZERO
-            && self.keys()?.is_empty()
-            && self.grants_like(&nothing, None, 1)?.is_empty())
-    }
-
     /// Whether what `change` names is there, once it is made. An error says why it can't
     /// be made.
     pub fn accepts<'a>(&self, change: &'a Change) -> Result<BTreeMap<&'a Grant, bool>> {

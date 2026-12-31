@@ -77,10 +77,7 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
         actual.apply_entry(m.clone(), &bytes[selected])?;
         expected.apply_entry(m, original)?;
     }
-    assert_eq!(
-        actual.database.unwrap().image()?,
-        expected.database.unwrap().image()?
-    );
+    assert_eq!(actual.prefix(), expected.prefix());
     assert_eq!(
         index.range(&2u8.into(), &4u8.into())?,
         index.ends[0]..index.ends[2]
@@ -298,10 +295,7 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
     assert_eq!(index.coordinate_at(&order.highest)?, recovered.coordinate);
     assert_eq!(range.start, logical);
     assert_ne!(physical, logical);
-    assert_eq!(
-        recovered.database.unwrap().image()?,
-        expected.database.unwrap().image()?
-    );
+    assert_eq!(recovered.prefix(), expected.prefix());
     Ok(())
 }
 

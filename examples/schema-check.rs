@@ -46,46 +46,7 @@ fn schema(docs: &Path) -> Result<String> {
         }
     }
     ensure!(!out.is_empty(), "no cddl blocks under {}", docs.display());
-    // cddl 0.10.7 rejects every value against a one-element array such as
-    // `[bstr]`; validate `[+ bstr]` and check the count in `exactly_one_frame`.
-    ensure!(
-        out.contains(ONE_FRAME),
-        "docs no longer specify `{ONE_FRAME}`"
-    );
-    Ok(out.replace(ONE_FRAME, "frames: [+ bstr]"))
-}
-
-const ONE_FRAME: &str = "frames: [bstr]";
-
-fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    value
-        .as_map()?
-        .iter()
-        .find(|(k, _)| k.as_text() == Some(key))
-        .map(|(_, v)| v)
-}
-
-/// Each Turso edit holds exactly one logical frame (docs/turso-state.md).
-fn exactly_one_frame(command: &Value) -> Result<()> {
-    let edits = command
-        .as_array()
-        .and_then(|a| a.get(3))
-        .and_then(|q| field(q, "turso"))
-        .and_then(Value::as_map);
-    for (database, edit) in edits.into_iter().flatten() {
-        let frames = field(edit, "logical")
-            .and_then(|l| field(l, "frames"))
-            .and_then(Value::as_array);
-        if let Some(frames) = frames {
-            ensure!(
-                frames.len() == 1,
-                "{} edit holds {} logical frames, not one",
-                database.as_text().unwrap_or("?"),
-                frames.len()
-            );
-        }
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// FlexBuffers to CBOR's data model, per docs/message-schemas.md.
@@ -145,13 +106,6 @@ impl Checker {
                     None,
                 )
                 .map_err(|e| anyhow::anyhow!("{e}"))
-            })
-            .and_then(|()| {
-                if rule == "ingestturso-command" {
-                    exactly_one_frame(value)
-                } else {
-                    Ok(())
-                }
             });
         let entry = self.counts.entry(rule.to_owned()).or_default();
         match outcome {

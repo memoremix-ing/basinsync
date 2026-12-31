@@ -702,9 +702,7 @@ fn appended(fake: &Fake, milestone: u64) -> Result<Option<Vec<(String, BigUint, 
     let Some(object) = store.objects.get(&key) else {
         return Ok(None);
     };
-    let event::Entry::Wal { commands, .. } = event::decode_entry(&object.bytes)? else {
-        bail!("not a journaled edit");
-    };
+    let commands = event::decode_entry(&object.bytes)?.commands;
     let requests = commands.iter().filter_map(|(_, command)| match command {
         event::Command::Deltaflow(request) => Some(request),
         event::Command::Commit(_) => None,
@@ -749,9 +747,7 @@ fn check_readable(fake: &Fake, flows: &BTreeMap<&str, Vec<u64>>) -> Result<()> {
 /// What lacks an event that this event's `commitkernel` covers: Flows by their BulkOrders, and
 /// the Basin by its own, if it has any.
 fn unarchived_by(fake: &Fake, bytes: &[u8]) -> Result<Vec<String>> {
-    let event::Entry::Wal { kernels, .. } = event::decode_entry(bytes)? else {
-        bail!("not a journaled edit");
-    };
+    let kernels = event::decode_entry(bytes)?.kernels;
     let mut needed = BTreeMap::<String, usize>::new();
     let mut covered = 0u64;
     for kernel in kernels {

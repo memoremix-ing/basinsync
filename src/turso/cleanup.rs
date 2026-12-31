@@ -319,18 +319,7 @@ mod tests {
         }
     }
     fn apply(state: &mut timeline::State, prepared: timeline::Prepared) -> Result<()> {
-        let event::Entry::Wal { edit, .. } = event::decode_entry(prepared.bytes())? else {
-            unreachable!()
-        };
-        let base = state
-            .database
-            .as_ref()
-            .map(State::image)
-            .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
-        let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
-        state.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
-        assert_eq!(state.database.as_ref().unwrap().image()?, logical.image()?);
-        Ok(())
+        state.apply_entry(prepared.milestone().clone(), prepared.bytes())
     }
     fn initialize(
         writer: &mut timeline::Stager,
@@ -354,7 +343,7 @@ mod tests {
         apply(&mut replay, prepared.unwrap())?;
         let prepared =
             writer.prepare(vec![commit("f", "2"), commit("f", "3"), commit("g", "2")])?;
-        let snapshot = prepared.snapshot().unwrap();
+        let snapshot = prepared.snapshot();
         apply(&mut replay, prepared)?;
         let work = cleanup::scan(&snapshot, 16, 32)?;
         assert_eq!(
@@ -382,7 +371,7 @@ mod tests {
                 vec![task("f", "2"), task("f", "3"), task("g", "2")],
                 1,
             ))? {
-                last_snapshot = prepared.snapshot().unwrap();
+                last_snapshot = prepared.snapshot();
                 apply(&mut replay, prepared)?;
             }
         }
@@ -483,14 +472,14 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn cleanup_frames_match_internal_operation_and_preserve_snapshot() -> Result<()> {
+    fn cleanup_does_what_it_says_and_preserves_snapshots() -> Result<()> {
         let mut writer = timeline::State::default().into_stager();
         let mut replay = timeline::State::default();
         initialize(&mut writer, &mut replay, &["f"])?;
         let (prepared, _) = writer.prepare_heap(&reserve("f", &[9]))?;
         apply(&mut replay, prepared.unwrap())?;
         let prepared = writer.prepare(vec![commit("f", "2")])?;
-        let old_snapshot = prepared.snapshot().unwrap();
+        let old_snapshot = prepared.snapshot();
         apply(&mut replay, prepared)?;
         let mut command = sweep(vec![task("f", "2")], 1);
         let before = State::from_image(&replay.database.as_ref().unwrap().image()?)?;

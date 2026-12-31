@@ -180,15 +180,11 @@ VersityGW on `PATH`.
 
 The integration oracle ends by validating every stored message the suites left
 in S3 against the docs' CDDL schemas (`examples/schema-check`). Test fixtures
-contribute a few deliberate failures (corrupt roots, legacy events without
-coordinates); compare a rebuild's counts with the reference run's.
-The cddl crate rejects one-element arrays such as `frames: [bstr]`, so the
-checker validates `[+ bstr]` and counts Turso frames itself.
+contribute a few deliberate failures (corrupt roots); compare a rebuild's counts with the reference run's.
 
 Suites must assert only what `docs/` requires: observable responses, bucket
 contents, and documented metrics, never log text or incidental request
-counts. Scenarios for behavior outside the docs, such as legacy single-tuple
-events, run only when `BASINSYNC_SERVER` is unset, so the oracle skips them.
+counts. Scenarios for behavior outside the docs run only when `BASINSYNC_SERVER` is unset, so the oracle skips them.
 
 Agents never see these; apply them to a collected branch:
 

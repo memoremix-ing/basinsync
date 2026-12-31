@@ -53,7 +53,7 @@ as a gap, and keep going.
    documented HTTP API, S3 object layout, configuration, shutdown behavior, and
    metrics, runnable against an S3-compatible endpoint such as VersityGW as
    `docs/development.md` describes, using the codec kit. That includes Epilogue commits, the Basin Timeline, the materialized state in
-   Turso with its logical and physical frame edits,
+   Turso and the rows that events change in it,
    the Heap (shallow and deep, with cleanup, marking, and promotion), Basin
    backups and recovery, KernelSpace backup nodes and their promotion, the
    Analogue BulkOrders and accelerated recovery, and observability. Earlier

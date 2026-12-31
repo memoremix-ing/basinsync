@@ -35,12 +35,12 @@ try{
       for(let first=1;first<=count;first+=16){const high=Math.min(count+1,first+24),body=encodeBulkOrder(BigInt(first),events.slice(first-1,high-1)),{range,index}=decodeBulkOrder(body);await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:key(BigInt(first),BigInt(high),range.start,index.coordinate),Body:body,Metadata:{"bulkmanifest-range":`bytes=${range.start}-${range.end-1}`}}));orders++;if(high===count+1)break;}
     }else{for(const event of events.slice(0,archivedCount)){group.push(event);size+=event.length;if(size>=5*1024*1024)await flush();}await flush();}
     if(Bun.env.RECOVERY_BENCH_OVERLAP&&Bun.env.RECOVERY_BENCH_OVERLAP!=="staggered"){const body=encodeBulkOrder(1n,events),{range,index}=decodeBulkOrder(body);await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:key(1n,BigInt(count+1),range.start,index.coordinate),Body:body,Metadata:{"bulkmanifest-range":`bytes=${range.start}-${range.end-1}`}}));orders++;}
-    const expected=await f.recover(bucket,"sequential");datasets.push({bucket,checkpoint,expected:expected.sha384,orders});
+    const expected=await f.recover(bucket,"sequential");datasets.push({bucket,checkpoint,expected:expected.state,orders});
   }
   for(const profile of profiles){delay=profile.delay;bandwidth=profile.bandwidth;
     for(const dataset of datasets)for(let round=0;round<rounds;round++){
       const order=[...modes.slice(round%modes.length),...modes.slice(0,round%modes.length)];
-      for(const mode of order){reset();const variant=mode.match(/^(bulk-parallel|range-parallel|range-prefetch)-(\d+)$/);const extra:Record<string,string>=variant?{[variant[1]==="range-prefetch"?"BASINSYNC_RECOVERY_MANIFEST_CONCURRENCY":"BASINSYNC_RECOVERY_BULK_CONCURRENCY"]:variant[2]}:{};const result=await f.recover(dataset.bucket,variant?.[1]??mode,proxy,true,extra);assert.equal(result.sha384,dataset.expected);assert.equal(result.milestone,String(count));
+      for(const mode of order){reset();const variant=mode.match(/^(bulk-parallel|range-parallel|range-prefetch)-(\d+)$/);const extra:Record<string,string>=variant?{[variant[1]==="range-prefetch"?"BASINSYNC_RECOVERY_MANIFEST_CONCURRENCY":"BASINSYNC_RECOVERY_BULK_CONCURRENCY"]:variant[2]}:{};const result=await f.recover(dataset.bucket,variant?.[1]??mode,proxy,true,extra);assert.deepEqual(result.state,dataset.expected);assert.equal(result.milestone,String(count));
         // A finished recovery may have cancelled speculative read-only requests at the proxy.
         await eventually(async()=>active,n=>n===0);
         samples.push({profile:profile.name,checkpoint:dataset.checkpoint,orders:dataset.orders,round,mode,...result,bytes,requests:{...requests},peak_requests:peak});

@@ -115,7 +115,7 @@ impl HeapDriver {
             .ok_or_else(|| anyhow::anyhow!("unknown node id {id}"))
     }
     fn db(&self) -> Option<&State> {
-        self.replay.database.as_ref()
+        self.replay.database.as_deref()
     }
     fn row(&self, name: &str) -> Result<super::heap::HeapNode> {
         self.db()

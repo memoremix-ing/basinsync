@@ -272,15 +272,12 @@ enum Class {
 
 /// Classify an event's bytes, and return its Flow commits and parent digest.
 fn classify(bytes: &[u8]) -> Result<(Class, BTreeSet<Commit>, Option<String>)> {
-    let event::Entry::Wal {
+    let event::Entry {
         commands,
-        edit,
         kernels,
+        rows,
         ..
-    } = event::decode_entry(bytes)?
-    else {
-        anyhow::bail!("legacy event");
-    };
+    } = event::decode_entry(bytes)?;
     let mut commits = BTreeSet::new();
     for (_, command) in commands {
         let event::Command::Commit(command) = command else {
@@ -301,7 +298,7 @@ fn classify(bytes: &[u8]) -> Result<(Class, BTreeSet<Commit>, Option<String>)> {
     } else {
         Class::Reservation
     };
-    Ok((class, commits, edit.physical.parent.clone()))
+    Ok((class, commits, basinsync::rows::parent(&rows)?))
 }
 
 /// A held reservation, which the driver publishes as it comes.

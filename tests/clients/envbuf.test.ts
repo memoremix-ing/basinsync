@@ -1,6 +1,6 @@
 import { expect,test } from "bun:test";
 import { all,at,before,concat,wrap,readable,MARGIN, message, nestedMessage, NESTED } from "./envbuf";
-import { encodeWalEvent,encodeTuples,manifestPath,commandFrames,entryDigest,eventEnvelope,trimMargins,rangesAt,eventTuples,editsAt,type WalEdit } from "./events";
+import { encodeEvent,encodeTuples,manifestPath,commandFrames,entryDigest,eventEnvelope,trimMargins,rangesAt,eventTuples } from "./events";
 import { encode,toObject } from "./flexbuffer";
 import { encode as lex } from "./lexidecimal";
 import { sha384 } from "./client";
@@ -58,31 +58,28 @@ test("EnvBuf supports aligned forward/reverse walks, nested magic, and padding v
 });
 test("independent EnvBuf event writer records absolute blob offsets across FlexBuffers width boundaries",()=>{
   const commands=[0,1,7,8,15,16,17,255,256,65535,65536].map((length,i)=>{const blob=new Uint8Array(length).fill(i);return {[`flow-${i}`]:{viewpoint:"1",sha384:sha384(blob),edges:[],context:{},covers:"0",leases:null,blob}};});
-  const bytes=encodeWalEvent(commands,{} as any),ranges=rangesAt(bytes);
+  const bytes=encodeEvent(commands),ranges=rangesAt(bytes);
   expect(eventTuples(bytes).length).toBe(commands.length+1);
   for(const range of ranges){expect(bytes.subarray(range.offset,range.offset+range.length)).toEqual(range.marker.blob);expect(sha384(range.marker.blob)).toBe(range.marker.sha384);}
   const frames=commandFrames(bytes);expect(frames.length).toBe(commands.length+2);expect(eventEnvelope(bytes).end).toBe(bytes.length);for(const frame of frames)expect((frame.end-frame.start)%8).toBe(0);
 });
 
-test("ingestion-only events have one indexed command and no marker ranges",()=>{
-  const edit:WalEdit={version:"test",logical:{base:null,header:new Uint8Array(),frames:[]},physical:{format:"sqlite-wal/1",base:"0",milestone:"1",parent:null,base_sha384:null,segments:[]}};
-  const bytes=encodeWalEvent([],edit);
+test("events of rows alone have one indexed command and no marker ranges",()=>{
+  const bytes=encodeEvent([]);
   expect(all(bytes).length).toBe(1);expect(commandFrames(bytes).length).toBe(2);
-  expect(eventTuples(bytes).map(t=>t[2])).toEqual(["sts/0/databasin/ingestturso"]);
+  expect(eventTuples(bytes).map(t=>t[2])).toEqual(["sts/0/databasin/ingestrows"]);
   expect(rangesAt(bytes)).toEqual([]);
-  expect(editsAt(bytes).turso["default.turso"]).toEqual(edit);
 });
 test("range manifests index each consecutive margin run once at its exclusive end",()=>{
-  const edit:WalEdit={version:"test",logical:{base:null,header:new Uint8Array(),frames:[]},physical:{format:"sqlite-wal/1",base:"0",milestone:"1",parent:null,base_sha384:null,segments:[]}};
   const marker={viewpoint:"1",sha384:sha384(new Uint8Array([1])),blob:new Uint8Array([1]),edges:[],context:{},covers:"0",leases:null};
-  const plain=encodeWalEvent([{flow:marker}],edit),commands=eventTuples(plain),pad={margin:new Uint8Array([255,0,1])};
+  const plain=encodeEvent([{flow:marker}]),commands=eventTuples(plain),pad={margin:new Uint8Array([255,0,1])};
   const bytes=encodeTuples([pad,pad,commands[0],pad,pad,commands[1],pad,pad]);
   const frames=commandFrames(bytes),manifest=frames.at(-1)!,index=(toObject(new Uint8Array(manifest.content)) as any[])[3].envelopes;
   const marginEnds=[frames[1].end,frames[4].end,frames[7].end].map(n=>lex(BigInt(n-8)));
   expect(Object.keys(index).filter(key=>index[key]===null)).toEqual(marginEnds);
   expect(Object.keys(index).length).toBe(5);expect(index[lex(BigInt(frames[0].end-8))]).toBeUndefined();
   const padded=concat([bytes,wrap(new Uint8Array(),MARGIN)]);
-  expect(eventTuples(padded)).toEqual(commands);expect(editsAt(padded).turso["default.turso"]).toEqual(edit);
+  expect(eventTuples(padded)).toEqual(commands);
   const ranges=rangesAt(padded);expect(ranges.length).toBe(1);expect(ranges[0].marker).toEqual(marker);
   expect(padded.subarray(ranges[0].offset,ranges[0].offset+ranges[0].length)).toEqual(marker.blob);
   const prefix=commands[0].slice(0,3);
@@ -109,8 +106,7 @@ test("empty raw messages and empty margin are framed above the tombstone floor",
 });
 
 test("Timeline identity excludes trailing margins while manifest ranges stay fixed",()=>{
-  const commands=[[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]];
-  const bytes=encodeTuples(commands),identity=entryDigest(bytes),last=commandFrames(bytes).at(-1)!;
+  const bytes=encodeEvent([]),identity=entryDigest(bytes),last=commandFrames(bytes).at(-1)!;
   expect(identity).toBe(sha384(bytes));
   for(const counter of [0n,1n,256n,(1n<<64n)-1n]){
     const message=new Uint8Array(8);new DataView(message.buffer).setBigUint64(0,counter,true);
@@ -123,7 +119,7 @@ test("Timeline identity excludes trailing margins while manifest ranges stay fix
 test("concatenated DeltaEvents preserve borrowed feeds, relative manifests, and blob ranges",()=>{
   const inputs=[1,17,256].map(length=>{
     const blob=new Uint8Array(length).fill(length%251);
-    return encodeWalEvent([{flow:{viewpoint:"1",sha384:sha384(blob),blob,edges:[],context:{},covers:"0",leases:null}}],{} as any);
+    return encodeEvent([{flow:{viewpoint:"1",sha384:sha384(blob),blob,edges:[],context:{},covers:"0",leases:null}}]);
   });
   const bytes=concat([wrap(new Uint8Array([1]),MARGIN),...inputs]),frames=all(bytes);
   expect(frames.map(f=>f.format)).toEqual([MARGIN,NESTED,NESTED,NESTED]);
@@ -147,7 +143,7 @@ test("concatenated DeltaEvents preserve borrowed feeds, relative manifests, and 
 });
 
 test("external storage margins leave the complete event stable and reject other suffixes",()=>{
-  const stored=encodeTuples([[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]],0n),plain=trimMargins(stored);
+  const stored=encodeEvent([],0n),plain=trimMargins(stored);
   expect(all(stored).map(f=>f.format)).toEqual([NESTED]);
   expect(entryDigest(stored)).toBe(sha384(plain));
   for(const margins of [[],[wrap(new Uint8Array(1),MARGIN)],[wrap(new Uint8Array(8),MARGIN),wrap(new Uint8Array(9),MARGIN)]]){

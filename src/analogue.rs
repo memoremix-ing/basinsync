@@ -502,12 +502,10 @@ impl Builder {
             "noncontiguous BulkOrder append"
         );
         event::envelope(bytes)?;
-        if let Some(coordinate) = event::coordinate(bytes)? {
-            ensure!(
-                coordinate == &self.index.coordinate + self.body.len(),
-                "BulkOrder coordinate gap"
-            );
-        }
+        ensure!(
+            event::coordinate(bytes)? == &self.index.coordinate + self.body.len(),
+            "BulkOrder coordinate gap"
+        );
         ensure!(
             self.body.len().is_multiple_of(1usize << (bytes[3] & 31)),
             "event alignment incompatible with BulkOrder boundary"
@@ -587,12 +585,10 @@ pub fn decode(bytes: &[u8], order: &Order) -> Result<Index> {
             event::coordinate_length(event)? == event.len(),
             "BulkOrder event has trailing margins"
         );
-        if let Some(coordinate) = event::coordinate(event)? {
-            ensure!(
-                coordinate == &index.coordinate + previous,
-                "BulkOrder event coordinate mismatch"
-            );
-        }
+        ensure!(
+            event::coordinate(event)? == &index.coordinate + previous,
+            "BulkOrder event coordinate mismatch"
+        );
         previous = *end;
     }
     Ok(index)

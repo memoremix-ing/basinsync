@@ -1,12 +1,12 @@
 import {expect,test} from "bun:test";
 import {encodeBulkOrder,decodeBulkOrder,decodeManifest,key,fromKey,eventCoordinate,coordinateLength} from "./bulkorder";
-import {encodeTuples,entryDigest,trimMargins} from "./events";
+import {encodeEvent,encodeTuples,entryDigest,eventTuples,trimMargins} from "./events";
 import {at,all,concat,wrap,MARGIN,nestedMessage} from "./envbuf";
 import {encode} from "./flexbuffer";
 import { objectKeys } from "./object-keys";
 import {vectors} from "./vectors";
 
-const event=encodeTuples([[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]]);
+const event=encodeEvent([]);
 test("dense BulkOrder index retains nested event boundaries and arbitrary-precision lowest",()=>{
   for(const lowest of [1n,42n,65535n,1n<<256n])for(const count of [1,2,3,4,255,256]){
     const bytes=encodeBulkOrder(lowest,Array(count).fill(event));const {index,events,range}=decodeBulkOrder(bytes);
@@ -34,8 +34,8 @@ test("v0 key is independent of the BulkManifest representation and length",()=>{
 });
 
 test("byte coordinates retain bigint precision and exclude length-changing margins",()=>{
-  const coordinate=1n<<256n,command=[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}];
-  const first=encodeTuples([command],coordinate),second=encodeTuples([command],coordinate+BigInt(coordinateLength(first)));
+  const coordinate=1n<<256n;
+  const first=encodeEvent([],coordinate),second=encodeEvent([],coordinate+BigInt(coordinateLength(first)));
   const bytes=encodeBulkOrder(42n,[first,second]),decoded=decodeBulkOrder(bytes);
   expect(decoded.index.coordinate).toBe(coordinate);
   expect(fromKey(key(42n,44n,decoded.range.start,coordinate)).coordinate).toBe(coordinate);
@@ -47,7 +47,7 @@ test("byte coordinates retain bigint precision and exclude length-changing margi
 });
 
 test("trimming preserves internal margins, messages, alignment, and digest",()=>{
-  const original=encodeTuples([{margin:new Uint8Array([1,2,3])},[Symbol.species,"sync.memoremix.com","sts/0/databasin/ingestturso",{turso:{}}]],0n);
+  const original=encodeTuples([{margin:new Uint8Array([1,2,3])},...eventTuples(event)],0n);
   const trimmed=trimMargins(original);
   expect(trimMargins(trimmed)).toBe(trimmed);
   expect(entryDigest(trimmed)).toBe(entryDigest(original));

@@ -52,10 +52,7 @@ pub(crate) fn progress(conn: &Arc<Connection>) -> Result<Progress> {
 }
 /// How far a published state's Basin has been compacted.
 pub fn reached(snapshot: &timeline::Snapshot) -> Result<Progress> {
-    match &snapshot.kernel_view {
-        Some(view) => progress(&view.connect()?),
-        None => Ok(Progress::default()),
-    }
+    progress(&snapshot.kernel_view.connect()?)
 }
 
 /// One change to the Basin's compaction, which has an event of its own.
@@ -327,8 +324,7 @@ impl Rounds {
     /// The published state's `kernel.turso`.
     fn state(&self) -> Result<Arc<Connection>> {
         let snapshot = self.snapshots.borrow().clone().context("no state yet")?;
-        let view = snapshot.kernel_view.context("missing kernel snapshot")?;
-        view.connect()
+        snapshot.kernel_view.connect()
     }
     async fn take(&self, step: Step) -> Result<()> {
         crate::backup::internal(&self.queue, Operation::Compact(step)).await?;
@@ -337,7 +333,7 @@ impl Rounds {
 
     /// Do what is due, if anything. Whether there may be more to do at once.
     async fn work(&self, search: &mut Search) -> Result<bool> {
-        let view = (self.snapshots.borrow().as_ref()).and_then(|s| s.kernel_view.clone());
+        let view = (self.snapshots.borrow().as_ref()).map(|s| s.kernel_view.clone());
         let Some(view) = view else {
             return Ok(false);
         };
@@ -373,7 +369,7 @@ impl Rounds {
         };
         let (backup, needed) = {
             let view = self.snapshots.borrow().clone();
-            let view = view.and_then(|snapshot| snapshot.kernel_view);
+            let view = view.map(|snapshot| snapshot.kernel_view);
             let backups = committed(&view.context("missing kernel snapshot")?)?;
             let covering = backups.into_iter().filter(|b| b.covered >= now.requested);
             let mut needed = now.requested.clone();

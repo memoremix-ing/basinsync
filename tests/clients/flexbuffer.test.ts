@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { Builder, encode, toObject, toReference, VT_BLOB, VT_VECTOR_UINT } from "./flexbuffer";
+import { Builder, encode, toObject, toReference, VT_BLOB, VT_VECTOR, VT_VECTOR_UINT } from "./flexbuffer";
 import { WELL_KNOWN_BY_NAME } from "./symbols";
 import { vectors } from "./vectors";
 
@@ -70,4 +70,10 @@ test("keeps blobs exact and map keys prototype-safe", () => {
   expect(toObject<Uint8Array>(encode(bytes))).toEqual(new Uint8Array([0, 255, 128]));
   const object = { ["__proto__"]: { value: 1n }, constructor: Symbol.species };
   expect(toObject<typeof object>(encode(object))).toEqual(object);
+});
+
+test("lists of strings are untyped, so that wide offsets don't change how their lengths are read", () => {
+  const value = [["a"], "x".repeat(70_000), ["a", "b"]];
+  expect(rootType(encode(["a", "b"]))).toBe(VT_VECTOR);
+  expect(toObject<typeof value>(encode(value))).toEqual(value);
 });

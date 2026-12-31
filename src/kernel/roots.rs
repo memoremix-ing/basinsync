@@ -80,9 +80,7 @@ impl Index {
         Ok(graph)
     }
     fn in_event(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        let event::Entry::Wal { kernels, .. } = event::decode_entry(bytes)? else {
-            anyhow::bail!("kernel root requires commitkernel");
-        };
+        let kernels = event::decode_entry(bytes)?.kernels;
         let mut found = kernels
             .into_iter()
             .filter(|c| c.viewpoint == self.viewpoint.decimal());

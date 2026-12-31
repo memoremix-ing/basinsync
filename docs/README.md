@@ -20,7 +20,6 @@
 [diy/0zgd/261226-flow-compaction]: <diy/0zgd/261226-flow-compaction/README.md>
 [diy/0zge/261226-flow-branching]: <diy/0zge/261226-flow-branching/README.md>
 [diy/0zge/261226-kernel-compaction]: <diy/0zge/261226-kernel-compaction/README.md>
-[diy/0zgf/261231-rows-in-events]: <diy/0zgf/261231-rows-in-events/README.md>
 [flow]: <glossary/flow.md>
 [follower]: <glossary/follower.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -88,9 +87,6 @@ Go on from any point of a *Flow*[~][flow] in another, without a copy, with
 
 Discard what the *Basin*[~][basin] keeps for itself with
 *Kernel compaction*[~][diy/0zge/261226-kernel-compaction].
-
-Say what each event changes in a form that any engine can take with
-*Rows in events*[~][diy/0zgf/261231-rows-in-events].
 
 Audit storage layouts in the *object-key reference*[~][object-keys], and stored
 messages against the *message schemas*[~][message-schemas].

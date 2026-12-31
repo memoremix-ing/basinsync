@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use basinsync::{analogue, follower::Site, recovery, timeline};
+use basinsync::{analogue, follower::Site, recovery, timeline, turso};
 use s3::{Bucket, Region, creds::Credentials};
 use std::io::{Read, Write};
 
@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
             std::io::stdin().read_to_end(&mut bytes)?;
             let mut next: num_bigint::BigUint = args.get(2).context("missing lowest")?.parse()?;
             let first = &bytes[..basinsync::envbuf::at(&bytes, 0)?.end];
-            let coordinate = basinsync::event::coordinate(first)?.unwrap_or_default();
+            let coordinate = basinsync::event::coordinate(first)?;
             let mut builder = analogue::Builder::new(analogue::End {
                 milestone: &next - 1u8,
                 coordinate,
@@ -86,17 +86,26 @@ async fn main() -> Result<()> {
             let started = std::time::Instant::now();
             let state = timeline::recover_with(&Site::new(&bucket), config).await?;
             let elapsed = started.elapsed();
-            let database = state.database.context("empty recovery")?;
+            if let Some(directory) = args.get(3) {
+                for (name, database) in [
+                    ("default.turso", &state.database),
+                    ("kernel.turso", &state.kernel_database),
+                ] {
+                    if let Some(database) = database {
+                        let path = std::path::Path::new(directory).join(name);
+                        std::fs::write(path, database.image()?)?;
+                    }
+                }
+            }
+            let database = state.database.as_ref().context("empty recovery")?;
             let flows: std::collections::BTreeMap<_, _> = database
                 .flows()?
                 .into_iter()
                 .map(|(flow, point)| (flow, point.decimal()))
                 .collect();
-            let kernel = state.kernel_database.as_ref().map(|db| db.image());
-            let kernel = kernel.transpose()?.map(|b| basinsync::event::digest(&b));
             println!(
                 "{}",
-                serde_json::json!({"kernel_sha384":kernel,"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"sha384":basinsync::event::digest(&database.image()?),"flows":flows,"stats":state.recovery_stats})
+                serde_json::json!({"turso_version":turso::VERSION,"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"state":state.summary.state(),"flows":flows,"stats":state.recovery_stats})
             );
         }
         _ => anyhow::bail!("expected --generate, --pack, --decode, or --recover"),

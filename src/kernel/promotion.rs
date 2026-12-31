@@ -277,7 +277,7 @@ async fn work(
     let view = targets
         .borrow()
         .as_ref()
-        .and_then(|s| s.kernel_view.clone())
+        .map(|s| s.kernel_view.clone())
         .context("missing kernel promotion snapshot")?;
     let pinned = view.clone();
     let indices = tokio::task::spawn_blocking(move || pending(&pinned, limits)).await??;
@@ -333,7 +333,7 @@ pub(crate) async fn cycle(
     let view = targets
         .borrow()
         .as_ref()
-        .and_then(|s| s.kernel_view.clone())
+        .map(|s| s.kernel_view.clone())
         .context("missing kernel promotion snapshot")?;
     let eligible=tokio::task::spawn_blocking(move || {
         let conn=view.connect()?;let mut ids=BTreeSet::new();
@@ -450,7 +450,7 @@ mod tests {
                 },
             )]),
         }])?;
-        let snapshot = first.snapshot().unwrap();
+        let snapshot = first.snapshot();
         let graph = Graph::new(
             &snapshot.prefix,
             BTreeMap::from([
@@ -464,8 +464,8 @@ mod tests {
                 (
                     ID.into(),
                     Node::new(
-                        snapshot.kernel_view.as_ref().unwrap().image()?.len() as u64,
-                        event::digest(&snapshot.kernel_view.as_ref().unwrap().image()?),
+                        snapshot.kernel_view.image()?.len() as u64,
+                        event::digest(&snapshot.kernel_view.image()?),
                     ),
                 ),
             ]),
@@ -486,31 +486,15 @@ mod tests {
             index,
         };
         let (committed, _) = stager.prepare_kernel(Operation::Commit { command, etags })?;
-        valid_task(
-            &committed
-                .snapshot()
-                .unwrap()
-                .kernel_view
-                .unwrap()
-                .connect()?,
-            &task,
-        )?;
+        valid_task(&committed.snapshot().kernel_view.connect()?, &task)?;
         Ok((stager, vec![first, reserved, committed], task))
     }
     #[test]
     fn task_identity_is_bound_to_index_and_source_checksum() -> Result<()> {
         let (_, events, mut task) = initial()?;
-        let state = turso::State::from_image(
-            &events
-                .last()
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .kernel_view
-                .unwrap()
-                .image()?,
-        )?
-        .writable()?;
+        let state =
+            turso::State::from_image(&events.last().unwrap().snapshot().kernel_view.image()?)?;
+        let state = turso::writer::Writer::resume(state)?;
         let conn = state.connection();
         valid_task(conn, &task)?;
         task.blob.insert(0, 0);
@@ -523,7 +507,7 @@ mod tests {
     #[test]
     fn bounded_phases_recheck_proofs_and_replay_both_databases() -> Result<()> {
         let (mut stager, mut events, task) = initial()?;
-        let initial_activity = events.last().unwrap().snapshot().unwrap().activity;
+        let initial_activity = events.last().unwrap().snapshot().activity;
         let signed = Change::Signed(ConfirmedSign { task: task.clone() });
         let prefix = stager.prefix();
         assert!(
@@ -533,13 +517,7 @@ mod tests {
         );
         assert_eq!(stager.prefix(), prefix);
         let row = scan(
-            &events
-                .last()
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .kernel_view
-                .unwrap(),
+            &events.last().unwrap().snapshot().kernel_view,
             limits(),
             &task,
         )?
@@ -578,13 +556,7 @@ mod tests {
             );
         }
         let marked = scan(
-            &events
-                .last()
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .kernel_view
-                .unwrap(),
+            &events.last().unwrap().snapshot().kernel_view,
             limits(),
             &task,
         )?
@@ -609,8 +581,8 @@ mod tests {
             }
         }
         events.push(stager.prepare_kernel(Operation::Promote(signed.clone()))?.0);
-        let last = events.last().unwrap().snapshot().unwrap();
-        assert!(scan(&last.kernel_view.clone().unwrap(), limits(), &task)?.is_empty());
+        let last = events.last().unwrap().snapshot();
+        assert!(scan(&last.kernel_view, limits(), &task)?.is_empty());
         assert_eq!(
             last.activity, initial_activity,
             "promotion bookkeeping must not recursively trigger backups"
@@ -620,42 +592,9 @@ mod tests {
         assert_eq!(stager.prefix(), prefix);
         let mut replay = timeline::State::default();
         for (i, event) in events.iter().enumerate() {
-            let event::Entry::Wal {
-                edit,
-                kernel: Some(kernel),
-                ..
-            } = event::decode_entry(event.bytes())?
-            else {
-                panic!()
-            };
-            for (id, edit) in [(turso::ID, edit), (ID, kernel)] {
-                let before = match &edit.logical.base {
-                    Some(base) => base.0.clone(),
-                    None => {
-                        if id == ID {
-                            replay.kernel_database.as_ref().unwrap().image()?
-                        } else {
-                            replay.database.as_ref().unwrap().image()?
-                        }
-                    }
-                };
-                let before = turso::State::from_image(&before)?;
-                let logical = turso::State::ingest_logical(&before, &edit.logical)?;
-                let physical =
-                    edit.physical
-                        .ingest(&before, &replay.milestone, replay.head.as_deref())?;
-                assert!(
-                    logical.image()? == physical.image()?,
-                    "{id}: promotion frames disagree"
-                );
-            }
             replay.apply_entry((i as u64 + 1).into(), event.bytes())?;
         }
         assert_eq!(replay.prefix(), stager.prefix());
-        assert_eq!(
-            replay.kernel_database.as_ref().unwrap().image()?,
-            last.kernel_view.unwrap().image()?
-        );
         Ok(())
     }
 }

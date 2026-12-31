@@ -351,6 +351,19 @@ fn collection(it: &Collection) -> flex::Value<'_> {
     ]))
 }
 
+const BODY: &[&str] = &["rules", "milestone", "parent", "state", "schema", "edits"];
+fn parent_in(body: &Map) -> Result<Option<String>> {
+    let parent = body.get("parent")?;
+    Ok(match parent.flexbuffer_type().is_null() {
+        true => None,
+        false => Some(parent.get_str()?.to_owned()),
+    })
+}
+/// The digest of the event before the one with this command.
+pub fn parent(bytes: &[u8]) -> Result<Option<String>> {
+    let body = crate::event::tuple(bytes)?.index(3)?;
+    parent_in(&Map::of(body, BODY)?)
+}
 impl Event {
     /// The command, for what is `after` it.
     pub fn encode(&self, after: &Summary) -> Result<Vec<u8>> {
@@ -429,10 +442,7 @@ impl Event {
     pub fn decode(bytes: &[u8], before: &Summary) -> Result<(Self, Summary)> {
         let tuple = crate::event::tuple(bytes)?;
         ensure!(tuple.index(2)?.get_str()? == COMMAND, "expected ingestrows");
-        let body = Map::of(
-            tuple.index(3)?,
-            &["rules", "milestone", "parent", "state", "schema", "edits"],
-        )?;
+        let body = Map::of(tuple.index(3)?, BODY)?;
         ensure!(
             body.text("rules")? == RULES,
             "rules that this build doesn't know"
@@ -442,11 +452,7 @@ impl Event {
             milestone.to_string() == body.text("milestone")?,
             "noncanonical Milestone"
         );
-        let parent = body.get("parent")?;
-        let parent = match parent.flexbuffer_type().is_null() {
-            true => None,
-            false => Some(parent.get_str()?.to_owned()),
-        };
+        let parent = parent_in(&body)?;
         let mut changes = Changes::default();
         let mut schemas = Cow::Borrowed(before.schemas());
         for pair in body.get("schema")?.get_vector()?.iter() {

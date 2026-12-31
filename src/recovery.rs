@@ -419,12 +419,11 @@ async fn get_order(
                 .get(range.clone())
                 .context("BulkOrder index outside response")?,
         )?;
-        if let Some(coordinate) = crate::event::coordinate(&bytes[range.clone()])? {
-            ensure!(
-                coordinate == &index.coordinate + index.boundary(i),
-                "BulkOrder event coordinate mismatch"
-            );
-        }
+        ensure!(
+            crate::event::coordinate(&bytes[range.clone()])?
+                == &index.coordinate + index.boundary(i),
+            "BulkOrder event coordinate mismatch"
+        );
         ensure!(
             crate::event::coordinate_length(&bytes[range.clone()])? == range.len(),
             "BulkOrder logical end mismatch"
@@ -502,7 +501,7 @@ async fn get_coordinate_order(
         );
         let range = frame.start..frame.end;
         ensure!(
-            crate::event::coordinate(&bytes[range.clone()])? == Some(coordinate.clone()),
+            crate::event::coordinate(&bytes[range.clone()])? == coordinate,
             "archive byte coordinate mismatch"
         );
         ensure!(
@@ -729,7 +728,7 @@ pub async fn replay(
                     if low > tail || slots >= bulk_window || cache_reading.contains(&low) { break; }
                     let known_coordinate = if low==cursor {Some(state.coordinate.clone())} else {
                         active.values().find(|a|a.range.end==low).and_then(|a|a.end_coordinate.clone())
-                            .or_else(|| waiting.get(&low).and_then(|e|crate::event::coordinate(&e.bytes[e.range.clone()]).ok().flatten()))
+                            .or_else(|| waiting.get(&low).and_then(|e|crate::event::coordinate(&e.bytes[e.range.clone()]).ok()))
                     };
                     let suffix=cache.as_ref().and_then(|cache|cache.suffix(&tail,&cursor));
                     let reservation = |candidate: &Candidate| -> Option<usize> {

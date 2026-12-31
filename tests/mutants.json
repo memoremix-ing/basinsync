@@ -705,9 +705,9 @@
     "cargo": ["test", "--locked", "--lib", "auth::tests::invalid_changes_are_refused"]
   },
   {
-    "name": "auth: replay takes any auth edit",
-    "edits": [["src/timeline.rs", "&& self.auth.led_to(change, &after)?,", "&& (self.auth.led_to(change, &after)? || true),"]],
-    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_edits_that_are_not_the_change"]
+    "name": "auth: replay takes any change of auth rows",
+    "edits": [["src/timeline.rs", "&& auth.led_to(change, &after)?,", "&& (auth.led_to(change, &after)? || true),"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_change"]
   },
   {
     "name": "auth: OpenFGA requests must name the model",
@@ -751,7 +751,7 @@
   },
   {
     "name": "auth: replay keeps the grants as they were",
-    "edits": [["src/timeline.rs", "                    self.auth = Arc::new(directory);\n", ""]],
+    "edits": [["src/timeline.rs", "            self.auth = Arc::new(Directory::open(databases[2].snapshot()?.connect()?)?);\n", ""]],
     "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
   },
   {
@@ -761,7 +761,7 @@
   },
   {
     "name": "auth: a version of the grants changes with the next",
-    "edits": [["src/timeline.rs", "Directory::open(writer.snapshot()?.connect()?)?", "Directory::open(writer.connection().clone())?"]],
+    "edits": [["src/timeline.rs", "Directory::open(databases[2].snapshot()?.connect()?)?", "Directory::open(databases[2].connection().clone())?"]],
     "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
   },
   {
@@ -783,19 +783,24 @@
     "scenarios": ["auth-integration", "OpenFGA's own client"]
   },
   {
-    "name": "files: pages install over a later version",
+    "name": "files: writes go over a later version",
     "edits": [["src/turso/cow.rs", "(generation == self.generation).then(|| self.store.clone())", "Some(self.store.clone()).filter(|_| generation < u64::MAX)"]],
-    "cargo": ["test", "--locked", "--lib", "turso::cow::branch_tests::installs_on_any_version_leave_the_others"]
+    "cargo": ["test", "--locked", "--lib", "turso::cow::branch_tests::writes_after_any_version_leave_the_others"]
   },
   {
-    "name": "files: a refused install stays in the version before it",
-    "edits": [["src/turso/cow.rs", "        store.seal();\n        written?;\n", "        written?;\n        store.seal();\n"]],
-    "cargo": ["test", "--locked", "--lib", "turso::cow::branch_tests::installs_on_any_version_leave_the_others"]
+    "name": "files: a loaded database is copied",
+    "edits": [["src/turso/writer.rs", "match view.latest() {", "match view.latest().filter(|_| false) {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::writer::tests::a_loaded_database_goes_on_in_its_file"]
   },
   {
-    "name": "files: a new leader copies its databases",
-    "edits": [["src/turso/wal.rs", "match view.latest() {", "match view.latest().filter(|_| false) {"]],
+    "name": "files: a server that follows copies its databases",
+    "edits": [["src/turso/writer.rs", "        self.cursor = milestone.clone();\n", "        self.cursor = milestone.clone();\n        *self = Self::restore(self.savepoint()?)?;\n"]],
     "cargo": ["test", "--locked", "--lib", "timeline::tests::a_follower_that_leads_goes_on_in_its_files"]
+  },
+  {
+    "name": "replay: rows stay out of their file until someone reads it",
+    "edits": [["src/turso/writer.rs", "if *ahead >= AHEAD {", "if *ahead >= AHEAD && false {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::writer::tests::followers_have_the_rows_of_the_leader"]
   },
   {
     "name": "files: the engine syncs its logs",
@@ -1722,29 +1727,54 @@
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_state_a_milestone_that_has_what_they_say"]
   },
   {
-    "name": "replay: the first of a page's writes stays",
-    "edits": [["src/turso/wal.rs", "transaction.insert(fw(0) as u64, frame[24..].to_vec());", "transaction.entry(fw(0) as u64).or_insert(frame[24..].to_vec());"]],
-    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+    "name": "replay: rows go only after others come",
+    "edits": [["src/turso/rows.rs", "for (table, key, (old, _)) in tables(database).flat_map(change) {", "for (table, key, (old, new)) in tables(database).flat_map(change) {"], ["src/turso/rows.rs", "        if old.is_some() {\n            rows.each(&table.delete,", "        if old.is_some() && new.is_none() {\n            rows.each(&table.delete,"]],
+    "cargo": ["test", "--locked", "--lib", "turso::writer::tests::followers_have_the_rows_of_the_leader"]
   },
   {
-    "name": "replay: pages past a file's end stay",
-    "edits": [["src/turso/wal.rs", "pages.retain(|&number, _| number <= fw(4) as u64);", ""]],
-    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+    "name": "replay: what is undone stays",
+    "edits": [["src/turso/writer.rs", "let _ = self.connection().execute(\"ROLLBACK\");", "let _ = self.connection().execute(\"COMMIT\");"]],
+    "cargo": ["test", "--locked", "--lib", "turso::writer::tests::followers_have_the_rows_of_the_leader"]
   },
   {
-    "name": "replay: a damaged page is taken",
-    "edits": [["src/turso/wal.rs", "ensure!(crc == (fw(16), fw(20)), \"WAL frame checksum\");", ""]],
-    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+    "name": "replay: a snapshot lacks what isn't in its file yet",
+    "edits": [["src/turso/writer.rs", "if self.ahead.load(Ordering::Relaxed) > 0 {", "if false {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::writer::tests::followers_have_the_rows_of_the_leader"]
   },
   {
-    "name": "replay: pages that were not committed are taken",
-    "edits": [["src/turso/wal.rs", "ensure!(committed && transaction.is_empty(), \"uncommitted WAL tail\");", ""]],
-    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+    "name": "replay: old rows are read after the change",
+    "edits": [["src/turso/writer.rs", "&self.before, &self.after)", "&self.after, &self.after)"]],
+    "cargo": ["test", "--locked", "--lib", "turso::writer::tests::followers_have_the_rows_of_the_leader"]
   },
   {
-    "name": "replay: only the first of a log's segments is read",
-    "edits": [["src/turso/wal.rs", "for segment in &self.segments {", "for segment in self.segments.iter().take(1) {"]],
-    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+    "name": "replay: a refused event stays in one database",
+    "edits": [["src/timeline.rs", "databases.iter().for_each(|database| database.undo());", "databases.iter().skip(1).for_each(|database| database.undo());"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::a_refused_event_changes_no_database"]
+  },
+  {
+    "name": "replay: a new database keeps what it began with",
+    "edits": [["src/turso/writer.rs", "        if self.is_new() {\n            super::rows::clear(", "        if false {\n            super::rows::clear("]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::a_refused_event_changes_no_database"]
+  },
+  {
+    "name": "replay: another row than was there is changed",
+    "edits": [["src/turso/rows.rs", "table.get(rows, key)? == *old,", "table.get(rows, key)? == *old || true,"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::altered_rows_refuse_the_next_event_that_changes_them"]
+  },
+  {
+    "name": "replay: a Milestone is a machine's number",
+    "edits": [["src/turso/writer.rs", "Value::build_text(milestone.to_string())", "Value::build_text((milestone % u64::MAX).to_string())"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::counters_pass_what_machines_count_to"]
+  },
+  {
+    "name": "replay: rows needn't be what the commands do",
+    "edits": [["src/timeline.rs", "        self.draft.verify(databases[0])?;\n        validate_locations(databases[0], self.milestone, self.ranges)?;\n", ""]],
+    "cargo": ["test", "--locked", "--test", "events", "commands_out_of_order_or_of_another_kind_fail_atomically"]
+  },
+  {
+    "name": "replay: a leader's old rows are the ones before the last event",
+    "edits": [["src/turso/writer.rs", "        self.before.conn.execute(\"COMMIT\")?;\n        self.checkpoint()?;\n", "        self.checkpoint()?;\n"]],
+    "cargo": ["test", "--locked", "--test", "events", "batches_replay_at_every_prefix"]
   },
   {
     "name": "pointers: a revision that isn't the allocation's passes",
@@ -1877,6 +1907,16 @@
     "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
   },
   {
+    "name": "rows: a name may have a zero byte",
+    "edits": [["src/rows.rs", ".all(|name| !name.contains('\\0'))", ".all(|name| !name.contains('\\0') || true)"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+  },
+  {
+    "name": "rows: the TypeScript reader takes a null for a default",
+    "edits": [["tests/clients/rows.ts", "row.has(f.id) ? row.get(f.id)! : f.default", "row.get(f.id) ?? f.default"]],
+    "bun": ["test", "tests/clients/rows.test.ts", "-t", "a null is a value"]
+  },
+  {
     "name": "rows: a default may be spelled out",
     "edits": [["src/rows.rs", "*value != it.field(*id)?.default", "true || *value != it.field(*id)?.default"]],
     "cargo": ["test", "--locked", "--lib", "rows::tests::rows_have_one_form"]
@@ -1903,37 +1943,32 @@
   },
   {
     "name": "rows: rows of another Milestone are taken",
-    "edits": [["src/timeline.rs", "event.milestone == milestone && event.parent == self.head", "event.parent == self.head"]],
+    "edits": [["src/timeline.rs", "rows.milestone == milestone && rows.parent == self.head", "rows.parent == self.head"]],
     "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
   },
   {
     "name": "rows: rows after another event are taken",
-    "edits": [["src/timeline.rs", "event.milestone == milestone && event.parent == self.head", "event.milestone == milestone"]],
+    "edits": [["src/timeline.rs", "rows.milestone == milestone && rows.parent == self.head", "rows.milestone == milestone"]],
     "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
   },
   {
-    "name": "rows: rows aren't compared with what pages change",
-    "edits": [["src/turso/rows.rs", "ensure!(made == *changes,", "ensure!(true || made == *changes,"]],
+    "name": "rows: an event may have rows of a database that it doesn't change",
+    "edits": [["src/turso/rows.rs", "changes.rows.keys().all(|(id, _)| known.contains(id)),", "changes.rows.keys().all(|(id, _)| known.contains(id) || true),"]],
     "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
   },
   {
-    "name": "rows: what was there is read after the change",
-    "edits": [["src/turso/wal.rs", "&logical, &self.before, &self.after)", "&logical, &self.after, &self.after)"]],
-    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
+    "name": "flexbuffers: a list of strings is typed",
+    "edits": [["tests/clients/flexbuffer.ts", "if (vectorType === VT_STRING) typed = false;", ""]],
+    "bun": ["test", "tests/clients/flexbuffer.test.ts", "-t", "lists of strings are untyped"]
   },
   {
-    "name": "rows: a name may have a zero byte",
-    "edits": [["src/rows.rs", ".all(|name| !name.contains('\\0'))", ".all(|name| !name.contains('\\0') || true)"]],
-    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+    "name": "replay: databases don't wait for the index of recent events",
+    "edits": [["src/timeline.rs", "            .and_then(|()| indexed());", "            .and_then(|()| Ok(()));"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::an_event_without_its_index_changes_no_database"]
   },
   {
-    "name": "rows: the TypeScript reader takes a null for a default",
-    "edits": [["tests/clients/rows.ts", "row.has(f.id) ? row.get(f.id)! : f.default", "row.get(f.id) ?? f.default"]],
-    "bun": ["test", "tests/clients/rows.test.ts", "-t", "a null is a value"]
-  },
-  {
-    "name": "rows: a loaded backup may have no events without them",
-    "edits": [["src/epilogue.rs", "            ..Default::default()\n        })\n    }", "            ..Default::default()\n        }.summarized()?)\n    }"]],
-    "cargo": ["test", "--locked", "--lib", "epilogue::tests::backups_take_events_from_before_there_were_rows"]
+    "name": "rows: a backup may lack a table",
+    "edits": [["tests/clients/rows.ts", ".filter(name => databaseOf(name) === database)", ".filter(name => databaseOf(name) === database && Object.keys(image).map(of).includes(name))"]],
+    "bun": ["test", "tests/clients/rows.test.ts", "-t", "a backup has every table"]
   }
 ]

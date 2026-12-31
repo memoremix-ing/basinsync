@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { toReference } from "./flexbuffer";
-import { Basin, tuple, type Collection, type Rows, type Value } from "./rows";
+import { Basin, sameRows, tuple, type Collection, type Rows, type Tables, type Value } from "./rows";
 import { vectors } from "./vectors";
 
 type Shown = null | string | { int: string } | { bytes: string };
@@ -37,6 +37,17 @@ test("a null is a value, not a default", () => {
   };
   const basin = new Basin(), edit = (...rows: Rows["edits"][string]["rows"]) => ({ rules: "1", milestone: "1", parent: null, edits: { a: { key: ["id"], rows } } });
   basin.change({ ...edit([null, { id: "x", b: null }], [null, { id: "y" }]), schema: [[null, it]] });
+  expect(basin.tables()).toEqual({ a: [{ id: "x", b: null }, { id: "y", b: "d" }] });
   basin.change({ ...edit([{ b: null }, { id: "x" }], [{ b: "d" }, { id: "y", b: null }]), schema: [] });
+  expect(basin.tables()).toEqual({ a: [{ id: "x", b: "d" }, { id: "y", b: null }] });
   expect(() => basin.change({ ...edit([{ b: "d" }, { id: "y", b: "e" }]), schema: [] })).toThrow();
+});
+test("a backup has every table and row of its Timeline", () => {
+  const basin = { flows: [{ id: "a" }], locks: [], kernel_state: [{ id: 1 }], kernel_tasks: [], grants: [{ user: "u" }] };
+  const { flows, locks } = basin;
+  sameRows("default.turso", { locks, flows }, basin);
+  sameRows("kernel.turso", { kernel_state: [{ id: 1n }], tasks: [] }, basin);
+  const wrong: Tables[] = [{ flows }, { flows, locks, others: [] }, { flows: [], locks }, {}];
+  for (const image of wrong) expect(() => sameRows("default.turso", image, basin)).toThrow();
+  expect(() => sameRows("kernel.turso", { kernel_state: [{ id: 1 }] }, basin)).toThrow();
 });

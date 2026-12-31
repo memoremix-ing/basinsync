@@ -60,8 +60,8 @@ deepens these runs and `QUINT_SEED` reproduces one; the pipeline's take about
 a second a trace.
 
 At their end the client suites follow each Timeline from its `ingestrows` alone with `tests/clients/rows.ts`, a reader that
-shares nothing with the server's, and compare every state that events claim. The library's own tests also make each event from its
-rows and from its pages, and compare all rows. A debug build of the server does so once, when it has recovered.
+shares nothing with the server's, and compare every state that events claim. The library's own tests also count all rows after each event, and
+compare that with the state that it claims. A debug build of the server does so once, when it has recovered.
 
 Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each
 against those before it, for the leader and for replay. `src/archive.rs` plans and uploads

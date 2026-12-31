@@ -788,6 +788,8 @@ class Builder {
       vecLength <= 4;
     // Only the extension writer may emit the variable-length uint vector type.
     if (vectorType === VT_UINT && !fix) typed = false;
+    // A typed vector of strings doesn't say how wide their lengths are, so it is deprecated.
+    if (vectorType === VT_STRING) typed = false;
     if (keys !== null) {
       this.$writeStackValue(keys, byteWidth);
       this.$writeUInt(1 << keys.width, byteWidth);

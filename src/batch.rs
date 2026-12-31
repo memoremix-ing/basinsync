@@ -563,9 +563,7 @@ pub(crate) mod tests {
                 continue;
             }
             let prepared = stager.prepare_batch(&draft)?;
-            let event::Entry::Wal { commands, .. } = event::decode_entry(prepared.bytes())? else {
-                anyhow::bail!("not a journaled edit");
-            };
+            let commands = event::decode_entry(prepared.bytes())?.commands;
             let commands: Vec<_> = commands.into_iter().map(|(_, command)| command).collect();
             assert_eq!(format!("{commands:?}"), format!("{:?}", draft.commands()));
             follower.apply_entry(prepared.milestone().clone(), prepared.bytes())?;

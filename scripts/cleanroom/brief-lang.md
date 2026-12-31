@@ -34,8 +34,8 @@ as a gap, and keep going.
   expose. If they do not, write a thin native bridge in Rust that depends on
   `vendor/turso/core` by path and that @LANG@ loads (@BRIDGE@). Keep the
   bridge to engine work: opening databases, running one transaction, and
-  capturing, validating, and applying the documented logical and physical
-  edits and images. Everything basinsync decides stays in @LANG@. Record in
+  finding the rows that a transaction changed, and pinning and reading
+  images. Everything basinsync decides stays in @LANG@. Record in
   `GAPS.md` what forced the bridge and its interface.
 - Your build will later be checked against independent tests you cannot see.
   Follow the documentation exactly; do not invent behavior to make things
@@ -63,8 +63,8 @@ as a gap, and keep going.
    documented HTTP API, S3 object layout, configuration, shutdown behavior, and
    metrics, runnable against an S3-compatible endpoint such as VersityGW as
    `docs/development.md` describes. That includes Epilogue commits, the Basin
-   Timeline, the materialized state in Turso with its logical and physical
-   frame edits, the Heap (shallow and deep, with cleanup, marking, and
+   Timeline, the materialized state in Turso and the rows that events change
+   in it, the Heap (shallow and deep, with cleanup, marking, and
    promotion), Basin backups and recovery, KernelSpace backup nodes and their
    promotion, the Analogue BulkOrders and accelerated recovery, and
    observability. Earlier rebuilds skipped backups and Analogue and replaced

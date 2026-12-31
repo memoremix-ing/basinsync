@@ -788,12 +788,10 @@ pub(crate) mod tests {
             .iter()
             .map(|flow| (flow.to_string(), marker("1")))
             .collect();
-        // These WAL tests replay the UserSpace database in isolation.
-        let commands = vec![event::FlowCommand { markers }];
-        let mut writer = crate::turso::wal::Writer::open(crate::turso::State::genesis()?)?;
-        let edit = writer.prepare(&0u8.into(), None, &commands)?;
+        let mut stager = crate::timeline::State::default().into_stager();
+        let prepared = stager.prepare(vec![event::FlowCommand { markers }])?;
         let mut replay = crate::timeline::State::default();
-        replay.apply_entry(1u8.into(), &event::encode_wal(commands, edit)?)?;
+        replay.apply_entry(1u8.into(), prepared.bytes())?;
         Ok(replay)
     }
     fn marker(viewpoint: &str) -> event::Marker {
@@ -876,39 +874,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn heap_frames_reconstruct_without_tokens_and_reject_false_commands() -> Result<()> {
+    fn reservations_replay_without_tokens() -> Result<()> {
         let secret = b"heap-test-secret-only-the-client-knows-92741";
         let mut missing = request("missing", secret, 128);
         missing.retainers = vec![stage("missing", Viewpoint::first().next())];
         let mut request = request("f", secret, 128);
-        let mut recovered = seeded(&["f"])?;
-        let mut writer = crate::turso::wal::Writer::resume(copy(&recovered)?)?;
-        let (captured, outcome) =
-            writer.prepare_heap(&recovered.milestone, recovered.head.as_deref(), &missing)?;
+        let mut leader = seeded(&["f"])?;
+        let before = copy(&leader)?;
+        let writer = leader.database.as_mut().unwrap();
+        let (captured, outcome) = writer.prepare_heap(&leader.milestone, &missing)?;
         assert!(captured.is_none());
         assert_eq!(outcome.retainers[&0].code, "viewpoint_mismatch");
         assert_eq!(outcome.errors[&0].code, "invalid_root");
         request.retainers = vec![stage("f", Viewpoint::first().next())];
-        let (captured, outcome) =
-            writer.prepare_heap(&recovered.milestone, recovered.head.as_deref(), &request)?;
+        let (captured, outcome) = writer.prepare_heap(&leader.milestone, &request)?;
         assert_eq!(outcome.results.len(), 1);
-        let (command, edit) = captured.unwrap();
-        let bytes = event::encode_wal(vec![], edit)?;
+        let (command, changes) = captured.unwrap();
+        let bytes = leader.finish(event::FlowChunks::new(&[])?, changes)?;
         let envelopes = crate::envbuf::all(crate::event::envelope(&bytes)?.content)?;
         assert_eq!(envelopes.len(), 2);
         assert_eq!(crate::event::envelope(&bytes)?.end, bytes.len());
         assert!(event::blob_ranges(&bytes)?.is_empty());
         assert!(!bytes.windows(secret.len()).any(|w| w == secret));
-        let before = copy(&recovered)?;
-        recovered.apply_entry(2u8.into(), &bytes)?;
-        let state = recovered.database.as_ref().unwrap();
+        let state = leader.database.as_ref().unwrap();
         assert!(!state.image()?.windows(secret.len()).any(|w| w == secret));
-        assert_eq!(recovered.latest("f")?, Some(Viewpoint::first()));
-        let event::Entry::Wal { edit, .. } = event::decode_entry(&bytes)? else {
-            unreachable!()
-        };
-        let logical = crate::turso::State::ingest_logical(&before, &edit.logical)?;
-        assert_eq!(logical.image()?, state.image()?);
+        assert_eq!(state.latest("f")?, Some(Viewpoint::first()));
         state.verify_heap(&before, &command)?;
         for fault in 0..4 {
             let mut command = command.clone();
@@ -981,7 +971,7 @@ pub(crate) mod tests {
             let body = json!({ "retainers": retainers, "nodes": nodes }).to_string();
             Request::parse(body.as_bytes(), &Limits::default())
         };
-        let mut stager = seeded(&["f"])?.summarized()?.into_stager();
+        let mut stager = seeded(&["f"])?.into_stager();
         let retainers = json!([
             [0, "stage", { "flow": "F", "viewpoint": "0x2" }],
             [0, "lease", { "flow": "f", "strength": "0*" }],
@@ -1024,7 +1014,7 @@ pub(crate) mod tests {
         assert_eq!(codes(&outcome).0, [(5, "viewpoint_mismatch")]);
         assert!(outcome.errors.is_empty() && prepared.is_some());
         assert!(stager.prepare_heap(&repeat)?.0.is_none());
-        let snapshot = prepared.unwrap().snapshot().unwrap();
+        let snapshot = prepared.unwrap().snapshot();
         let state = crate::turso::State::at(snapshot.view.clone())?;
         let stage = retainer("f", &Viewpoint::first().next());
         let held = [
@@ -1046,7 +1036,7 @@ pub(crate) mod tests {
         let mut again = twice.nodes[0].as_ref().unwrap().clone();
         again.roots = [1].into();
         twice.nodes.push(Ok(again));
-        let snapshot = stager.prepare_heap(&twice)?.0.unwrap().snapshot().unwrap();
+        let snapshot = stager.prepare_heap(&twice)?.0.unwrap().snapshot();
         let state = crate::turso::State::at(snapshot.view.clone())?;
         let id = &twice.nodes[0].as_ref().unwrap().node.id;
         for flow in ["f", "new"] {
@@ -1089,7 +1079,7 @@ pub(crate) mod tests {
     #[test]
     fn a_known_node_is_held_by_its_pointer_alone() -> Result<()> {
         use serde_json::{Value, json};
-        let mut stager = seeded(&["f"])?.summarized()?.into_stager();
+        let mut stager = seeded(&["f"])?.into_stager();
         let lease = |strength: &str| json!([0, "lease", { "flow": "f", "strength": strength }]);
         let parse = |retainer: Value, edges: Value, more: Value| {
             let mut node =
@@ -1134,7 +1124,7 @@ pub(crate) mod tests {
         let mut request = known("0*CA")?;
         let (prepared, outcome) = ask(&mut stager, &mut request)?;
         assert!(outcome.errors.is_empty() && !outcome.results[&0].write);
-        let snapshot = prepared.unwrap().snapshot().unwrap();
+        let snapshot = prepared.unwrap().snapshot();
         let state = crate::turso::State::at(snapshot.view.clone())?;
         let node = &request.nodes[0].as_ref().unwrap().node;
         let row = state.heap_node(&node.id)?.unwrap();
@@ -1196,49 +1186,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn repeated_heap_histories_have_identical_logical_and_physical_images() -> Result<()> {
-        let mut recovered = seeded(&["f-0", "f-1", "f-2", "f-3"])?;
-        let mut writer = crate::turso::wal::Writer::resume(copy(&recovered)?)?;
-        let mut parent = recovered.head.clone();
-        for step in 0..40u32 {
-            let n = step % 11;
-            let node = Node {
-                context: BTreeMap::from([
-                    ("owner".into(), format!("owner-{n}")),
-                    ("tag".into(), format!("0x{n:x}")),
-                ]),
-                id: node_id(
-                    0,
-                    0,
-                    format!("history-client-token-{n}").as_bytes(),
-                    n as u64,
-                ),
-                edges: BTreeSet::new(),
-                length: n as u64,
-            };
-            let flow = format!("f-{}", step % 4);
-            let stage = stage(&flow, Viewpoint::first().next());
-            let request = held(stage, vec![node.clone(), node]);
-            let base = num_bigint::BigUint::from(step + 1);
-            let (captured, outcome) = writer.prepare_heap(&base, parent.as_deref(), &request)?;
-            assert!(outcome.errors.is_empty());
-            assert_eq!(outcome.results.len(), 2);
-            let (command, edit) = captured.unwrap();
-            let before = copy(&recovered)?;
-            let logical = crate::turso::State::ingest_logical(&before, &edit.logical)?;
-            let bytes = event::encode_wal(vec![], edit)?;
-            recovered.apply_entry((step + 2).into(), &bytes)?;
-            let state = recovered.database.as_ref().unwrap();
-            state.verify_heap(&before, &command)?;
-            assert!(
-                logical.image()? == state.image()?,
-                "heap history step {step}"
-            );
-            parent = Some(event::entry_digest(&bytes)?);
-        }
-        Ok(())
-    }
     #[test]
     fn authenticated_edges_enforce_height_degree_and_child_limits() {
         use serde_json::{Value, json};

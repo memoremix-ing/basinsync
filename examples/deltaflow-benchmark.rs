@@ -596,7 +596,7 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
                 // The latest sorts first.
                 key.starts_with(timeline::PREFIX)
                     && matches!(event::decode_entry(&object.bytes),
-                        Ok(event::Entry::Wal { commands, .. }) if !commands.is_empty())
+                        Ok(event::Entry { commands, .. }) if !commands.is_empty())
             });
             let (key, _) = found.context("nothing was appended")?;
             timeline::from_key(key)?.try_into()?

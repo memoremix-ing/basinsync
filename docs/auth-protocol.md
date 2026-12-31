@@ -29,7 +29,6 @@
 [rsocket]: <glossary/rsocket.md>
 [sha384]: <glossary/sha384.md>
 [timeline]: <glossary/timeline.md>
-[turso-state]: <turso-state.md>
 [zanzibar]: <https://www.usenix.org/conference/atc19/presentation/pang>
 
 # Authorization protocol
@@ -182,7 +181,7 @@ Shared definitions such as `command` are in the *message schemas*[~][message-sch
 Apply `deletes`, then `keys`, then `writes`. A deleted key's *grants*[~][grant] are all
 in `deletes`. Refuse a change that deletes what is not there or writes what is.
 
-Journal each in an event of its own, whose `ingestturso` makes it in `auth.turso`. It is in
+Journal each in an event of its own, whose *rows*[~][basin-rows] make it in `auth.turso`. It is in
 effect for every request prepared after it, and is answered once *published*[~][publication],
 as a commit is. So a client that hears of a change finds it in effect on every server, except that a
 *status*[~][epilogue-protocol] or a *read*[~][flow-reads] may still be allowed from before
@@ -214,10 +213,10 @@ CREATE INDEX grants_by_user ON grants (user, object, relation);
 
 `auth.turso` also has the *Basin's*[~][basin] table of its applied
 *Milestone*[~][milestone]. Unlike the other databases it takes part only in events
-that change it, so its *Milestone*[~][milestone] is that of its last
-*edit*[~][turso-state], and it doesn't exist before the first. *Backups*[~][basin-backup]
+that change it, so its *Milestone*[~][milestone] is that of the last
+such event, and it doesn't exist before the first. *Backups*[~][basin-backup]
 include it once it does. A reader checks that each change can be made to
-the state before it, and that the rows it names are then as the edit leaves them.
+the state before it, and that the rows it names are then as the event leaves them.
 
 Keys and *grants*[~][grant] may outgrow memory, so read them from `auth.turso` as requests
 need them, in the version that each is decided by, and remember a bounded number of answers.

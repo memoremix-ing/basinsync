@@ -3,6 +3,7 @@ prerequisites:
   - 0zg3/261111-shallow-heap-management
 ---
 
+[basin-rows]: <../../../basin-rows.md>
 [commit-marker]: <../../../glossary/commit-marker.md>
 [development]: <../../../development.md>
 [dusting]: <../../../glossary/dusting.md>
@@ -14,7 +15,6 @@ prerequisites:
 [revision]: <../../../glossary/revision.md>
 [sweeping-task]: <../../../glossary/sweeping-task.md>
 [timeline]: <../../../glossary/timeline.md>
-[turso]: <../../../glossary/turso.md>
 [viewpoint]: <../../../glossary/viewpoint.md>
 [virtual-file-system]: <../../../glossary/virtual-file-system.md>
 [young-generation]: <../../../glossary/young-generation.md>
@@ -55,7 +55,7 @@ For a bounded task batch, transactionally remove the tasks and their `_a_` stagi
 when no *retainers*[~][retainer] remain. Bound edges processed too; retain unfinished tasks.
 Reject *reservations*[~][heap-reservation] of freed *nodes*[~][node] until reclamation completes.
 
-Journal these *Turso*[~][turso] mutations as captured frames in `ingestturso`
+Journal these mutations as *rows*[~][basin-rows]
 through the ordered *Timeline*[~][timeline].
 Only after freeing is published,
 DELETE a bounded batch of exact young-generation keys; a promoted node's old object

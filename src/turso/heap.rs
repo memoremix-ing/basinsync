@@ -78,7 +78,8 @@ impl State {
             StepResult::Row
         ))
     }
-    pub fn heap_counts(&self) -> Result<BTreeMap<String, u64>> {
+    #[cfg(test)]
+    pub(crate) fn heap_counts(&self) -> Result<BTreeMap<String, u64>> {
         let mut counts = BTreeMap::new();
         for table in [
             "userspace_nodes",
@@ -566,8 +567,7 @@ mod tests {
     #[test]
     fn reservation_context_is_immutable_before_upload_and_after_recovery() -> Result<()> {
         let seeded = crate::heap::tests::seeded(&["first", "other"])?;
-        let (native, store) = seeded.database.unwrap().branch(None)?;
-        let state = State { native, view: None };
+        let state = seeded.database.unwrap();
         let mut first = request("first", b"immutable-context-token", 4);
         first.nodes[0].as_mut().unwrap().node.context =
             crate::heap::canonical_context(&BTreeMap::from([
@@ -591,12 +591,11 @@ mod tests {
         assert_eq!(result.errors[&1].code, "context_collision");
         let command = command.unwrap();
         state.transact_heap("2", &command)?;
-        state.native.checkpoint()?;
-        store.seal();
+        state.checkpoint()?;
         let mut mismatch = request("other", b"immutable-context-token", 4);
         mismatch.nodes = vec![rooted(&changed)];
-        let reopened = State::latest_in(&store)?;
-        for candidate in [&state, &reopened] {
+        let reopened = State::at(state.snapshot()?)?;
+        for candidate in [&*state, &reopened] {
             let (mutation, result) = candidate.plan_heap(&mismatch)?;
             assert!(mutation.is_none() && result.results.is_empty());
             assert_eq!(result.errors[&0].code, "context_collision");
@@ -630,7 +629,7 @@ mod tests {
     #[test]
     fn repeats_are_recorded_hourly() -> Result<()> {
         let state = crate::heap::tests::seeded(&["f"])?;
-        let state = state.database.unwrap().writable()?;
+        let state = state.database.unwrap();
         let ago = |minutes| {
             let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
             at.format(&time::format_description::well_known::Rfc3339)
@@ -667,7 +666,7 @@ mod tests {
     #[test]
     fn collision_flags_retainer_uniqueness_and_edge_ordering() -> Result<()> {
         let state = crate::heap::tests::seeded(&["f-snow", "f-rain", "g"])?;
-        let state = state.database.unwrap().writable()?;
+        let state = state.database.unwrap();
         let request = request("f-snow", b"node-access-token", 4);
         let (command, outcome) = state.plan_heap(&request)?;
         assert!(outcome.results[&0].write && outcome.results[&0].preview);

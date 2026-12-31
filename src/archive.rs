@@ -8,7 +8,7 @@ use crate::{
     kernel::{self, orders},
     timeline::Snapshot,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use num_bigint::BigUint;
 use s3::Bucket;
 use std::{
@@ -148,8 +148,7 @@ pub async fn archive(
     wanted: Wanted,
 ) -> Result<()> {
     let source = Arc::new(Source::of(snapshot)?);
-    let kernel = snapshot.kernel_view.as_ref();
-    let kernel = kernel.context("no kernel.turso")?.connect()?;
+    let kernel = snapshot.kernel_view.connect()?;
     let (from, index) = (source.clone(), kernel.clone());
     let left = tokio::task::spawn_blocking(move || {
         anyhow::Ok((
@@ -277,8 +276,7 @@ impl Upkeep {
         if !self.basin() {
             return Ok(false);
         }
-        let kernel = snapshot.kernel_view.as_ref();
-        let kernel = kernel.context("no kernel.turso")?.connect()?;
+        let kernel = snapshot.kernel_view.connect()?;
         let end = orders::start(&kernel, None)?;
         let covered = kernel::covered(&kernel)?.unwrap_or_default();
         // A backup may have every event before it without any.
