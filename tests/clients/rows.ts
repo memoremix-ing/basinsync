@@ -1,0 +1,138 @@
+import { createHash } from "node:crypto";
+import assert from "node:assert/strict";
+import { GetObjectCommand, ListBucketsCommand, type S3Client } from "@aws-sdk/client-s3";
+import { entryDigest, eventTuples } from "./events";
+import { committedObjects } from "./listing";
+import { objectKeys } from "./object-keys";
+import { fromKey } from "./timeline";
+
+// Keeps the Basin's rows from `ingestrows` alone, as docs/basin-rows.md has them, sharing nothing with the server.
+export type Value = null | number | bigint | string | Uint8Array;
+export type Collection = {
+  id: number; name: string; group: string; dropped: boolean; key: number[];
+  fields: { id: number; name: string; type: string; default: Value; dropped: boolean }[];
+  indexes: { id: number; fields: number[]; unique: boolean }[];
+};
+type Named = Record<string, Value>;
+export type Rows = {
+  rules: string; milestone: string; parent: string | null; state: Record<string, string>;
+  schema: [Collection | null, Collection][];
+  edits: Record<string, { key: string[]; rows: [Named | null, Named | null][] }>;
+};
+/** The FoundationDB tuple encoding of values, whose arrays are nested tuples without nulls. */
+export function tuple(values: (Value | boolean | Value[])[], nested = false): Uint8Array {
+  const out: number[] = [];
+  const ended = (tag: number, bytes: Uint8Array) => {
+    out.push(tag);
+    for (const byte of bytes) out.push(...(byte ? [byte] : [0, 0xff]));
+    out.push(0);
+  };
+  for (const value of values) {
+    if (value === null) { assert(!nested); out.push(0); }
+    else if (value instanceof Uint8Array) ended(1, value);
+    else if (typeof value === "string") ended(2, new TextEncoder().encode(value));
+    else if (Array.isArray(value)) out.push(5, ...tuple(value, true), 0);
+    else {
+      const n = BigInt(value), size = n === 0n ? 0 : Math.ceil((n < 0n ? -n : n).toString(16).length / 2);
+      const shown = n < 0n ? (1n << BigInt(8 * size)) - 1n + n : n;
+      out.push(n < 0n ? 0x14 - size : 0x14 + size);
+      for (let at = size - 1; at >= 0; at--) out.push(Number((shown >> BigInt(8 * at)) & 0xffn));
+    }
+  }
+  return new Uint8Array(out);
+}
+const sha384 = (bytes: Uint8Array) => BigInt("0x" + createHash("sha384").update(bytes).digest("hex"));
+const hex = (n: bigint) => BigInt.asUintN(384, n).toString(16).padStart(96, "0");
+export const ofSchema = (it: Collection) => sha384(tuple([
+  0, it.id, it.name, it.dropped, it.group, it.key,
+  ...it.fields.flatMap(f => [f.id, f.name, f.type, f.default, f.dropped]),
+  ...it.indexes.map(index => [index.id, index.unique ? 1 : 0, ...index.fields]),
+]));
+export const ofRow = (it: Collection, row: Map<number, Value>) =>
+  sha384(tuple([1, it.id, ...[...row].sort(([a], [b]) => a - b).flat()]));
+
+/** What a row has, which may be null, or else the default. */
+const valueOf = (row: Map<number, Value>, f: { id: number; default: Value }) => row.has(f.id) ? row.get(f.id)! : f.default;
+const same = (a: Value, b: Value) => Buffer.compare(tuple([a]), tuple([b])) === 0;
+export class Basin {
+  schemas = new Map<number, Collection>();
+  rows = new Map<string, Map<number, Value>>();
+  sums: Record<string, bigint> = {};
+  count(it: Collection, digest: bigint) { this.sums[it.group] = (this.sums[it.group] ?? 0n) + digest; }
+  /** Take the event, which has to say truly what state it leaves. */
+  apply(rows: Rows) { assert.deepEqual({ ...rows.state }, this.change(rows)); }
+  /** Make its changes, and return the state of each group that they change. */
+  change({ schema, edits }: Omit<Rows, "state">): Record<string, string> {
+    const changed = new Set<string>();
+    for (const [before, after] of schema) {
+      assert.deepEqual(this.schemas.get(after.id) ?? null, before);
+      if (before) this.count(before, -ofSchema(before));
+      this.count(after, ofSchema(after)); this.schemas.set(after.id, after); changed.add(after.group);
+    }
+    for (const [name, { key, rows }] of Object.entries(edits)) {
+      const it = [...this.schemas.values()].find(it => it.name === name);
+      assert(it, name); changed.add(it.group);
+      const field = (name: string) => { const field = it.fields.find(f => f.name === name); assert(field, name); return field; };
+      assert.deepEqual(key, it.key.map(id => it.fields.find(f => f.id === id)!.name));
+      for (const [before, after] of rows) {
+        const whole = (after ?? before)!, at = Buffer.from(tuple([it.id, ...key.map(name => whole[name])])).toString("hex");
+        const had = this.rows.get(at);
+        // An update's old values are only those that changed; a row that lacks a field has its default.
+        assert.equal(had !== undefined, before !== null, `${name}: ${at}`);
+        for (const [name, value] of Object.entries(before ?? {})) {
+          assert(same(valueOf(had!, field(name)), value), `${it.name}.${name}`);
+        }
+        if (had) this.count(it, -ofRow(it, had));
+        if (!after) { this.rows.delete(at); continue; }
+        const row = new Map(Object.entries(after).map(([name, value]) => [field(name).id, value]));
+        if (had && before) for (const f of it.fields) {
+          assert.equal(same(valueOf(had, f), valueOf(row, f)), !(f.name in before), `${it.name}.${f.name}`);
+        }
+        this.count(it, ofRow(it, row)); this.rows.set(at, row);
+      }
+    }
+    const now = this.state();
+    return Object.fromEntries([...changed].map(group => [group, now[group]!]));
+  }
+  state(): Record<string, string> { return Object.fromEntries(Object.entries(this.sums).map(([group, sum]) => [group, hex(sum)])); }
+}
+export function rowsAt(event: Uint8Array): Rows {
+  const found = eventTuples(event).filter(command => command[2] === "sts/0/databasin/ingestrows");
+  assert.equal(found.length, 1);
+  return found[0][3] as Rows;
+}
+/**
+ * Once a suite's servers are gone, keep the rows of each Timeline in its buckets that still has every event, and fail the suite
+ * if an event says anything but what follows from those before it. `except` names buckets where a scenario wrote events itself.
+ */
+export async function checkRows(s3: S3Client, except: string[] = []): Promise<void> {
+  const collections = new Set<string>();
+  let events = 0;
+  const check = async (Bucket: string) => {
+    const objects = await committedObjects(s3, Bucket, objectKeys.timeline);
+    // Two bytes are a tombstone, and none an invalid entry: an event is gone, and those after it need a backup.
+    if (!objects.length || objects.some(o => o.Size! <= 2)) return;
+    const keys = objects.map(o => o.Key!).sort((a, b) => fromKey(a) < fromKey(b) ? -1 : 1);
+    if (fromKey(keys[0]!) !== 1n) return;
+    const basin = new Basin();
+    let parent: string | null = null;
+    for (const [n, Key] of keys.entries()) {
+      try {
+        assert.equal(fromKey(Key), BigInt(n + 1));
+        const event: Uint8Array = await (await s3.send(new GetObjectCommand({ Bucket, Key }))).Body!.transformToByteArray();
+        const rows = rowsAt(event);
+        assert.deepEqual([rows.milestone, rows.parent], [String(n + 1), parent]);
+        basin.apply(rows);
+        // Clients can read an event that has a marker of theirs, but may learn nothing of keys or grants from it.
+        if (rows.state.auth) assert(eventTuples(event).every(command => /\/(commitauth|ingest\w+)$/.test(String(command[2]))));
+        for (const name of Object.keys(rows.edits)) collections.add(name);
+        parent = entryDigest(event); events++;
+      } catch (error) { throw new Error(`${Bucket}, event ${n + 1}: ${error}`, { cause: error }); }
+    }
+  };
+  for (const { Name } of (await s3.send(new ListBucketsCommand({}))).Buckets ?? []) {
+    if (except.includes(Name!)) continue;
+    try { await check(Name!); } catch (error) { console.log(`FAIL rows: ${error}`); process.exitCode = 1; }
+  }
+  console.log(`ROWS ${events} events, of ${[...collections].sort().join(" ")}`);
+}

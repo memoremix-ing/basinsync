@@ -981,7 +981,7 @@ pub(crate) mod tests {
             let body = json!({ "retainers": retainers, "nodes": nodes }).to_string();
             Request::parse(body.as_bytes(), &Limits::default())
         };
-        let mut stager = seeded(&["f"])?.into_stager();
+        let mut stager = seeded(&["f"])?.summarized()?.into_stager();
         let retainers = json!([
             [0, "stage", { "flow": "F", "viewpoint": "0x2" }],
             [0, "lease", { "flow": "f", "strength": "0*" }],
@@ -1089,7 +1089,7 @@ pub(crate) mod tests {
     #[test]
     fn a_known_node_is_held_by_its_pointer_alone() -> Result<()> {
         use serde_json::{Value, json};
-        let mut stager = seeded(&["f"])?.into_stager();
+        let mut stager = seeded(&["f"])?.summarized()?.into_stager();
         let lease = |strength: &str| json!([0, "lease", { "flow": "f", "strength": strength }]);
         let parse = |retainer: Value, edges: Value, more: Value| {
             let mut node =

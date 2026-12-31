@@ -154,10 +154,11 @@ each part when something first needs it.
 | An engine's own pages, by need | Little to build; the soonest to answer | Ties the backup to one engine, needs a hook beneath it, and small changes upload the most |
 | A whole backup now and then, and net changes after it, merged by 4 | 75 KB for a backup on average, and 4.4 MB at most, where images are 50 MB | Recovery reads several, up to 5.4 MB, and took 380 ms where images took 83 |
 
-Measured since, the third is the *plan*[~][storage-plan], with every unchanged page shared between backups. From redb's file in chunks, a server
-had its first row in 0.1 to 0.2 s, and no later with 8 times the rows, where blocks of sorted rows went from 0.2 to 0.9 s and loading every row
-from 1.0 to 8.9. The price is what the table says: an image is one engine's. So events stay rows, from which any engine can start.
-Sharing single pages of 4 KB, not chunks of 64, brought a backup every 10 events from 1.3 MB to 0.4, the tree of pages included.
+Measured since, the *plan*[~][storage-plan] is the third and the fourth together: an image now and then, of which a server fetches what
+it needs first, and the net changes since. Those are laid over the image, not applied to it, so that nothing waits for the
+whole of it. From redb's file a server had its first row in 0.1 to 0.2 s, and no later with 8 times the rows, where blocks of
+sorted rows went from 0.2 to 0.9 s and loading every row from 1.0 to 8.9. A backup every 10 events uploaded 120 KB on average, images included,
+where images that shared their unchanged pages took 490. The price is what the table says: an image is one engine's. So events stay rows, from which any engine can start.
 
 With old rows in the events, a replica can lay later ones over a backup without loading all of it, and go on from the backup's
 digest. It also has to fetch what isn't there: redb and the files of Turso both let a server put its own reads beneath them.

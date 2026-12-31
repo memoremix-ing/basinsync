@@ -26,6 +26,7 @@ mod heap;
 #[cfg(test)]
 mod mbt;
 mod promotion;
+pub(crate) mod rows;
 
 pub const ID: &str = "default.turso";
 pub const VERSION: &str = "0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88";
@@ -806,6 +807,8 @@ impl Branch {
 
 struct Native {
     conn: Arc<Connection>,
+    /// To connect again, unless it only reads.
+    database: Option<Arc<Database>>,
     io: Arc<dyn IO>,
     storage: Arc<CapturedStorage>,
 }
@@ -820,6 +823,7 @@ impl Native {
         let log = io.open_file("unused-log", OpenFlags::default(), false)?;
         Ok(Self {
             conn,
+            database: None,
             storage: Arc::new(CapturedStorage {
                 inner: Arc::new(Storage::new(log, io.clone(), None)),
                 frames: Mutex::default(),
@@ -859,7 +863,12 @@ impl Native {
             }),
         )?;
         let conn = db.connect(ConnectOpts::new())?;
-        Ok(Self { conn, io, storage })
+        Ok(Self {
+            conn,
+            database: Some(db),
+            io,
+            storage,
+        })
     }
     fn checkpoint(&self) -> Result<()> {
         self.conn.checkpoint(CheckpointMode::Truncate {

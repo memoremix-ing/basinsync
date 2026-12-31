@@ -5,6 +5,7 @@ import {S3Client,CreateBucketCommand,HeadObjectCommand} from "@aws-sdk/client-s3
 import {commit,reserveHeap,parseResponse,form,epilogueStatus,type HeapResponse} from "./client";
 import {s3Fixture} from "./s3-fixture";
 import { objectKeys } from "./object-keys";
+import { checkRows } from "./rows";
 import { scenario, report } from "./scenarios";
 import { committedObjects } from "./listing";
 
@@ -130,5 +131,5 @@ try{
   console.log(`Artifacts: ${artifacts}`);
   if(!report())process.exitCode=1;
 }finally{
-  await Promise.all(processes.map(stop));await Promise.all(proxies.map(p=>p.stop(true)));s3.destroy();
+  await Promise.all(processes.slice(1).map(stop));await checkRows(s3);await stop(processes[0]!);await Promise.all(proxies.map(p=>p.stop(true)));s3.destroy();
 }

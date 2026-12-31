@@ -5,6 +5,7 @@ use crate::{
     feeds::{self, Index, Recent, Touched},
     follower::{Author, Lost, Site, author},
     lexidecimal::{self, Viewpoint},
+    rows::{self, Summary},
     spool::Spool,
 };
 use anyhow::{Context, Result, ensure};
@@ -56,6 +57,8 @@ pub struct State {
     pub database: Option<crate::turso::State>,
     pub kernel_database: Option<crate::turso::State>,
     pub kernel_writer: Option<crate::turso::wal::Writer>,
+    /// The digests of all rows, and the schemas that they have.
+    pub summary: Summary,
     pub stopped: bool,
     pub writer: Option<crate::turso::wal::Writer>,
     pub head: Option<String>,
@@ -314,6 +317,7 @@ pub struct Prepared {
     kernel_view: Option<Arc<crate::turso::cow::View>>,
     auth_view: Option<Arc<crate::turso::cow::View>>,
     auth: Arc<Directory>,
+    summary: Summary,
     spool: Spool,
     touched: Touched,
     feeds: Index,
@@ -327,6 +331,7 @@ pub struct Prefix {
     crc32c: u32,
     digest: Option<String>,
     auth: Arc<Directory>,
+    summary: Summary,
 }
 impl Prefix {
     pub fn auth(&self) -> &Arc<Directory> {
@@ -429,6 +434,7 @@ impl Stager {
                 self.state.kernel_writer = Some(kernel);
                 self.state.auth_writer = auth;
                 self.state.auth = prefix.auth;
+                self.state.summary = prefix.summary;
                 self.state.milestone = prefix.milestone;
                 self.state.coordinate = prefix.coordinate;
                 self.state.crc32c = prefix.crc32c;
@@ -516,11 +522,14 @@ impl Stager {
             if let crate::kernel::Operation::Commit { command, .. } = operation {
                 kernels.push(command);
             }
+            let mut edits = BTreeMap::from([
+                (crate::turso::ID.into(), primary),
+                (crate::kernel::ID.into(), companion),
+            ]);
+            let rows = state.ingest_rows(&mut edits)?;
             let bytes = event::FlowChunks::new(&[])?.finish_group(
-                BTreeMap::from([
-                    (crate::turso::ID.into(), primary),
-                    (crate::kernel::ID.into(), companion),
-                ]),
+                edits,
+                &rows,
                 &kernels,
                 &state.coordinate,
             )?;
@@ -802,6 +811,7 @@ impl Prepared {
                 crc32c: self.crc32c,
                 digest: Some(self.digest.clone()),
                 auth: self.auth.clone(),
+                summary: self.summary.clone(),
             },
             view: view.clone(),
             kernel_view: self.kernel_view.clone(),
@@ -845,6 +855,7 @@ impl Prepared {
                 crc32c: self.crc32c,
                 digest: Some(self.digest),
                 auth: self.auth,
+                summary: self.summary,
             },
             bytes,
         ))
@@ -858,6 +869,7 @@ impl State {
             crc32c: self.crc32c,
             digest: self.head.clone(),
             auth: self.auth.clone(),
+            summary: self.summary.clone(),
         }
     }
     /// Go on writing to the databases' files.
@@ -1001,7 +1013,27 @@ impl State {
             (crate::kernel::ID.into(), companion),
         ]);
         edits.extend(auth.map(|edit| (auth::ID.into(), edit)));
-        chunks.finish_group(edits, &[], &self.coordinate)
+        let rows = self.ingest_rows(&mut edits)?;
+        chunks.finish_group(edits, &rows, &[], &self.coordinate)
+    }
+    /// The next event's `ingestrows`, with what its edits say of rows.
+    fn ingest_rows(
+        &mut self,
+        edits: &mut BTreeMap<String, crate::turso::wal::Edit>,
+    ) -> Result<Vec<u8>> {
+        let mut changes = rows::Changes::default();
+        for edit in edits.values_mut() {
+            changes.then(std::mem::take(&mut edit.changes))?;
+        }
+        let after = self.summary.after(&changes)?;
+        let event = rows::Event {
+            milestone: &self.milestone + 1u8,
+            parent: self.head.clone(),
+            changes,
+        };
+        let bytes = event.encode(&after)?;
+        self.summary = after;
+        Ok(bytes)
     }
     fn prepare_draft(&mut self, draft: &Draft) -> Result<Prepared> {
         ensure!(!draft.commands().is_empty(), "empty command batch");
@@ -1059,6 +1091,7 @@ impl State {
             touched: self.touched.clone(),
             feeds: self.recent.index(),
             auth: self.auth.clone(),
+            summary: self.summary.clone(),
             activity: crate::kernel::activity(kernel.connection())?,
         })
     }
@@ -1106,7 +1139,24 @@ impl State {
                 kernel,
                 kernels,
                 change,
+                rows,
             } => {
+                ensure!(
+                    rows.is_some() || self.summary.is_empty(),
+                    "an event without rows after one that has them"
+                );
+                if rows.is_some() && self.summary.is_empty() {
+                    self.summary = self.count_rows()?;
+                }
+                let rows = (rows.as_deref())
+                    .map(|rows| rows::Event::decode(rows, &self.summary))
+                    .transpose()?;
+                if let Some((event, _)) = &rows {
+                    ensure!(
+                        event.milestone == milestone && event.parent == self.head,
+                        "rows of another event"
+                    );
+                }
                 edit.validate_version()?;
                 edit.physical
                     .validate_binding(&self.milestone, self.head.as_deref())?;
@@ -1118,15 +1168,15 @@ impl State {
                 let mut recent = std::mem::take(&mut self.recent);
                 let done = beside(&mut recent, &entries, || {
                     self.close_writers()?;
-                    let genesis;
+                    let mut genesis = None;
                     let base = match (&self.database, &edit.logical.base) {
                         (None, Some(base)) if self.milestone == 0u8.into() => {
-                            genesis = crate::turso::State::from_image(&base.0)?;
+                            let genesis = genesis.insert(crate::turso::State::from_image(&base.0)?);
                             ensure!(
                                 genesis.milestone()? == "0" && genesis.is_empty()?,
                                 "invalid initial database state"
                             );
-                            &genesis
+                            genesis
                         }
                         (Some(state), None) => state,
                         _ => anyhow::bail!("unexpected initial database image"),
@@ -1140,10 +1190,10 @@ impl State {
                     );
                     draft.verify(&next)?;
                     validate_locations(&next, &milestone, &ranges, enveloped)?;
-                    let kernel_next = if let Some(edit) = kernel {
+                    let kernel_next = if let Some(edit) = &kernel {
                         edit.validate_version()?;
                         edit.logical.validated_bytes()?;
-                        let genesis;
+                        let mut genesis = None;
                         let base = match (&self.kernel_database, &edit.logical.base) {
                             (Some(state), None) => state,
                             (Some(state), Some(base))
@@ -1151,10 +1201,8 @@ impl State {
                             {
                                 state
                             }
-                            (None, Some(base)) => {
-                                genesis = crate::turso::State::named(crate::kernel::ID, &base.0)?;
-                                &genesis
-                            }
+                            (None, Some(base)) => genesis
+                                .insert(crate::turso::State::named(crate::kernel::ID, &base.0)?),
                             _ => anyhow::bail!("unexpected kernel bootstrap"),
                         };
                         let candidate =
@@ -1176,7 +1224,7 @@ impl State {
                                 "recovered commitkernel mismatch"
                             );
                         }
-                        Some(candidate)
+                        Some((genesis, candidate))
                     } else {
                         ensure!(
                             self.kernel_database.is_none() && kernels.is_empty(),
@@ -1184,16 +1232,46 @@ impl State {
                         );
                         None
                     };
-                    Ok((next, kernel_next))
+                    Ok((genesis, next, kernel_next))
                 });
                 self.recent = recent;
-                let (next, kernel_next) = done?;
+                let (genesis, next, kernel_next) = done?;
                 backups = kernels;
-                if let Some((change, edit)) = change {
-                    self.apply_change(&milestone, &change, &edit)?;
+                let changed = (change.as_ref())
+                    .map(|(change, edit)| self.changed(&milestone, change, edit))
+                    .transpose()?;
+                if let Some((event, summary)) = rows {
+                    let mut databases = vec![crate::turso::rows::Replayed {
+                        name: crate::turso::ID,
+                        before: genesis.as_ref().or(self.database.as_ref()),
+                        logical: &edit.logical,
+                        after: &next,
+                    }];
+                    if let (Some(edit), Some((genesis, next))) = (&kernel, &kernel_next) {
+                        databases.push(crate::turso::rows::Replayed {
+                            name: crate::kernel::ID,
+                            before: genesis.as_ref().or(self.kernel_database.as_ref()),
+                            logical: &edit.logical,
+                            after: next,
+                        });
+                    }
+                    if let (Some((_, edit)), Some((genesis, next, _))) = (&change, &changed) {
+                        databases.push(crate::turso::rows::Replayed {
+                            name: auth::ID,
+                            before: genesis.as_ref().or(self.auth_database.as_ref()),
+                            logical: &edit.logical,
+                            after: next,
+                        });
+                    }
+                    crate::turso::rows::verify(&event.changes, &databases, &summary)?;
+                    self.summary = summary;
+                }
+                if let Some((_, database, directory)) = changed {
+                    self.auth_database = Some(database);
+                    self.auth = Arc::new(directory);
                 }
                 self.database = Some(next);
-                self.kernel_database = kernel_next;
+                self.kernel_database = kernel_next.map(|(_, next)| next);
                 self.writer = None;
                 self.milestone = milestone;
             }
@@ -1207,25 +1285,26 @@ impl State {
 }
 
 impl State {
-    /// Check that a change, made to what was before it, gives the rows that its edit does.
-    fn apply_change(
-        &mut self,
+    /// Check that a change, made to what was before it, gives the rows that its edit does. Return what it
+    /// starts from, if nothing was there, and what is after it.
+    fn changed(
+        &self,
         milestone: &BigUint,
         change: &Change,
         edit: &crate::turso::wal::Edit,
-    ) -> Result<()> {
+    ) -> Result<(Option<crate::turso::State>, crate::turso::State, Directory)> {
         edit.validate_version()?;
         edit.logical.validated_bytes()?;
-        let genesis;
+        let mut genesis = None;
         let base = match (&self.auth_database, &edit.logical.base) {
             (Some(state), None) => state,
             (None, Some(base)) => {
-                genesis = crate::turso::State::named(auth::ID, &base.0)?;
+                let genesis = genesis.insert(crate::turso::State::named(auth::ID, &base.0)?);
                 ensure!(
                     Directory::open(genesis.connection().clone())?.is_empty()?,
                     "invalid initial auth state"
                 );
-                &genesis
+                genesis
             }
             _ => anyhow::bail!("unexpected initial auth image"),
         };
@@ -1236,9 +1315,33 @@ impl State {
             after.milestone == *milestone && self.auth.led_to(change, &after)?,
             "recovered auth state mismatch"
         );
-        self.auth_database = Some(candidate);
-        self.auth = Arc::new(after);
-        Ok(())
+        Ok((genesis, candidate, after))
+    }
+    /// Count every row, as its databases have them.
+    pub(crate) fn summarized(mut self) -> Result<Self> {
+        self.summary = self.count_rows()?;
+        Ok(self)
+    }
+    /// Count them if no event has yet, as those from before there were rows don't.
+    pub fn counted(self) -> Result<Self> {
+        match self.summary.is_empty() {
+            true => self.summarized(),
+            false => Ok(self),
+        }
+    }
+    fn count_rows(&self) -> Result<Summary> {
+        let databases = [
+            (crate::turso::ID, &self.database),
+            (crate::kernel::ID, &self.kernel_database),
+            (auth::ID, &self.auth_database),
+        ];
+        let mut summary = Summary::default();
+        for (name, state) in databases {
+            if let Some(state) = state {
+                summary = crate::turso::rows::summarize(summary, name, state.connection())?;
+            }
+        }
+        Ok(summary)
     }
 }
 
@@ -1368,6 +1471,11 @@ pub async fn recover_with(bucket: &Site, config: crate::recovery::Config) -> Res
         ..Default::default()
     };
     advance(bucket, &mut state).await?;
+    let state = state.counted()?;
+    // Reading every row takes long.
+    if cfg!(debug_assertions) {
+        assert_eq!(state.count_rows()?, state.summary, "rows that no event has");
+    }
     Ok(state)
 }
 
@@ -1579,7 +1687,8 @@ mod tests {
                     &snapshot.kernel_view.as_ref().unwrap().image()?,
                 )?),
                 ..Default::default()
-            };
+            }
+            .summarized()?;
             let start: usize = recovered.milestone.to_string().parse()?;
             for (i, bytes) in entries.iter().enumerate().skip(start) {
                 recovered.apply_entry((i + 1).into(), bytes)?;
@@ -1940,6 +2049,7 @@ mod group_tests {
         let event::Entry::Wal {
             edit,
             kernel: Some(kernel),
+            rows: Some(rows),
             ..
         } = event::decode_entry(second.bytes())?
         else {
@@ -1951,6 +2061,7 @@ mod group_tests {
         let edits = [(crate::turso::ID, *edit), (crate::kernel::ID, *kernel)];
         let bad = chunks.finish_group(
             edits.map(|(id, edit)| (id.into(), edit)).into(),
+            &rows,
             &[],
             &follower.coordinate,
         )?;
@@ -1983,6 +2094,7 @@ mod group_tests {
             commands,
             edit,
             kernel: Some(mut kernel),
+            rows: Some(rows),
             ..
         } = event::decode_entry(second.bytes())?
         else {
@@ -1998,6 +2110,7 @@ mod group_tests {
                 (crate::turso::ID.into(), *edit),
                 (crate::kernel::ID.into(), *kernel),
             ]),
+            &rows,
             &[],
             &prefix.coordinate,
         )?;
@@ -2221,7 +2334,7 @@ mod auth_tests {
         let database = load(&snapshot.view)?;
         let auth_database = snapshot.auth_view.as_ref().map(load).transpose()?;
         let auth = auth_database.as_ref().map(|auth| auth.connection().clone());
-        Ok(State {
+        State {
             milestone: snapshot.prefix.milestone.clone(),
             coordinate: snapshot.prefix.coordinate.clone(),
             crc32c: snapshot.prefix.crc32c,
@@ -2231,7 +2344,8 @@ mod auth_tests {
             database: Some(database),
             auth_database,
             ..Default::default()
-        })
+        }
+        .summarized()
     }
     fn marker(viewpoint: u32) -> event::FlowCommand {
         event::FlowCommand {
@@ -2305,6 +2419,100 @@ mod auth_tests {
         }
     }
 
+    /// An event is not applied if its rows aren't those that its pages have, were there before, or come to
+    /// its state, or if they are another event's.
+    #[test]
+    fn replay_refuses_rows_that_are_not_the_event() -> Result<()> {
+        let mut stager = State::default().into_stager();
+        let mut state = State::default();
+        let change = toggle(&mut Expected::new(), true, 1, 1, "made");
+        state.apply_entry(1u8.into(), stager.prepare_change(&change)?.bytes())?;
+        state.apply_entry(2u8.into(), stager.prepare(vec![marker(1)])?.bytes())?;
+        let bytes = stager.prepare(vec![marker(2)])?.bytes().to_vec();
+        let before = state.summary.clone();
+        let (event, after) = {
+            let event::Entry::Wal { rows, .. } = event::decode_entry(&bytes)? else {
+                panic!()
+            };
+            rows::Event::decode(&rows.unwrap(), &before)?
+        };
+        let with = |rows: &rows::Event, after: &Summary| -> Result<Vec<u8>> {
+            let event::Entry::Wal {
+                commands,
+                edit,
+                kernel,
+                ..
+            } = event::decode_entry(&bytes)?
+            else {
+                panic!()
+            };
+            let mut chunks = event::FlowChunks::new(&[])?;
+            for (_, command) in &commands {
+                chunks.append_command(command)?;
+            }
+            let edits = [
+                (crate::turso::ID, *edit),
+                (crate::kernel::ID, *kernel.unwrap()),
+            ];
+            let edits = edits.map(|(id, edit)| (id.into(), edit)).into();
+            chunks.finish_group(
+                edits,
+                &rows.encode(after)?,
+                &[],
+                &event::coordinate(&bytes)?.unwrap(),
+            )
+        };
+        assert_eq!(with(&event, &after)?, bytes);
+        let mut refused = vec![];
+        let elsewhere = [
+            rows::Event {
+                milestone: 4u8.into(),
+                ..event.clone()
+            },
+            rows::Event {
+                parent: Some(event::digest(b"another")),
+                ..event.clone()
+            },
+        ];
+        refused.extend(elsewhere.map(|event| (event, after.clone())));
+        // The Flow's Viewpoint, as it was or as it is now.
+        let flow = (1, vec![rows::Value::Text("flow".into())]);
+        let viewpoint = |row: &mut Option<rows::Row>| {
+            row.as_mut()
+                .unwrap()
+                .insert(2, rows::Value::Text("9".into()));
+        };
+        let mut old = event.clone();
+        viewpoint(&mut old.changes.rows.get_mut(&flow).unwrap().0);
+        let mut new = event.clone();
+        viewpoint(&mut new.changes.rows.get_mut(&flow).unwrap().1);
+        let mut less = event.clone();
+        less.changes.rows.remove(&flow);
+        // A grant that no change of authorization made.
+        let mut more = event.clone();
+        let grant = ["basin", "admin", "another"].map(|part| rows::Value::Text(part.into()));
+        more.changes
+            .rows
+            .insert((31, grant.into()), (None, Some(Default::default())));
+        for event in [old, new, less, more] {
+            // Whether or not it says what those rows come to.
+            let stated = before.after(&event.changes)?;
+            refused.extend([(event.clone(), stated), (event, after.clone())]);
+        }
+        for (event, after) in refused {
+            assert!(
+                state
+                    .apply_entry(3u8.into(), &with(&event, &after)?)
+                    .is_err(),
+                "{event:?}"
+            );
+            assert_eq!(state.summary, before);
+        }
+        state.apply_entry(3u8.into(), &bytes)?;
+        assert_eq!(state.summary, after);
+        Ok(())
+    }
+
     /// An event whose edits do something other than its change says is not applied.
     #[test]
     fn replay_refuses_edits_that_are_not_the_change() -> Result<()> {
@@ -2320,6 +2528,7 @@ mod auth_tests {
                 edit,
                 kernel,
                 change: Some((_, auth)),
+                rows,
                 ..
             } = event::decode_entry(&bytes)?
             else {
@@ -2334,7 +2543,7 @@ mod auth_tests {
                 (crate::kernel::ID.into(), *kernel.unwrap()),
                 (auth::ID.into(), *auth),
             ]);
-            let event = chunks.finish_group(edits, &[], &BigUint::ZERO)?;
+            let event = chunks.finish_group(edits, &rows.unwrap(), &[], &BigUint::ZERO)?;
             let mut state = State::default();
             let before = state.prefix();
             assert_eq!(state.apply_entry(1u8.into(), &event).is_ok(), applies);

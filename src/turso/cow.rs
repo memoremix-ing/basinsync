@@ -106,6 +106,12 @@ impl Store {
             .to_owned();
         Self::fork_as(view, &name)
     }
+    /// The name of the database.
+    pub(crate) fn name(&self) -> &str {
+        let name = std::path::Path::new(self.path()).file_name();
+        name.and_then(|name| name.to_str())
+            .expect("a database's name")
+    }
     /// As `fork`, in a file of this name.
     pub(crate) fn fork_as(mut view: Arc<View>, name: &str) -> Result<Arc<Self>> {
         // Rejected operations which never checkpointed must not grow an ancestry chain.

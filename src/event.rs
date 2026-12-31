@@ -238,6 +238,8 @@ pub enum Entry {
         kernels: Vec<crate::kernel::Commit>,
         /// One that no other command is beside, and what it does to `auth.turso`.
         change: Option<(crate::auth::Change, Box<crate::turso::wal::Edit>)>,
+        /// The `ingestrows` command, which only events of old tests lack.
+        rows: Option<Vec<u8>>,
     },
 }
 
@@ -311,6 +313,7 @@ fn decode_vector_entry(bytes: &[u8]) -> Result<Entry> {
         kernel: None,
         kernels: vec![],
         change: None,
+        rows: None,
     })
 }
 
@@ -522,12 +525,14 @@ impl FlowChunks {
     pub fn finish_group(
         mut self,
         edits: BTreeMap<String, crate::turso::wal::Edit>,
+        rows: &[u8],
         kernels: &[crate::kernel::Commit],
         coordinate: &num_bigint::BigUint,
     ) -> Result<Vec<u8>> {
         for command in kernels {
             self.append(COMMIT_KERNEL, command)?;
         }
+        self.append_tuple(crate::rows::COMMAND, rows)?;
         self.append(INGEST_TURSO, &IngestTurso { turso: edits })?;
         self.finish_manifest_at(Some(coordinate))
     }
@@ -664,6 +669,7 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
     let mut kernels = Vec::new();
     let mut auth = None;
     let mut change = None;
+    let mut rows = None;
     let mut ranges = Vec::new();
     let mut previous = String::new();
     for key in index.iter_keys() {
@@ -712,6 +718,12 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
                     .remove(crate::turso::ID)
                     .context("missing default.turso edit")?,
             );
+        } else if path == crate::rows::COMMAND {
+            ensure!(
+                n + 3 == envelopes.len(),
+                "ingestrows must come right before ingestturso"
+            );
+            rows = Some(envelope.content.to_vec());
         } else if path == COMMIT_KERNEL {
             let body = crate::kernel::Commit::deserialize(command.index(3)?)?;
             body.graph.validate()?;
@@ -747,6 +759,7 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
             kernel,
             kernels,
             change,
+            rows,
         },
         ranges,
     ))

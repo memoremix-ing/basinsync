@@ -26,6 +26,7 @@ pub mod promotion;
 pub mod range_get;
 pub mod recovery;
 mod recovery_cache;
+pub mod rows;
 pub mod scratch;
 pub mod sequence;
 pub mod spool;

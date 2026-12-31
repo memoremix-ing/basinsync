@@ -86,6 +86,7 @@ try{
     const {Range:_,...whole}=link.headers;
     for(const headers of [whole,{...link.headers,Range:"bytes=0-"},{...link.headers,"If-Match":"\"other\""}])assert.equal((await get(link,headers)).status,403);
     const Key=decodeURIComponent(new URL(link.url).pathname).slice(app.bucket.length+2);
+    f.wrote.push(app.bucket);
     await f.s3.send(new PutObjectCommand({Bucket:app.bucket,Key,Body:new Uint8Array(4000)}));
     assert.equal((await get(link)).status,412);
     for(const [range,code] of [[{flow:"nowhere"},"flow_not_found"],[{flow:"flow",after:13},"conflict"],[{flow:"Flow"},"malformed"]] as const)

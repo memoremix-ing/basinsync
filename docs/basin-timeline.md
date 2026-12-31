@@ -1,6 +1,7 @@
 [auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
+[basin-rows]: <basin-rows.md>
 [causal-consistency]: <glossary/causal-consistency.md>
 [commit-marker]: <glossary/commit-marker.md>
 [conditional-read]: <glossary/conditional-read.md>
@@ -68,19 +69,20 @@ map; readers accept any grouping that keeps each *Flow's*[~][flow]
 *DeltaEvent*[~][delta-event] at the next *Milestone*[~][milestone]
 arbitrates competing writers. Concatenate zero or more *EnvBuf-wrapped*[~][envbuf]
 commitflow, *deltaflow*[~][deltaflow-protocol], `sts/0/databasin/commitkernel`, or
-*`commitauth`*[~][auth-protocol] tuples, one `sts/0/databasin/ingestturso` tuple, then a
+*`commitauth`*[~][auth-protocol] tuples, one *`ingestrows`*[~][basin-rows] tuple, one
+`sts/0/databasin/ingestturso` tuple, then a
 *range manifest*[~][range-manifest]. Wrap that command feed in one nested
 *EnvBuf*[~][envbuf] (`100`). Each tuple is its own
-*FlexBuffers*[~][flexbuffers] document. The ingestion command's
-*state edits*[~][turso-state] carry the Turso changes
-that materialize the recorded state; all requests wait for publication.
+*FlexBuffers*[~][flexbuffers] document. The last two tuples say what the
+event changes: as *rows*[~][basin-rows], and as the *state edits*[~][turso-state] of
+Turso's pages. All requests wait for publication.
 
 `commitkernel` carries the server-driven *Basin backup graph*[~][basin-backup]
 as a *CommitMarker*[~][commit-marker] does: `blob` is that backup's root message,
 byte for byte as its *Basin*[~][basin] *marker*[~][commit-marker] wraps it, and
 `sha384` is its hexadecimal *SHA-384*[~][sha384]. Digest and compare those bytes;
 never re-encode a decoded root, since *FlexBuffers*[~][flexbuffers] allows more
-than one layout of the same map. Reservations use only ingestion frames.
+than one layout of the same map. Reservations use only the last two.
 
 ```ts
 type CommitkernelCommand = Command<"sync.memoremix.com", "sts/0/databasin/commitkernel", {

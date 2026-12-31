@@ -251,6 +251,9 @@ pub struct Edit {
     pub version: String,
     pub logical: LogicalFrames,
     pub physical: Frames,
+    /// The same as rows, where it was made.
+    #[serde(skip)]
+    pub changes: crate::rows::Changes,
 }
 impl Edit {
     pub fn validate_version(&self) -> Result<()> {
@@ -273,6 +276,9 @@ pub struct Writer {
     cursor: BigUint,
     bootstrap: Option<Vec<u8>>,
     store: Arc<super::cow::Store>,
+    /// What rows were before a transaction, and what they are after it.
+    before: Rows,
+    after: Rows,
 }
 impl Writer {
     /// Start a history, whose first edit has `state`, from this one's first version.
@@ -303,6 +309,11 @@ impl Writer {
         });
         let native = Native::connect_at(io, store.path().into(), None, true)?;
         native.conn.pragma_update("cache_size", -2048)?;
+        let database = native.database.as_ref().expect("a writer's database");
+        let before = database.connect(ConnectOpts::new())?;
+        before.pragma_update("cache_size", -512)?;
+        let before = Rows::of(before);
+        let after = Rows::of(native.conn.clone());
         let state = State { native, view: None };
         let cursor: BigUint = state.milestone()?.parse()?;
         let bootstrap = match cursor == 0u8.into() {
@@ -316,7 +327,16 @@ impl Writer {
             cursor,
             bootstrap,
             store,
+            before,
+            after,
         })
+    }
+    /// Keep the rows readable as they are now, until the next capture.
+    fn hold(&self) -> Result<()> {
+        let conn = &self.before.conn;
+        // One that failed may still have others.
+        let _ = conn.execute("ROLLBACK");
+        Ok(conn.execute("BEGIN CONCURRENT")?)
     }
     /// Stop writing, and read what it wrote.
     pub fn settle(self) -> Result<State> {
@@ -359,6 +379,7 @@ impl Writer {
         change: impl FnOnce(&Arc<Connection>) -> Result<()>,
     ) -> Result<Edit> {
         let base = &self.cursor.clone();
+        self.hold()?;
         let conn = &self.state.native.conn;
         conn.set_portable_logical_changes_enabled(true);
         conn.execute("BEGIN CONCURRENT")?;
@@ -411,6 +432,7 @@ impl Writer {
             return Ok(None);
         }
         let milestone = base + 1u8;
+        self.hold()?;
         self.state
             .transact_promotion(&milestone.to_string(), command)?;
         Ok(Some(self.capture(base, parent, milestone)?))
@@ -444,6 +466,7 @@ impl Writer {
         let (command, outcome) = self.state.plan_heap(request)?;
         let captured = if let Some(command) = command {
             let milestone = base + 1u8;
+            self.hold()?;
             self.state.transact_heap(&milestone.to_string(), &command)?;
             Some((command, self.capture(base, parent, milestone)?))
         } else {
@@ -462,6 +485,7 @@ impl Writer {
             return Ok(None);
         };
         let milestone = base + 1u8;
+        self.hold()?;
         self.state
             .transact_cleanup(&milestone.to_string(), &command)?;
         Ok(Some((command, self.capture(base, parent, milestone)?)))
@@ -518,6 +542,12 @@ impl Writer {
             frames,
         };
         logical.validated_bytes()?;
+        let changes = match logical.base {
+            // A history starts with all that is there.
+            Some(_) => super::rows::all(self.store.name(), &native.conn),
+            None => super::rows::between(self.store.name(), &logical, &self.before, &self.after),
+        }?;
+        self.before.conn.execute("COMMIT")?;
         native.checkpoint()?;
         self.store.seal();
         let mut recorder = self.recorder.lock().unwrap();
@@ -540,6 +570,7 @@ impl Writer {
             version: VERSION.into(),
             logical,
             physical,
+            changes,
         })
     }
 }

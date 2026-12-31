@@ -751,7 +751,7 @@
   },
   {
     "name": "auth: replay keeps the grants as they were",
-    "edits": [["src/timeline.rs", "        self.auth = Arc::new(after);\n", ""]],
+    "edits": [["src/timeline.rs", "                    self.auth = Arc::new(directory);\n", ""]],
     "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
   },
   {
@@ -1800,5 +1800,140 @@
     "name": "pointers: an administrator is not a reader",
     "edits": [["src/auth.rs", "relation IN ('admin', 'writer', 'reader')", "relation IN ('writer', 'reader')"]],
     "cargo": ["test", "--locked", "--lib", "auth::tests::decisions_follow_the_model"]
+  },
+  {
+    "name": "rows: an old default is stated as null",
+    "edits": [["src/rows.rs", "value(old.get(id).unwrap_or(&field.default))", "value(old.get(id).unwrap_or(&Value::Null))"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_and_rows_replay_undo_and_add_up"]
+  },
+  {
+    "name": "rows: a change that is taken back stays in a net change",
+    "edits": [["src/rows.rs", "if entry.get().0 == after {", "if false {"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_and_rows_replay_undo_and_add_up"]
+  },
+  {
+    "name": "rows: undoing leaves rows as they are",
+    "edits": [["src/rows.rs", "(at, (change.1, change.0))", "(at, change)"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_and_rows_replay_undo_and_add_up"]
+  },
+  {
+    "name": "rows: a digest keeps old rows",
+    "edits": [["src/rows/digest.rs", ".for_each(|it| self.take(&row(collection.id, &key, it)))", ".for_each(|_| ())"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_and_rows_replay_undo_and_add_up"]
+  },
+  {
+    "name": "rows: taking a digest off loses its borrows",
+    "edits": [["src/rows/digest.rs", "left.overflowing_sub(borrow.into())", "left.overflowing_sub(0)"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_and_rows_replay_undo_and_add_up"]
+  },
+  {
+    "name": "rows: adding a digest loses its carries",
+    "edits": [["src/rows/digest.rs", "sum.overflowing_add(carry.into())", "sum.overflowing_add(0)"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::shared_digests"]
+  },
+  {
+    "name": "rows: a digest leaves out whether a field is dropped",
+    "edits": [["src/rows/digest.rs", "            .value(&field.default)\n            .int(flag(field.dropped));", "            .value(&field.default);"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::shared_digests"]
+  },
+  {
+    "name": "rows: a document's integers lose their sign",
+    "edits": [["src/rows/flex.rs", "(n << (64 - 8 * width)) >> (64 - 8 * width) == n", "n >> (8 * width) == 0"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::documents_read_as_written"]
+  },
+  {
+    "name": "rows: a zero byte ends a tuple's text",
+    "edits": [["src/rows/digest.rs", "if *byte == 0 {", "if false {"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::shared_digests"]
+  },
+  {
+    "name": "rows: negative integers sort backwards",
+    "edits": [["src/rows/digest.rs", "(!n.unsigned_abs())", "n.unsigned_abs()"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::tuples_sort_as_their_values"]
+  },
+  {
+    "name": "rows: a new field may have an older id",
+    "edits": [["src/rows.rs", "Some(new.id) < last && !known(new.id)", "false && Some(new.id) < last && !known(new.id)"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+  },
+  {
+    "name": "rows: a field's type may change",
+    "edits": [["src/rows.rs", "new.kind == old.kind && new.default == old.default", "new.default == old.default"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+  },
+  {
+    "name": "rows: a field's default may change",
+    "edits": [["src/rows.rs", "new.kind == old.kind && new.default == old.default", "new.kind == old.kind"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+  },
+  {
+    "name": "rows: a collection may change its group",
+    "edits": [["src/rows.rs", "self.id == before.id && self.group == before.group", "self.id == before.id"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+  },
+  {
+    "name": "rows: two collections may have one name",
+    "edits": [["src/rows.rs", "names.len() == schemas.len()", "names.len() <= schemas.len()"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+  },
+  {
+    "name": "rows: a default may be spelled out",
+    "edits": [["src/rows.rs", "*value != it.field(*id)?.default", "true || *value != it.field(*id)?.default"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::rows_have_one_form"]
+  },
+  {
+    "name": "rows: rows may be in any order",
+    "edits": [["src/rows.rs", "last.as_ref() < Some(&key)", "true || last.as_ref() < Some(&key)"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::rows_have_one_form"]
+  },
+  {
+    "name": "rows: a field that is the same may be stated as old",
+    "edits": [["src/rows.rs", "*new.get(&id).unwrap_or(default) != value", "true || *new.get(&id).unwrap_or(default) != value"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::rows_have_one_form"]
+  },
+  {
+    "name": "rows: an event may state another digest",
+    "edits": [["src/rows.rs", "stated == state,", "true || stated == state,"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::rows_have_one_form"]
+  },
+  {
+    "name": "rows: a collection lacks its column's default",
+    "edits": [["src/turso/rows.rs", "manifest:bytes etag=", "manifest:bytes etag"]],
+    "cargo": ["test", "--locked", "--lib", "turso::rows::tests::collections_are_what_the_tables_have"]
+  },
+  {
+    "name": "rows: rows of another Milestone are taken",
+    "edits": [["src/timeline.rs", "event.milestone == milestone && event.parent == self.head", "event.parent == self.head"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
+  },
+  {
+    "name": "rows: rows after another event are taken",
+    "edits": [["src/timeline.rs", "event.milestone == milestone && event.parent == self.head", "event.milestone == milestone"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
+  },
+  {
+    "name": "rows: rows aren't compared with what pages change",
+    "edits": [["src/turso/rows.rs", "ensure!(made == *changes,", "ensure!(true || made == *changes,"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
+  },
+  {
+    "name": "rows: what was there is read after the change",
+    "edits": [["src/turso/wal.rs", "&logical, &self.before, &self.after)", "&logical, &self.after, &self.after)"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_rows_that_are_not_the_event"]
+  },
+  {
+    "name": "rows: a name may have a zero byte",
+    "edits": [["src/rows.rs", ".all(|name| !name.contains('\\0'))", ".all(|name| !name.contains('\\0') || true)"]],
+    "cargo": ["test", "--locked", "--lib", "rows::tests::schemas_that_break_a_rule_are_refused"]
+  },
+  {
+    "name": "rows: the TypeScript reader takes a null for a default",
+    "edits": [["tests/clients/rows.ts", "row.has(f.id) ? row.get(f.id)! : f.default", "row.get(f.id) ?? f.default"]],
+    "bun": ["test", "tests/clients/rows.test.ts", "-t", "a null is a value"]
+  },
+  {
+    "name": "rows: a loaded backup may have no events without them",
+    "edits": [["src/epilogue.rs", "            ..Default::default()\n        })\n    }", "            ..Default::default()\n        }.summarized()?)\n    }"]],
+    "cargo": ["test", "--locked", "--lib", "epilogue::tests::backups_take_events_from_before_there_were_rows"]
   }
 ]

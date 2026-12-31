@@ -17,6 +17,7 @@ import { all as envelopes, before as previousEnvelope, message as envelopeMessag
 import { stress } from "./stress";
 import { s3Fixture } from "./s3-fixture";
 import { objectKeys } from "./object-keys";
+import { checkRows } from "./rows";
 import { scenario, passed, report } from "./scenarios";
 import { vectors } from "./vectors";
 import { committedKeys, committedObjects } from "./listing";
@@ -187,7 +188,10 @@ async function assertManifestRange(bucket:string,milestone:bigint,stored?:Uint8A
   assert.deepEqual(await selected.Body!.transformToByteArray(),stored.slice(frame.start,frame.end));
 }
 const marker = (blob: Uint8Array, viewpoint="1"): Marker => ({blob,viewpoint,sha384:sha384(blob),edges:[],context:{},covers:"0",leases:null});
+/** Buckets with events that no server wrote. */
+const wrote:string[]=[];
 async function seed(bucket: string, milestone: bigint, payload: Uint8Array) {
+  wrote.push(bucket);
   await s3.send(new PutObjectCommand({Bucket:bucket,Key:key(milestone),Body:payload}));
 }
 async function badStartup(bucket: string) {
@@ -820,7 +824,7 @@ try {
   const mutated=(change:(tuples:any[])=>void)=>{const tuples=eventTuples(modern) as any[];change(tuples);return encodeTuples(tuples);};
   const first=(tuples:any[])=>tuples[0][3].markers["ordered-ok"];
   const invalid: (()=>Promise<string>)[] = [
-    async()=>{const b=await bucket();await s3.send(new PutObjectCommand({Bucket:b,Key:`${objectKeys.timeline}0`,Body:a}));return b},
+    async()=>{const b=await bucket();wrote.push(b);await s3.send(new PutObjectCommand({Bucket:b,Key:`${objectKeys.timeline}0`,Body:a}));return b},
     async()=>{const b=await bucket();await seed(b,2n,modern);return b},
     async()=>{const b=await bucket();await seed(b,1n,mutated(t=>{first(t).sha384="00".repeat(48);}));return b},
     async()=>{const b=await bucket();await seed(b,1n,mutated(t=>{first(t).viewpoint="18446744073709551616";}));return b},
@@ -1098,8 +1102,8 @@ try {
     assert.deepEqual(actions.write.headers,{"Content-Length":"7","If-None-Match":"*"});
     for(const action of [actions.preview,actions.read]){assert.equal(action.headers["If-Match"],"*");const r=await fetch(action.url,{headers:action.headers});assert([404,412].includes(r.status));await r.arrayBuffer();}
     const first=await get(b,2n),tuples=eventTuples(first);
-    assert.equal(tuples.length,1);assert.equal(tuples[0][2],"sts/0/databasin/ingestturso");
-    assert.equal(envelopes(first).length,1);assert.equal(commandFrames(first).length,2);assert.deepEqual(rangesAt(first),[]);
+    assert.deepEqual(tuples.map(tuple=>tuple[2]),["sts/0/databasin/ingestrows","sts/0/databasin/ingestturso"]);
+    assert.deepEqual(rangesAt(first),[]);
     const edit=editsAt(first).turso["default.turso"] as WalEdit;
     const initial=editsAt(await get(b,1n)).turso["default.turso"] as WalEdit;
     let image=ingestWal(ingestWal(initial.logical.base!,initial.physical.segments),edit.physical.segments);
@@ -1739,7 +1743,10 @@ try {
   console.log(`Integration ${ok?"passed":"failed"}. Logs: ${artifacts}`);
   if(!ok)process.exitCode=1;
 } finally {
-  await Promise.all(processes.map(stop));
+  // The first is the S3 gateway.
+  await Promise.all(processes.slice(1).map(stop));
+  await checkRows(s3,wrote);
+  await stop(processes[0]!);
   await Promise.all(relays.map(r=>r.stop(true)));
   s3.destroy();
 }

@@ -123,6 +123,7 @@ fn legacy_history_can_be_extended_with_wal_batches() -> Result<()> {
     let (_, legacy) = reader.prepare(command("f", "1").markers)?;
     let bytes = event::encode(legacy)?;
     reader.apply_entry(1u8.into(), &bytes)?;
+    let mut reader = reader.counted()?;
     let prepared = reader.prepare_wal(vec![
         command("f", "2"),
         command("f", "3"),

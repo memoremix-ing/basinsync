@@ -2,6 +2,7 @@
 [authentication]: <https://github.com/rsocket/rsocket/blob/master/Extensions/Security/Authentication.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
+[basin-rows]: <basin-rows.md>
 [basin-timeline]: <basin-timeline.md>
 [bearer]: <https://www.rfc-editor.org/rfc/rfc6750>
 [branching-protocol]: <branching-protocol.md>
@@ -189,7 +190,7 @@ it.
 
 Such an event holds no
 *CommitMarker*[~][commit-marker] or deltaflow: a presigned URL that names an event for
-its marker may show the rest of it.
+its marker may show the rest of it. For the same reason, no other event says anything of these rows, not even in a *digest*[~][basin-rows].
 
 ## State
 
