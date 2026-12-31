@@ -369,6 +369,97 @@ fn child_verification_is_bound_to_the_current_live_revision() -> Result<()> {
     Ok(())
 }
 
+/// However a client names a node to hold it, by its pointer or by an edge, that holds the
+/// allocation that it was given or none, though the node's id has another one by now.
+#[test]
+fn a_pointer_names_one_allocation_of_its_node() -> Result<()> {
+    let mut world = World::new();
+    for flow in ["first", "second", "third", "parents"] {
+        world.commit(flow)?;
+    }
+    let leaf = node(0, 10, &[]);
+    let held = node(1, 12, &[&leaf]);
+    let revision =
+        |world: &World| -> Result<String> { Ok(world.db().heap_node(&leaf.id)?.unwrap().revision) };
+    // What each way of naming the leaf by `revision` comes to.
+    let ask = |world: &mut World, revision: &str| -> Result<[Option<&'static str>; 4]> {
+        let stated = heap::Stated::from([(leaf.id.clone(), revision.to_owned())]);
+        let mut found = vec![];
+        // Held again, and an edge of a new node and of one that may be there.
+        for (named, known) in [
+            (&leaf, true),
+            (&node(1, 11, &[&leaf]), false),
+            (&held, false),
+        ] {
+            let mut request = World::request("parents", vec![named.clone()]);
+            let rooted = request.nodes[0].as_mut().unwrap();
+            (rooted.known, rooted.stated) = (known, stated.clone());
+            world.inspect(&mut request)?;
+            let (prepared, outcome) = world.writer.prepare_heap(&request)?;
+            if prepared.is_some() {
+                world.restart()?;
+            }
+            found.push(outcome.errors.get(&0).map(|error| error.code));
+        }
+        // An edge of a marker.
+        let (edges, mut proofs) = (BTreeSet::from([leaf.id.clone()]), heap::Proofs::new());
+        world.writer.inspect_children(&edges, &mut proofs)?;
+        for child in proofs.values_mut().flatten() {
+            child.etag = "\"verified\"".into();
+        }
+        let error = world.writer.check_children(&edges, &stated, &proofs)?;
+        found.push(error.map(|error| error.code));
+        Ok(found.try_into().unwrap())
+    };
+    let all = |code: Option<&'static str>, child| [code, child, child, child];
+    let other = uuid::Uuid::new_v4().to_string();
+    let replaced = all(Some("node_replaced"), Some("child_replaced"));
+
+    assert_eq!(
+        ask(&mut world, &other)?,
+        all(Some("node_unknown"), Some("child_unknown"))
+    );
+    world.reserve("first", vec![leaf.clone()])?;
+    world.reserve("second", vec![held.clone()])?;
+    let first = revision(&world)?;
+    assert_eq!(ask(&mut world, &first)?, all(None, None));
+    assert_eq!(ask(&mut world, &other)?, replaced);
+    // Two revisions can't both be right.
+    let mut request = World::request("parents", vec![node(1, 11, &[&leaf])]);
+    let both = [&first, &other].map(|revision| (leaf.id.clone(), revision.clone()));
+    request.nodes[0].as_mut().unwrap().stated = both.into();
+    world.inspect(&mut request)?;
+    let (prepared, outcome) = world.writer.prepare_heap(&request)?;
+    assert!(prepared.is_none() && outcome.errors[&0].code == "child_replaced");
+
+    for flow in ["first", "second"] {
+        world.commit(flow)?;
+    }
+    while world.db().heap_node(&held.id)?.is_some() {
+        let mut work = world.work()?;
+        work.freed.retain(|freed| freed.id != leaf.id);
+        world.maintenance(work.tasks, work.detaching, work.freed)?;
+    }
+    assert_eq!(
+        ask(&mut world, &first)?,
+        all(Some("node_freed"), Some("child_freed"))
+    );
+    assert_eq!(ask(&mut world, &other)?, replaced);
+    while world.db().heap_node(&leaf.id)?.is_some() {
+        let work = world.work()?;
+        world.maintenance(work.tasks, work.detaching, work.freed)?;
+    }
+    assert_eq!(
+        ask(&mut world, &first)?,
+        all(Some("node_unknown"), Some("child_unknown"))
+    );
+    world.reserve("third", vec![leaf.clone()])?;
+    let second = revision(&world)?;
+    assert_eq!(ask(&mut world, &first)?, replaced);
+    assert_eq!(ask(&mut world, &second)?, all(None, None));
+    Ok(())
+}
+
 #[test]
 fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Result<()> {
     let mut w = World::new();
@@ -422,7 +513,11 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     for child in proofs.values_mut().flatten() {
         child.etag = "\"verified\"".into();
     }
-    assert!(w.writer.check_children(&edges, &proofs)?.is_none());
+    assert!(
+        w.writer
+            .check_children(&edges, &Default::default(), &proofs)?
+            .is_none()
+    );
     let prepared = w.writer.prepare(vec![event::FlowCommand {
         markers: BTreeMap::from([(
             "graph".into(),

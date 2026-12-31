@@ -13,6 +13,7 @@ prerequisites:
 [node]: <../../../glossary/node.md>
 [node-degree]: <../../../glossary/node-degree.md>
 [node-height]: <../../../glossary/node-height.md>
+[node-pointer]: <../../../glossary/node-pointer.md>
 [old-generation]: <../../../glossary/old-generation.md>
 [retainer]: <../../../glossary/retainer.md>
 [revision]: <../../../glossary/revision.md>
@@ -23,8 +24,10 @@ prerequisites:
 
 Lift the *reservation API's*[~][heap-protocol] *zero-height*[~][node-height] and
 empty-edge restrictions. *Retainers*[~][retainer] work the same
-at every *height*[~][node-height]. Each edge supplies `{ auth: [height, version, token], length }`;
+at every *height*[~][node-height]. Each edge supplies `{ auth: [height, version, token], length, revision }`;
 derive the child's *node*[~][node] id without persisting its *access token*[~][access-token].
+Refuse an edge whose *revision*[~][revision] isn't that of the child's allocation now, also for an
+existing parent: a client's *pointer*[~][node-pointer] may be older than the allocation.
 Require parent *height*[~][node-height] greater than every child *height*[~][node-height]. Version remains zero;
 existing *height*[~][node-height] and token-size limits apply. Make `BASINSYNC_NODE_MAX_DEGREE`
 configurable (128), counting distinct children; edge order and duplicates do not change the child set.
@@ -53,7 +56,7 @@ Persist changes through *Timeline*[~][timeline] ingestion frames.
 
 Test shared descendants, immutable child sets, height and *degree*[~][node-degree]
 limits, cached *etags*[~][etag], both generations, missing/unverifiable children, slow HEADs,
-verification/reclamation races, bounded recursive sweeps, id reuse, and logical/physical
+verification/reclamation races, bounded recursive sweeps, id reuse, edges to an allocation before that, and logical/physical
 replay through snapshot recovery. Run the *development checks*[~][development].
 
 Defer *CommitMarker*[~][commit-marker] edges and *old-generation*[~][old-generation] deletion to later tutorials.

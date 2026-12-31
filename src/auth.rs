@@ -401,6 +401,13 @@ impl Directory {
             "SELECT object, relation, user FROM grants WHERE user = ?1 ORDER BY object, relation";
         self.select(sql, [text(&format!("key:{id}"))], read_grant)
     }
+    /// Whether key `id` may read anything: the Datashed, or some Flow in it.
+    fn reads(&self, id: &str) -> Result<bool> {
+        // By the model, only these relations give `reader`, each on its own object at least.
+        let sql = "SELECT object FROM grants WHERE user = ?1 AND relation IN ('admin', 'writer', 'reader') LIMIT 1";
+        let found = self.select(sql, [text(&format!("key:{id}"))], |row| Ok(row.get(0)?))?;
+        Ok((found.iter()).any(|object: &String| self.allows(id, "reader", object)))
+    }
     /// The first `limit` that match and come after one, in order.
     pub fn grants_like(
         &self,
@@ -799,22 +806,42 @@ impl Gate {
         key: Option<&Presented>,
         needs: impl IntoIterator<Item = (&'static str, &'a str)>,
     ) -> Result<(), Refusal> {
-        if !self.on(auth) {
+        let Some(id) = self.holder(auth, key)? else {
             return Ok(());
-        }
-        let key = key.ok_or(Refusal::Unauthenticated)?;
-        if self.root.as_ref() == Some(key) {
-            return Ok(());
-        }
-        let id = auth
-            .admits(key, OffsetDateTime::now_utc())
-            .ok_or(Refusal::Unauthenticated)?;
+        };
         for (relation, object) in needs {
             if !auth.allows(&id, relation, object) {
                 return Err(Refusal::Forbidden);
             }
         }
         Ok(())
+    }
+    /// Decide whether `key` is a reader of anything.
+    pub fn reads(&self, auth: &Directory, key: Option<&Presented>) -> Result<(), Refusal> {
+        let Some(id) = self.holder(auth, key)? else {
+            return Ok(());
+        };
+        let reads = auth.reads(&id).unwrap_or_else(|error| {
+            tracing::error!(error = format!("{error:#}"), "grant lookup failed");
+            false
+        });
+        reads.then_some(()).ok_or(Refusal::Forbidden)
+    }
+    /// Whose grants decide for `key`, or none if it may do everything.
+    fn holder(
+        &self,
+        auth: &Directory,
+        key: Option<&Presented>,
+    ) -> Result<Option<Arc<str>>, Refusal> {
+        if !self.on(auth) {
+            return Ok(None);
+        }
+        let key = key.ok_or(Refusal::Unauthenticated)?;
+        if self.root.as_ref() == Some(key) {
+            return Ok(None);
+        }
+        let id = auth.admits(key, OffsetDateTime::now_utc());
+        Ok(Some(id.ok_or(Refusal::Unauthenticated)?))
     }
     /// How long `key` has before it expires, if it does. Until then, only a change to
     /// `auth` changes what `decide` says.
@@ -891,6 +918,9 @@ mod tests {
             let auth = after(change).unwrap();
             let gate = Gate::default();
             for id in ids {
+                let reads = granted.iter().any(|(user, _, has)| *user == id && implied(has).contains(&"reader"));
+                let expected = if reads { Ok(()) } else { Err(Refusal::Forbidden) };
+                prop_assert_eq!(gate.reads(&auth, Some(&Presented::new(id))), expected, "{} reads", id);
                 for object in objects {
                     for relation in RELATIONS {
                         let allowed = granted.iter().any(|(user, on, has)| {
@@ -906,6 +936,7 @@ mod tests {
             }
             let stranger = Presented::new("other");
             prop_assert_eq!(gate.decide(&auth, Some(&stranger), []), Err(Refusal::Unauthenticated));
+            prop_assert_eq!(gate.reads(&auth, Some(&stranger)), Err(Refusal::Unauthenticated));
         }
     }
 

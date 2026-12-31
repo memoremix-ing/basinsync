@@ -1,7 +1,7 @@
 use super::*;
 use crate::heap::{
     Allocation, Child, Command, NodeError, Outcome, Position, Refusal, Request, Reserved, Retainer,
-    invalid_root, of_itself,
+    Stated, invalid_root, of_itself,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,11 +155,28 @@ impl State {
         }
         Ok(())
     }
+    /// Whether a node has another allocation than the one that a client was given. One that
+    /// has none is for others to refuse.
+    fn check_stated(&self, stated: &Stated) -> Result<Option<NodeError>> {
+        for (id, revision) in stated {
+            if (self.heap_node(id)?).is_some_and(|row| row.revision != *revision) {
+                return Ok(Some(NodeError {
+                    code: "child_replaced",
+                    message: "child has another allocation than its edge's",
+                }));
+            }
+        }
+        Ok(None)
+    }
     pub(crate) fn check_children(
         &self,
         edges: &std::collections::BTreeSet<String>,
+        stated: &Stated,
         proofs: &crate::heap::Proofs,
     ) -> Result<Option<NodeError>> {
+        if let Some(error) = self.check_stated(stated)? {
+            return Ok(Some(error));
+        }
         for id in edges {
             let proof = match proofs.get(id) {
                 Some(Ok(p)) => p,
@@ -236,8 +253,8 @@ impl State {
         // A repeat of a durable reservation changes nothing and publishes no event.
         let mut changed = false;
         for (index, node) in request.nodes.iter().enumerate() {
-            let (node, roots, known) = match node {
-                Ok(rooted) => (&rooted.node, &rooted.roots, rooted.known),
+            let (node, roots, known, stated) = match node {
+                Ok(rooted) => (&rooted.node, &rooted.roots, rooted.known, &rooted.stated),
                 Err(error) => {
                     outcome.errors.insert(index, error.clone());
                     continue;
@@ -261,7 +278,7 @@ impl State {
             let mut node = node.clone();
             let error = if known {
                 let itself = [node.id.clone()].into();
-                let error = self.check_children(&itself, &request.proofs)?;
+                let error = self.check_children(&itself, stated, &request.proofs)?;
                 if let (None, Some((row, edges))) = (&error, &current) {
                     (node.context, node.edges) = (row.context.clone(), edges.clone());
                     if let (true, Some(Ok(proof))) =
@@ -271,6 +288,8 @@ impl State {
                     }
                 }
                 error.map(of_itself)
+            } else if let Some(error) = self.check_stated(stated)? {
+                Some(error)
             } else if let Some((row, edges)) = &current {
                 if !row.freed.is_empty() {
                     Some(NodeError {
@@ -563,6 +582,7 @@ mod tests {
                 roots: [0].into(),
                 node: node.clone(),
                 known: false,
+                stated: Default::default(),
             })
         };
         first.nodes.extend([rooted(&changed), rooted(&matching)]);

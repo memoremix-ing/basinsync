@@ -20,6 +20,7 @@
 [publication]: <glossary/publication.md>
 [range-get]: <glossary/range-get.md>
 [reservoir]: <glossary/reservoir.md>
+[revision]: <glossary/revision.md>
 [sha384]: <glossary/sha384.md>
 [strength]: <glossary/strength.md>
 [viewpoint]: <glossary/viewpoint.md>
@@ -35,7 +36,7 @@
 `blob` (raw bytes). `details` contains `viewpoint: bigint`, `covers: bigint`,
 `leases: Leases | null`, and `sha384: Uint8Array`, optional `context: Record<string, string>` (default `{}`),
 and a required `edges` array (`[]` for an empty graph), using the
-*reservation API's*[~][heap-protocol] authenticated child descriptors.
+*reservation API's*[~][heap-protocol] edges, each with its child's *revision*[~][revision].
 `covers` is the *Milestone*[~][milestone] of the last of the *Flow's*[~][flow] events that
 the *marker's*[~][commit-marker] state includes, zero if it includes none, and below 2^2048.
 It never falls from one *Viewpoint*[~][viewpoint] to the next, and

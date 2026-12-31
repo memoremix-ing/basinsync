@@ -675,6 +675,7 @@ impl PipelineDriver {
             key: None,
             trace: obs::Submission::new("commit"),
             request: crate::Commit {
+                stated: Default::default(),
                 proofs: Default::default(),
                 covers: Default::default(),
                 flow: flow.into(),

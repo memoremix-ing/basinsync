@@ -395,9 +395,10 @@ impl Writer {
     pub(crate) fn check_children(
         &self,
         edges: &std::collections::BTreeSet<String>,
+        stated: &crate::heap::Stated,
         proofs: &crate::heap::Proofs,
     ) -> Result<Option<crate::heap::NodeError>> {
-        self.state.check_children(edges, proofs)
+        self.state.check_children(edges, stated, proofs)
     }
     pub(crate) fn prepare_promotion(
         &mut self,

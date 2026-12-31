@@ -279,6 +279,81 @@ fn a_pending_event_hides_no_change() -> Result<()> {
     })
 }
 
+/// Whoever may read some Flow gets URLs for pointers, with no event and nothing said of the nodes. The
+/// URLs are those of a reservation, and of no other allocation.
+#[test]
+fn readers_get_urls_for_pointers_and_no_event() -> Result<()> {
+    with_servers(async |[mut one, mut two, _]| {
+        administered(&mut [&mut one, &mut two]);
+        one.start().await?;
+        one.commits("first").await?;
+        two.start().await?;
+        until("a follower", || two.follows()).await?;
+        let post = |server: &Server, path: &str, body: &Value| {
+            let path = format!("/api/v0/userspace/heap/{path}");
+            server.ask("POST", &path, "application/json", body.to_string().into())
+        };
+        let node = json!({ "roots": [0], "auth": [0, 0, "0*"], "length": 1, "edges": [] });
+        let stage = json!([0, "stage", { "flow": "a", "viewpoint": "0x2" }]);
+        let body = json!({ "retainers": [stage], "nodes": [node] });
+        let (status, answer) = post(&one, "reserve", &body).await??;
+        assert_eq!(status, 200, "{answer}");
+        let reserved = &answer["results"]["0"];
+        // JSON0 has another `0` before a text that starts with one.
+        let wire = (reserved["revision"].as_str()).with_context(|| format!("none: {answer}"))?;
+        let revision = wire.strip_prefix('0').unwrap_or(wire);
+        let other = "0a5e1b4c-6d2f-4a37-9c81-5b7e3f20d946";
+        let pointer = |wire: &str| json!({ "auth": [0, 0, "0*"], "length": 1, "revision": wire });
+        let asking = json!({ "nodes": [pointer(wire), pointer(&format!("0{other}"))] });
+
+        let (_, reader) = create(
+            &one,
+            grants(&[("appender", "flow:a"), ("reader", "flow:b")]),
+        )
+        .await?;
+        let (_, appender) = create(&one, grants(&[("appender", "flow:a")])).await?;
+        let place = |answer: &Value, action: &str| {
+            let url = answer["actions"][action]["url"].as_str().unwrap();
+            url.split('?').next().unwrap().to_owned()
+        };
+        let mut last = None;
+        for server in [&mut one, &mut two] {
+            server.key = Some(reader.clone());
+            let (status, found) = post(server, "resolve", &asking).await??;
+            assert_eq!(status, 200, "{found}");
+            for action in ["preview", "read"] {
+                let known = place(&found["results"][0], action);
+                assert_eq!(known, place(reserved, action));
+                // Whether that one exists is for the bucket to say.
+                assert_eq!(
+                    place(&found["results"][1], action),
+                    known.replace(revision, other)
+                );
+            }
+            let now = found["timelines"].clone();
+            assert_eq!(
+                last.get_or_insert(now.clone()),
+                &now,
+                "it published an event"
+            );
+            for malformed in [
+                json!({}),
+                json!({ "flow": "a", "nodes": [] }),
+                json!({ "nodes": [pointer("1")] }),
+                json!({ "nodes": [pointer(other)] }),
+                json!({ "nodes": [{ "auth": [0, 0, "0*"], "length": 1 }] }),
+            ] {
+                assert_eq!(post(server, "resolve", &malformed).await??.0, 400);
+            }
+            for (key, status) in [(Some(appender.clone()), 403), (None, 401)] {
+                server.key = key;
+                assert_eq!(post(server, "resolve", &asking).await??.0, status);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// A change is answered only once it is published, and is then never forgotten, though the
 /// server is lost before it can answer.
 #[test]

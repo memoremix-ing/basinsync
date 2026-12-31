@@ -10,6 +10,7 @@ prerequisites:
 [lease-protocol]: <../../../lease-protocol.md>
 [leasing-window]: <../../../glossary/leasing-window.md>
 [node]: <../../../glossary/node.md>
+[node-pointer]: <../../../glossary/node-pointer.md>
 [object-keys]: <../../../object-keys.md>
 [strength]: <../../../glossary/strength.md>
 
@@ -26,7 +27,7 @@ the *lease protocol*[~][lease-protocol].
    lease within its own `leases`. The *Flow's*[~][flow] *floor*[~][lease-protocol] never
    passes its *strength*[~][strength].
 2. Accept `lease` retainers. They create no *Flow*[~][flow], and need only the right to append.
-   Accept *nodes*[~][node] that are there already by their ids alone.
+   Accept *nodes*[~][node] that are there already by their *pointers*[~][node-pointer] alone.
 3. Have each commit state its `leases`, and refuse it if the *Flow*[~][flow] has passed one.
 4. End every *node id*[~][object-keys] with the length of the *node's*[~][node] object, which a
    reservation gives with each of its `edges` too.

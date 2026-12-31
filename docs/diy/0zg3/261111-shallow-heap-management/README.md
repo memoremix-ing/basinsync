@@ -90,7 +90,7 @@ For each valid *node*[~][node], insert its id, length, current reservation time,
 and empty etag/promotion values (server-written times are UTC RFC 3339 text;
 `''` means unset), then a staging *retainer*[~][retainer] edge for each of its `roots`.
 Each row draws a random UUIDv4 *revision*[~][revision] from Turso's `uuid` extension;
-nothing reads it until a later tutorial puts it in object keys. Create it with the
+a reservation returns it, and a later tutorial puts it in object keys. Create it with the
 table: `ADD COLUMN` accepts only a constant default, and adding a `CHECK` later
 means rebuilding the table.
 On collision, require matching *context*[~][context] and edges, as the id has the length, and add the

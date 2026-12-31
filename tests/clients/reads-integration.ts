@@ -4,7 +4,7 @@ import {GetObjectCommand,PutObjectCommand} from "@aws-sdk/client-s3";
 import {RSocket,type Payload} from "../../rsocket/typescript/socket";
 import {eventually,fixture,within} from "./analogue-fixture";
 import {fromKey} from "./bulkorder";
-import {commit,epilogueStatus,form,latestBlob,leases,parseResponse,reserve,type ApiError,type CommitResponse,type Edge,type HeapResponse,type LatestMarker,type Origin,type Retainer,type Rooted} from "./client";
+import {allocations,commit,epilogueStatus,form,latestBlob,leases,parseResponse,reserve,type ApiError,type CommitResponse,type Named,type HeapResponse,type LatestMarker,type Origin,type Pointer,type Retainer,type Rooted} from "./client";
 import {all,concat,nestedMessage,wrap,NESTED} from "./envbuf";
 import {encode,toObject} from "./flexbuffer";
 import {stringify} from "./json0";
@@ -60,7 +60,7 @@ async function served(environment:Record<string,string>={}){
   return {...await f.server(bucket,{BASINSYNC_BACKUP_INTERVAL_MS:"50",BASINSYNC_BULK_TARGET_BYTES:"3000",...environment}),bucket};
 }
 /** Commit a marker that covers events of its Flow. */
-async function covering(url:string,flow:string,blob:Uint8Array,viewpoint:bigint,covers:bigint,edges:Edge[]=[]):Promise<Response>{
+async function covering(url:string,flow:string,blob:Uint8Array,viewpoint:bigint,covers:bigint,edges:Pointer[]=[]):Promise<Response>{
   const response=await commit(url,flow,blob,viewpoint,undefined,edges,{},covers);
   assert.equal(response.status,201,await response.clone().text());return response;
 }
@@ -113,12 +113,13 @@ try{
   });
   await scenario("0zgd flow compaction","a compacted Flow keeps what its marker and later events need",async()=>{
     const environment={BASINSYNC_CLEANUP_INTERVAL_MS:"20"},app=await served(environment);
-    const committed=(viewpoint:bigint,covers:bigint,edges:Edge[]=[])=>covering(app.url,"flow",text.encode(`marker ${viewpoint}`),viewpoint,covers,edges);
+    const committed=(viewpoint:bigint,covers:bigint,edges:Pointer[]=[])=>covering(app.url,"flow",text.encode(`marker ${viewpoint}`),viewpoint,covers,edges);
     await committed(1n,0n);
-    const names=["dropped","retained","leased"],auth=names.map(name=>({auth:[0,0,text.encode(name)] as Edge["auth"],length:name.length}));
+    const names=["dropped","retained","leased"],auth=names.map(name=>({auth:[0,0,text.encode(name)] as Named["auth"],length:name.length}));
     const nodes=auth.map(node=>({...node,roots:[0],edges:[]}));
     const reserved=async(at:number[],strength:number)=>parseResponse<HeapResponse>(await reserve(app.url,[[0,"lease",{flow:"flow",strength:level(strength)}]],at.map(n=>nodes[n]!)));
-    const links=[...Object.values((await reserved([0,1],7)).results!),...Object.values((await reserved([2],8)).results!)].map(result=>result.actions);
+    const held=[...Object.values((await reserved([0,1],7)).results!),...Object.values((await reserved([2],8)).results!)],links=held.map(result=>result.actions);
+    const pointer=(at:number):Pointer=>({...auth[at]!,revision:held[at]!.revision});
     for(const [at,{write}] of links.entries())assert((await fetch(write!.url,{method:"PUT",headers:write!.headers,body:names[at]!})).ok);
     /** The status of each node's young and old copy. */
     const copies=()=>Promise.all(links.map(async({preview,read})=>[(await get(preview!)).status,(await get(read)).status]));
@@ -126,8 +127,8 @@ try{
     await append(socket,"flow",1,2);
     for(const from of [3,5])await append(socket,"flow",from,from+1,1000,level(8));
     // Each retains what it does for good, so both copies of the first two are there for a while.
-    await committed(2n,2n,[auth[0]!]);
-    await committed(3n,4n,[auth[1]!]);
+    await committed(2n,2n,[pointer(0)]);
+    await committed(3n,4n,[pointer(1)]);
     await eventually(copies,([dropped,retained])=>dropped![1]===200&&retained![1]===200);
     const compactions=async(url:string,init?:RequestInit)=>{
       const response=await fetch(`${url}/api/v0/compactions${init?"":"?flow=flow"}`,init);
@@ -254,7 +255,7 @@ try{
       const response=await reserve(app.url,[retainer],wanted);assert.equal(response.status,200);
       return parseResponse<HeapResponse>(response);
     };
-    const {results}=await reserved(lease(7));
+    const pointers=allocations(),first=await reserved(lease(7)),results=first.results;pointers.keep(nodes,first);
     const stored=await Promise.all(nodes.map(async(_,at)=>{
       const {write,preview,read}=results![at].actions;
       const put=await fetch(write!.url,{method:"PUT",headers:write!.headers,body:["used","kept"][at]!});assert(put.ok);
@@ -265,7 +266,7 @@ try{
     await append(socket,"flow",3,3,1000,level(8));
     // Neither a marker that covers what relied on both, nor its sweep, ends the lease.
     assert((await used())&&(await kept()));
-    const second=await covering(app.url,"flow",new Uint8Array(),2n,3n,[{auth:nodes[1]!.auth,length:nodes[1]!.length}]);
+    const second=await covering(app.url,"flow",new Uint8Array(),2n,3n,[pointers.to(nodes[1]!)]);
     const committed=(await parseResponse<CommitResponse>(second)).timelines.basin.milestone;
     await eventually(()=>epilogueStatus(app.url,"flow"),status=>status.timelines.basin.milestone>committed);
     assert.equal((await epilogueStatus(app.url,"flow")).latest!.covers,3n);
@@ -274,8 +275,8 @@ try{
       const answer=await parseResponse<ApiError&{latest?:bigint}>(refused);assert.deepEqual([answer.error,answer.covers??answer.latest],[error,3n]);
     }
     assert.equal((await reserved(lease(7))).retainers,null);assert((await used())&&(await kept()));
-    // A node that is there is leased again by its id alone, for a marker with no edge to it.
-    const known=[nodes[0]!,{auth:[0,0,text.encode("other")] as Edge["auth"],length:5}].map(({auth,length})=>({roots:[0],auth,length,edges:null}));
+    // A node that is there is leased again by its pointer alone, for a marker with no edge to it.
+    const known=[nodes[0]!,{auth:[0,0,text.encode("other")] as Named["auth"],length:5}].map(node=>({roots:[0],...pointers.to(node),edges:null}));
     const again=await reserved(lease(8),known);
     assert.deepEqual([again.results![0]!.actions.write,again.errors![1]!.code],[null,"node_unknown"]);
     const left=(n:number)=>commit(app.url,"flow",new Uint8Array(),3n,undefined,[],{},3n,leases("flow",level(n)));

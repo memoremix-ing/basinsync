@@ -6,7 +6,7 @@ import { spawn } from "bun";
 import { DeleteObjectCommand, HeadObjectCommand, CopyObjectCommand, CreateBucketCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { encode as flexEncode } from "flatbuffers/js/flexbuffers.js";
 import { toObject, encode as extensionEncode } from "./flexbuffer";
-import { commit, form, epilogueStatus as fullStatus, latestBlob, leases, sha384, sha384Bytes, type ApiError, type CommitResponse, type Timelines, type ViewpointMismatch, reserveHeap, type HeapResponse, type HeapNode } from "./client";
+import { allocations, commit, form, epilogueStatus as fullStatus, latestBlob, leases, sha384, sha384Bytes, type ApiError, type CommitResponse, type Timelines, type ViewpointMismatch, reserveHeap, resolvePointers, type HeapResponse, type HeapNode, type Pointer, type Resolutions } from "./client";
 import { parse, stringify } from "./json0";
 import { key, fromKey } from "./timeline";
 import { decodeBulkOrder } from "./bulkorder";
@@ -1178,7 +1178,7 @@ try {
     assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null,origin:null},"a recovered Flow still has no CommitMarker");
     const write=result.results![0].actions.write!;
     const put=await fetch(write.url,{method:"PUT",headers:write.headers,body:bytes("staged")});assert(put.ok,await put.text());
-    await status(await commit(app.url,flow,bytes("first"),1n,undefined,[{auth:input.auth,length:input.length}]),201);
+    await status(await commit(app.url,flow,bytes("first"),1n,undefined,[{auth:input.auth,length:input.length,revision:result.results![0].revision}]),201);
     assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:1n},origin:null});
     assert.equal((await materializedRevisions(b))[flow],revision,"committing keeps the Flow's revision");
     await stop(app.process);
@@ -1323,12 +1323,12 @@ try {
         const row=await inspect(await image(),rootId);assert.deepEqual(row.children,[]);assert(row.freed);checkedDeletion=true;
       }
     });
-    const app=await server(b,proxy.url);
+    const app=await server(b,proxy.url),nodes=allocations();
     const token=(name:string)=>bytes(`deep-node-auth-private-${name}`);
     const leaf=(name:string):HeapNode=>({auth:[0,0,token(name)],length:1,edges:[]});
-    const parent=(height:number,name:string,children:HeapNode[]):HeapNode=>({auth:[height,0,token(name)],length:1,edges:children.map(n=>({auth:n.auth,length:n.length}))});
+    const parent=(height:number,name:string,children:HeapNode[]):HeapNode=>({auth:[height,0,token(name)],length:1,edges:children.map(nodes.to)});
     await createFlows(app.url,"leaves","deep","sharing");
-    const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,nodes);await status(r.clone(),200);const body=parse<HeapResponse>(await r.text());if(body.results)flows.add(flow);return body;};
+    const reserve=async(flow:string,input:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,input);await status(r.clone(),200);const body=parse<HeapResponse>(await r.text());nodes.keep(input,body);if(body.results)flows.add(flow);return body;};
     const upload=async(a:NonNullable<HeapResponse["results"]>[number]["actions"])=>{assert(a.write);const r=await fetch(a.write.url,{method:"PUT",headers:a.write.headers,body:bytes("x")});assert(r.ok,await r.text());};
     const a=leaf("a"),c=leaf("c"),shared=leaf("shared");
     const leaves=await reserve("leaves",[a,shared,c]);for(const result of Object.values(leaves.results!))await upload(result.actions);
@@ -1384,17 +1384,17 @@ try {
     const b=await bucket(),gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>();let held=false,target="";
     const proxy=relay(async(request,response)=>{if(!held&&request.method==="HEAD"&&new URL(request.url).pathname===target&&response.status===200){held=true;entered.resolve();await gate.promise;}return response;});
     const app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"15"});
-    const child:HeapNode={auth:[0,0,bytes("verification-race-child")],length:1,edges:[]},parent:HeapNode={auth:[1,0,bytes("verification-race-parent")],length:1,edges:[{auth:child.auth,length:child.length}]};
+    const nodes=allocations(),child:HeapNode={auth:[0,0,bytes("verification-race-child")],length:1,edges:[]},parent=():HeapNode=>({auth:[1,0,bytes("verification-race-parent")],length:1,edges:[nodes.to(child)]});
     await createFlows(app.url,"old","parent","replacement");
-    const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
+    const reserve=async(flow:string,input:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,input);await status(r.clone(),200);const body=parse<HeapResponse>(await r.text());nodes.keep(input,body);return body;};
     const first=(await reserve("old",[child])).results![0].actions;assert(first.write);const put=await fetch(first.write.url,{method:"PUT",headers:first.write.headers,body:bytes("x")});assert(put.ok);target=new URL(first.preview!.url).pathname;
-    const pending=reserve("parent",[parent]);await timeout(entered.promise);
+    const stale=parent(),pending=reserve("parent",[stale]);await timeout(entered.promise);
     await status(await commit(app.url,"old",bytes("marker"),2n),201);
     await eventually(async()=>{const r=await fetch(first.preview!.url,{headers:first.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
     const replacement=await eventually(()=>reserve("replacement",[child]),r=>!!r.results);const next=replacement.results![0].actions;assert(next.write);assert.notEqual(new URL(next.write.url).pathname,target);
     const write=await fetch(next.write.url,{method:"PUT",headers:next.write.headers,body:bytes("x")});assert(write.ok);gate.resolve();
-    const rejected=await pending;assert.equal(rejected.errors![0].code,"child_changed");assert.equal(rejected.results,null);
-    assert((await reserve("parent",[parent])).results);await stop(app.process);
+    const rejected=await pending;assert.equal(rejected.errors![0].code,"child_replaced");assert.equal(rejected.results,null);
+    assert.equal((await reserve("parent",[stale])).errors![0].code,"child_replaced");assert((await reserve("parent",[parent()])).results);await stop(app.process);
   });
 
   await scenario("0zg6 marker edges", "authenticated marker edges, postorder marking, retained DAGs, bounded promotion, conditional COPY, foreground progress, and retry/restart/snapshot recovery (1/3)", async () => {
@@ -1427,31 +1427,31 @@ try {
       if(request.method==="DELETE"&&path===rootYoung&&!deleteFailed){deleteFailed=true;return new Response("retry",{status:500});}
     });
     let app=await server(b,proxy.url,{BASINSYNC_NODE_MAX_DEGREE:"1"});
-    const auth=(h:number,s:string):HeapNode["auth"]=>[h,0,bytes(`marker-edge-private-${s}`)];
+    const auth=(h:number,s:string):HeapNode["auth"]=>[h,0,bytes(`marker-edge-private-${s}`)],nodes=allocations();
     const leaf:HeapNode={auth:auth(0,"leaf"),length:1,edges:[],context:{kind:"leaf",tag:"0x-context"}};
     const orphan:HeapNode={auth:auth(0,"orphan"),length:1,edges:[]};
     await createFlows(app.url,"stage","next");
-    const reserve=async(flow:string,nodes:HeapNode[],vp=2n)=>{const r=await reserveHeap(app.url,flow,vp,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
+    const reserve=async(flow:string,input:HeapNode[],vp=2n)=>{const r=await reserveHeap(app.url,flow,vp,input);await status(r.clone(),200);const body=parse<HeapResponse>(await r.text());nodes.keep(input,body);return body;};
     const upload=async(action:NonNullable<HeapResponse["results"]>[number]["actions"]["write"],body=bytes("x"))=>{assert(action);const r=await fetch(action.url,{method:"PUT",headers:action.headers,body});assert(r.ok,await r.text());};
     const leaves=await reserve("stage",[leaf,orphan]);await upload(leaves.results![0].actions.write);await upload(leaves.results![1].actions.write);
-    const parent:HeapNode={auth:auth(1,"parent"),length:1,edges:[{auth:leaf.auth,length:leaf.length}],context:{kind:"parent"}};
+    const parent:HeapNode={auth:auth(1,"parent"),length:1,edges:[nodes.to(leaf)],context:{kind:"parent"}};
     const parentActions=(await reserve("stage",[parent])).results![0].actions;assert(parentActions.preview);
     const parentId=new URL(parentActions.preview.url).pathname.split(`/${objectKeys.userHeap}young/`)[1]!.split("/").slice(0,-1).join("/");
-    const missing=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length}]);await status(missing.clone(),422);assert.equal(parse<ApiError>(await missing.text()).error,"child_missing");
+    const missing=await commit(app.url,"graph",bytes("marker"),1n,undefined,[nodes.to(parent)]);await status(missing.clone(),422);assert.equal(parse<ApiError>(await missing.text()).error,"child_missing");
     assert.deepEqual(await epilogueStatus(app.url,"graph"),{latest:null,origin:null});
-    const unknown=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:auth(0,"unknown"),length:1}]);await status(unknown.clone(),422);assert.equal(parse<ApiError>(await unknown.text()).error,"child_unknown");
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length},{auth:leaf.auth,length:leaf.length}]),422);
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[129,0,bytes("too-high")],length:1}]),422);
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[0,1,bytes("wrong-version")],length:1}]),422);
+    const unknown=await commit(app.url,"graph",bytes("marker"),1n,undefined,[nodes.to({auth:auth(0,"unknown"),length:1})]);await status(unknown.clone(),422);assert.equal(parse<ApiError>(await unknown.text()).error,"child_unknown");
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[nodes.to(parent),nodes.to(leaf)]),422);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[nodes.to({auth:[129,0,bytes("too-high")],length:1})]),422);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[nodes.to({auth:[0,1,bytes("wrong-version")],length:1})]),422);
     await upload(parentActions.write);
     rootPath=new URL(parentActions.read.url).pathname;rootYoung=new URL(parentActions.preview.url).pathname;
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length},{auth:parent.auth,length:parent.length}]),201);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[nodes.to(parent),nodes.to(parent)]),201);
     const markerImage=await image();const owner=`_m_graph/v.${lex(0n)}/e.${lex(1n)}`;
     assert((await inspect(parentId,owner,markerImage)).retained);
     const markerEvent=await get(b,(await committedKeys(s3,b,objectKeys.timeline)).map(fromKey).reduce((a,b)=>a>b?a:b));
     assert.equal((eventTuples(markerEvent)[0]![3] as {markers:Record<string,{edges:string[]}>}).markers.graph!.edges.length,1,"marker edge IDs are deduplicated");
     assert(!Buffer.from(markerEvent).includes(bytes("marker-edge-private-")),"marker auth tokens never persist");
-    await mismatch(await commit(app.url,"graph",bytes("wrong"),1n,undefined,[{auth:parent.auth,length:parent.length}]),2n);
+    await mismatch(await commit(app.url,"graph",bytes("wrong"),1n,undefined,[nodes.to(parent)]),2n);
     await status(await commit(app.url,"stage",bytes("release"),2n),201);
     await stop(app.process);
     holdCopies=true;
@@ -1473,9 +1473,16 @@ try {
     }
     await eventually(async()=>{const r=await fetch(leaves.results![1].actions.preview!.url,{headers:leaves.results![1].actions.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
     const repeated=(await reserve("graph",[parent],2n)).results![0].actions;assert.equal(repeated.write,null);assert.equal(repeated.preview,null);assert.equal(new URL(repeated.read.url).pathname,rootPath);
-    const newParent:HeapNode={auth:auth(2,"new-parent"),length:1,edges:[{auth:parent.auth,length:parent.length}]};
+    // A pointer gives the same URLs, promoted or not, and nothing is said of one that leads nowhere.
+    const pointers=[nodes.to(parent),nodes.to(leaf),{...nodes.to(leaf),revision:nodes.to(parent).revision}];
+    const resolved=await resolvePointers(app.url,pointers);await status(resolved.clone(),200);
+    const {results:found}=parse<Resolutions>(await resolved.text());assert.equal(found.length,3);
+    assert.equal(new URL(found[0]!.actions.read.url).pathname,rootPath);assert.equal(new URL(found[0]!.actions.preview.url).pathname,rootYoung);
+    const statuses=await Promise.all(found.map(({actions})=>Promise.all([actions.preview,actions.read].map(async action=>{const r=await fetch(action.url,{headers:action.headers});await r.arrayBuffer();return r.ok;}))));
+    assert.deepEqual(statuses,[[false,true],[false,true],[false,false]]);
+    const newParent:HeapNode={auth:auth(2,"new-parent"),length:1,edges:[nodes.to(parent)]};
     assert((await reserve("next",[newParent])).results);
-    await status(await commit(app.url,"other",bytes("old-node-edge"),1n,undefined,[{auth:parent.auth,length:parent.length}]),201);
+    await status(await commit(app.url,"other",bytes("old-node-edge"),1n,undefined,[nodes.to(parent)]),201);
     const node=(await inspect(parentId,owner));assert(node.promoted&&node.marked&&!node.freed);
     await stop(app.process);
     app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_BACKUP_INTERVAL_MS:"10"});
@@ -1503,9 +1510,9 @@ try {
     const data=new Uint8Array(9*1024*1024+3);data.fill(42);data[0]=7;data[data.length-1]=19;
     const input:HeapNode={auth:[0,0,bytes("promotion-copy-private")],length:data.length,edges:[],context:{kind:"copy",tag:"0#species"}};
     await createFlows(app.url,"f");
-    const r=await reserveHeap(app.url,"f",2n,[input]);await status(r.clone(),200);const actions=parse<HeapResponse>(await r.text()).results![0].actions;assert(actions.write&&actions.preview);
+    const r=await reserveHeap(app.url,"f",2n,[input]);await status(r.clone(),200);const {actions,revision}=parse<HeapResponse>(await r.text()).results![0],pointer:Pointer={auth:input.auth,length:input.length,revision};assert(actions.write&&actions.preview);
     const p=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:data});assert(p.ok);
-    await status(await commit(app.url,"f",bytes("marker"),2n,undefined,[{auth:input.auth,length:input.length}]),201);
+    await status(await commit(app.url,"f",bytes("marker"),2n,undefined,[pointer]),201);
     await timeout(copyRejected.promise);await Bun.sleep(40);assert.equal(sourceReads,0,"COPY failure cannot silently relay bytes");
     await stop(app.process);
     unsupported=false;
@@ -1519,6 +1526,12 @@ try {
     assert.equal(copyAttempts,before,"restart resumes deletion from verified old object");
     const old=await fetch(actions.read.url,{headers:actions.read.headers});assert.equal(old.status,200);assert.deepEqual(new Uint8Array(await old.arrayBuffer()),data);
     assert.equal(old.headers.get("x-amz-meta-ctx-kind"),"copy");assert.equal(old.headers.get("x-amz-meta-ctx-tag"),"0#species");
+    // One URL serves any part, as no Range is signed.
+    const {read}=parse<Resolutions>(await (await resolvePointers(app.url,[pointer])).text()).results[0]!.actions;
+    for(const [from,to] of [[0,0],[5,4099],[data.length-7,data.length-1]] as const){
+      const part=await fetch(read.url,{headers:{...read.headers,Range:`bytes=${from}-${to}`}});
+      assert.equal(part.status,206);assert.deepEqual(new Uint8Array(await part.arrayBuffer()),data.slice(from,to+1));
+    }
     await stop(app.process);
   });
   await scenario("0zg6 marker edges", "authenticated marker edges, postorder marking, retained DAGs, bounded promotion, conditional COPY, foreground progress, and retry/restart/snapshot recovery (3/3)", async () => {
@@ -1529,16 +1542,21 @@ try {
     const node:HeapNode={auth:[0,0,bytes("marker-verification-reuse-private")],length:1,edges:[]};
     await createFlows(app.url,"stage","replacement");
     const reserve=async(flow:string)=>{const r=await reserveHeap(app.url,flow,2n,[node]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
-    const first=(await reserve("stage")).results![0].actions;assert(first.write&&first.preview);
+    const staged=(await reserve("stage")).results![0],first=staged.actions,to=({revision}:{revision:string}):Pointer=>({auth:node.auth,length:node.length,revision});assert(first.write&&first.preview);
     let r=await fetch(first.write.url,{method:"PUT",headers:first.write.headers,body:bytes("x")});assert(r.ok);target=new URL(first.preview.url).pathname;
-    const pending=commit(app.url,"marker",bytes("marker"),1n,undefined,[{auth:node.auth,length:node.length}]);await timeout(entered.promise);
+    const pending=commit(app.url,"marker",bytes("marker"),1n,undefined,[to(staged)]);await timeout(entered.promise);
     await status(await commit(app.url,"stage",bytes("release"),2n),201);
     await eventually(async()=>{const r=await fetch(first.preview!.url,{headers:first.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
-    const next=(await eventually(()=>reserve("replacement"),r=>!!r.results)).results![0].actions;assert(next.write);assert.notEqual(new URL(next.write.url).pathname,target);
+    const replaced=(await eventually(()=>reserve("replacement"),r=>!!r.results)).results![0],next=replaced.actions;assert(next.write);assert.notEqual(new URL(next.write.url).pathname,target);
     r=await fetch(next.write.url,{method:"PUT",headers:next.write.headers,body:bytes("x")});assert(r.ok);gate.resolve();
-    const rejected=await pending;await status(rejected.clone(),422);assert.equal(parse<ApiError>(await rejected.text()).error,"child_changed");
+    const rejected=await pending;await status(rejected.clone(),422);assert.equal(parse<ApiError>(await rejected.text()).error,"child_replaced");
+    const again=await commit(app.url,"marker",bytes("marker"),1n,undefined,[to(staged)]);await status(again.clone(),422);assert.equal(parse<ApiError>(await again.text()).error,"child_replaced");
     assert.deepEqual(await epilogueStatus(app.url,"marker"),{latest:null,origin:null});
-    await status(await commit(app.url,"marker",bytes("retry"),1n,undefined,[{auth:node.auth,length:node.length}]),201);
+    await status(await commit(app.url,"marker",bytes("retry"),1n,undefined,[to(replaced)]),201);
+    // A pointer to the first allocation never leads to the second one's object.
+    const {results}=parse<Resolutions>(await (await resolvePointers(app.url,[to(staged),to(replaced)])).text());
+    const reads=await Promise.all(results.map(async({actions})=>{for(const action of [actions.preview,actions.read]){const r=await fetch(action.url,{headers:action.headers});await r.arrayBuffer();if(r.ok)return true;}return false;}));
+    assert.deepEqual(reads,[false,true]);
     await stop(app.process);
   });
 

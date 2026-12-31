@@ -1668,12 +1668,12 @@
   {
     "name": "leases: a node that is only named may be a new one",
     "edits": [["src/turso/heap.rs", "            let error = if known {\n", "            let error = if known && current.is_some() {\n"]],
-    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_id_alone"]
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
   },
   {
     "name": "leases: a HEAD of a named node is forgotten",
     "edits": [["src/turso/heap.rs", "(row.etag.is_empty(), request.proofs.get(&node.id))", "(row.etag.is_empty() && !known, request.proofs.get(&node.id))"]],
-    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_id_alone"]
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
   },
   {
     "name": "branching: a kept marker's own leases go",
@@ -1745,5 +1745,60 @@
     "name": "replay: only the first of a log's segments is read",
     "edits": [["src/turso/wal.rs", "for segment in &self.segments {", "for segment in self.segments.iter().take(1) {"]],
     "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+  },
+  {
+    "name": "pointers: a revision that isn't the allocation's passes",
+    "edits": [["src/turso/heap.rs", "is_some_and(|row| row.revision != *revision)", "is_some_and(|_| false)"]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::a_pointer_names_one_allocation_of_its_node"]
+  },
+  {
+    "name": "pointers: only a named node's revision counts",
+    "edits": [["src/turso/heap.rs", "            } else if let Some(error) = self.check_stated(stated)? {\n                Some(error)\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::a_pointer_names_one_allocation_of_its_node"]
+  },
+  {
+    "name": "pointers: a node's edges need no revision that is one",
+    "edits": [["src/heap.rs", "        valid_revision(&edge.revision).map_err(|_| malformed())?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
+  },
+  {
+    "name": "pointers: a named node needs no revision",
+    "edits": [["src/heap.rs", "if known != wire.revision.is_some() {", "if !known && wire.revision.is_some() {"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
+  },
+  {
+    "name": "pointers: whoever has a key gets URLs",
+    "edits": [["src/server_pipeline.rs", "            Ok(decided.map_err(Into::into))\n        };\n        let (basin, decided) = self.look(false, look).await?;\n        let response = observed(decided, &basin.prefix());", "            Ok(decided.or(Ok(())))\n        };\n        let (basin, decided) = self.look(false, look).await?;\n        let response = observed(decided, &basin.prefix());"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::readers_get_urls_for_pointers_and_no_event"]
+  },
+  {
+    "name": "pointers: both URLs are for the young object",
+    "edits": [["src/heap.rs", "read: range_get::presign_whole(bucket, &key(OLD, &id, &revision)).await?,", "read: range_get::presign_whole(bucket, &key(YOUNG, &id, &revision)).await?,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::readers_get_urls_for_pointers_and_no_event"]
+  },
+  {
+    "name": "pointers: a commit's edges state no revision",
+    "edits": [["src/server_pipeline.rs", "stager.check_children(&marker.edges, stated, proofs)?", "stager.check_children(&marker.edges, &Default::default(), proofs)?"]],
+    "scenarios": ["integration", "retry/restart/snapshot recovery (3/3)"]
+  },
+  {
+    "name": "pointers: a URL is good for the whole object only",
+    "edits": [["src/range_get.rs", "        BTreeMap::from([(\"If-Match\".into(), \"*\".into())]),", "        BTreeMap::from([(\"If-Match\".into(), \"*\".into()), (\"Range\".into(), \"bytes=0-\".into())]),"]],
+    "scenarios": ["integration", "retry/restart/snapshot recovery (2/3)"]
+  },
+  {
+    "name": "pointers: a returned revision is not escaped",
+    "edits": [["src/heap.rs", "    #[serde(serialize_with = \"crate::json0::serialize_text\")]\n    pub revision: String,\n    pub actions", "    pub revision: String,\n    pub actions"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
+  },
+  {
+    "name": "pointers: a given revision is not unescaped",
+    "edits": [["src/json0.rs", "    struct Text(#[serde(deserialize_with = \"deserialize_text\")] String);\n    Ok(Option::<Text>", "    struct Text(String);\n    Ok(Option::<Text>"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
+  },
+  {
+    "name": "pointers: an administrator is not a reader",
+    "edits": [["src/auth.rs", "relation IN ('admin', 'writer', 'reader')", "relation IN ('writer', 'reader')"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::decisions_follow_the_model"]
   }
 ]

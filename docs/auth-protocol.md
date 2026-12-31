@@ -20,6 +20,7 @@
 [leader]: <glossary/leader.md>
 [message-schemas]: <message-schemas.md>
 [milestone]: <glossary/milestone.md>
+[node-pointer]: <glossary/node-pointer.md>
 [object-keys]: <object-keys.md>
 [openfga]: <glossary/openfga.md>
 [openfga-api]: <https://openfga.dev/api/service>
@@ -106,6 +107,7 @@ and refuse to write one.
 | *Commit*[~][epilogue-protocol] | `writer` on its *Flow*[~][flow] |
 | *Reservation*[~][heap-protocol] | `writer` on the *Flow*[~][flow] of every `stage` retainer, and `appender` on that of every `lease` |
 | *Status*[~][epilogue-protocol], *marker*[~][epilogue-protocol], *read*[~][flow-reads], *peers*[~][branching-protocol] | `reader` on its *Flow*[~][flow] |
+| *Resolving pointers*[~][heap-protocol] | `reader` on anything, as a *pointer*[~][node-pointer] names no *Flow*[~][flow] |
 | *Deltaflow*[~][deltaflow-protocol] | `appender` on every *Flow*[~][flow] it names, even in a `null` feed |
 | *Branch*[~][branching-protocol] | `reader` and `brancher` on its source, `writer` on its destination |
 | *Compaction*[~][compaction-protocol], *locks*[~][branching-protocol] | `admin` on the *Flow*[~][flow] compacted or locked |

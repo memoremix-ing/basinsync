@@ -59,9 +59,9 @@ try{
     const server=await app(b,p,{BASINSYNC_CLEANUP_INTERVAL_MS:"1000"});
     const data=new Uint8Array(9*1024*1024+3).fill(42),node={auth:[0,0,bytes("copy-audit-token")] as [number,number,Uint8Array],length:data.length,edges:[]};
     assert.equal((await commit(server.url,"f",new Uint8Array(),1n)).status,201);
-    const reservation=await reserveHeap(server.url,"f",2n,[node]);assert.equal(reservation.status,200);const actions=(await parseResponse<HeapResponse>(reservation)).results![0].actions;
+    const reservation=await reserveHeap(server.url,"f",2n,[node]);assert.equal(reservation.status,200);const {actions,revision}=(await parseResponse<HeapResponse>(reservation)).results![0];
     const put=await fetch(actions.write!.url,{method:"PUT",headers:actions.write!.headers,body:data});assert(put.ok);
-    assert.equal((await commit(server.url,"f",bytes("marker"),2n,undefined,[{auth:node.auth,length:node.length}])).status,201);
+    assert.equal((await commit(server.url,"f",bytes("marker"),2n,undefined,[{auth:node.auth,length:node.length,revision}])).status,201);
     await deadline(entered.promise);server.process.kill("SIGINT");await Bun.sleep(100);assert.equal(server.process.exitCode,null,"shutdown awaits the active COPY");
     release.resolve();assert.equal(await deadline(server.process.exited),0);assert.equal(copies,1);assert.equal(sourceReads,0);
     if(fault==="rejected"){

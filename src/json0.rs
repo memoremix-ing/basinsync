@@ -53,6 +53,14 @@ pub fn deserialize_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<St
     Ok(wire)
 }
 
+pub fn deserialize_optional_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    struct Text(#[serde(deserialize_with = "deserialize_text")] String);
+    Ok(Option::<Text>::deserialize(deserializer)?.map(|text| text.0))
+}
+
 pub fn deserialize_text_map<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<std::collections::BTreeMap<String, String>, D::Error> {

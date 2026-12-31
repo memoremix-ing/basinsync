@@ -551,6 +551,7 @@ impl Stager {
     pub fn check_children(
         &mut self,
         edges: &std::collections::BTreeSet<String>,
+        stated: &crate::heap::Stated,
         proofs: &crate::heap::Proofs,
     ) -> Result<Option<crate::heap::NodeError>> {
         self.state.open_writers()?;
@@ -558,7 +559,7 @@ impl Stager {
             .writer
             .as_ref()
             .unwrap()
-            .check_children(edges, proofs)
+            .check_children(edges, stated, proofs)
     }
     pub fn prepare_promotion(
         &mut self,

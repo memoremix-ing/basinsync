@@ -12,6 +12,7 @@
 [leasing-window]: <glossary/leasing-window.md>
 [node]: <glossary/node.md>
 [node-height]: <glossary/node-height.md>
+[node-pointer]: <glossary/node-pointer.md>
 [node-promotion]: <glossary/node-promotion.md>
 [object-keys]: <object-keys.md>
 [old-generation]: <glossary/old-generation.md>
@@ -29,24 +30,27 @@
 *retainers*[~][retainer] that are to hold them:
 
 ```ts
+type Pointer = {
+  auth: [height: number, version: number, token: Uint8Array];
+  length: number;            // a JSON integer, not a bigint
+  revision: string;
+};
 type Retainer =
   | [version: 0, kind: "stage", { flow: string; viewpoint: bigint }]
   | [version: 0, kind: "lease", { flow: string; strength: Uint8Array }];
 {
   retainers: Retainer[];
-  nodes: Array<{
-    roots: number[];         // indices into retainers, at least one
-    auth: [height: number, version: number, token: Uint8Array];
-    length: number;          // a JSON integer, not a bigint
-    context?: Record<string, string>;
-    edges: Array<{ auth: [height: number, version: number, token: Uint8Array]; length: number }>
-      | null;                // for a node that is there already
-  }>;
+  nodes: Array<{ roots: number[] } & (  // indices into retainers, at least one
+    | { auth: Pointer["auth"]; length: number; context?: Record<string, string>; edges: Pointer[] }
+    | Pointer & { edges: null }         // for a node that is there already
+  )>;
 }
 ```
 
-A *node's*[~][node] `auth` and `length` make up its *id*[~][object-keys], so an edge gives both of its
-child's. The same token with another length is another *node*[~][node].
+A *node's*[~][node] `auth` and `length` make up its *id*[~][object-keys]. The same token with
+another length is another *node*[~][node]. An edge is a *pointer*[~][node-pointer] to its child, so it
+has the child's *revision*[~][revision] too, as `results` gave it. If the child's id has another
+allocation by now, the edge is refused, even one of an existing *node*[~][node].
 
 A `stage` retainer is a *Flow's*[~][flow] `_a_` staging area, valid only for its expected
 next *Viewpoint*[~][viewpoint]. A `lease` retainer is a
@@ -64,8 +68,8 @@ request has none yet (`child_unknown`). Existing *nodes*[~][node] require matchi
 their children are not checked again, and `write` repeats the same revision until
 its *etag*[~][etag] is cached.
 
-Whoever knows only the `auth` and `length` of a *node*[~][node], as a commit's edge gives them,
-gives null `edges` and no *context*[~][context]. That holds an existing *node*[~][node] and
+Whoever has only the *pointer*[~][node-pointer] to a *node*[~][node] gives that,
+null `edges`, and no *context*[~][context]. That holds an existing *node*[~][node] and
 allocates nothing: it must pass the checks of a child, and gets a null `write`. The
 *id*[~][object-keys] that a *marker*[~][commit-marker] has isn't enough: it has only the token's
 digest, and the token is what gives access to the *node*[~][node]. Use this to *lease again*[~][lease-protocol] what a
@@ -88,7 +92,7 @@ type Action = { url: string; headers: Record<string, string> };
   retainers: Record<number, { code: string; message: string;  // the invalid ones
     next?: { viewpoint: bigint }; strength?: Uint8Array }> | null;
   errors: Record<number, { code: string; message: string }> | null;  // by node
-  results: Record<number, { actions: {
+  results: Record<number, { revision: string; actions: {
     write: Action | null; preview: Action | null; read: Action;
   } }> | null;
   timelines: { basin: { milestone: bigint } };
@@ -127,7 +131,7 @@ Codes of refused *nodes*[~][node]:
 | --- | --- |
 | `no_roots` | The *node*[~][node] names no retainer |
 | `invalid_root` | It names one that is invalid, or not in `retainers` |
-| `invalid_node` | Malformed node fields, edges, or authentication, or *context*[~][context] beside null `edges` |
+| `invalid_node` | Malformed node fields, edges, *revisions*[~][revision], or authentication, *context*[~][context] beside null `edges`, or a `revision` beside others |
 | `invalid_context` | Invalid S3 *context*[~][context] metadata |
 | `invalid_length` | Content length beyond the database integer range |
 | `invalid_height` | An edge's *height*[~][node-height] is not below its parent's |
@@ -136,6 +140,7 @@ Codes of refused *nodes*[~][node]:
 | `node_freed` | The *node*[~][node] awaits reclamation; retry afterward |
 | `edges_collision`, `context_collision` | The existing *node*[~][node] differs |
 | `child_unknown` | A child has no reserved allocation |
+| `child_replaced` | A child's id has another allocation than its edge's *revision*[~][revision] |
 | `child_freed` | A child awaits reclamation |
 | `child_missing` | A child's object is absent from both generations |
 | `child_length_mismatch` | A child's young object hasn't the length its id says, and none is in the old generation |
@@ -151,6 +156,39 @@ Once an *etag*[~][etag] is cached, its length is not checked again.
 A commit's edges may name any live *node*[~][node], one with an allocation that is
 not freed, of any height within the limits, whether or
 not it was reserved at that *Viewpoint*[~][viewpoint], or only leased.
+
+## Reading nodes
+
+`POST /api/v0/userspace/heap/resolve` turns *pointers*[~][node-pointer] into URLs:
+
+```ts
+{ nodes: Pointer[] }
+```
+
+Any *key*[~][auth-protocol] that is a `reader` of something may ask. The *nodes'*[~][node] tokens are what gives access to
+them. Return HTTP 200 with the actions of each, in order:
+
+```ts
+{
+  results: Array<{ actions: { preview: Action; read: Action } }>;
+  timelines: { basin: { milestone: bigint } };
+}
+```
+
+After *authorization*[~][auth-protocol], signing needs only the request: look nothing up in the state or
+the bucket, retain nothing, and publish nothing. So nothing is said of a single *node*[~][node], and a request with a
+malformed *pointer*[~][node-pointer] gets 400.
+
+Both actions are always there. Try `preview` first, and `read` if that answers 404 or 412. If
+both do, the allocation is gone or its object never came: read again
+whatever gave the *pointer*[~][node-pointer], such as the *Flow's*[~][flow] latest
+*marker*[~][commit-marker]. As the *revision*[~][revision] is in the object's key, another allocation of
+the same id is never read instead.
+
+To read only part of a *node*[~][node], here or by a reservation's actions, add a `Range` header to
+`preview` or `read`. No `Range` is signed, so one URL serves any number of them.
+
+## Expiry
 
 Presigned URLs, here and in status responses, expire in five minutes; request
 new ones rather than caching them.

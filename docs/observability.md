@@ -47,7 +47,7 @@ Stages include `admission`, `prepare`, `publish` (operation `timeline`, once per
 Timeline PUT), and `acknowledgement`, which times each submission from admission
 to its final result.
 
-`operation` names the request or batch kind, such as `commit`, `deltaflow`, `reserve`,
+`operation` names the request or batch kind, such as `commit`, `deltaflow`, `reserve`, `resolve`,
 `status`, `kernel`, `promotion`, or `cleanup`; `outcome` uses the
 final-result values above. A batch of commits and deltaflows is a `commit`.
 

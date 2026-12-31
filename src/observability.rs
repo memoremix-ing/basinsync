@@ -130,6 +130,7 @@ pub async fn http(request: Request, next: Next) -> Response {
     let operation = match (request.method().as_str(), request.uri().path()) {
         ("PUT", "/api/v0/epilogue") => "commit",
         ("POST", "/api/v0/userspace/heap/reserve") => "reserve",
+        ("POST", "/api/v0/userspace/heap/resolve") => "resolve",
         ("GET", "/api/v0/epilogue/status") => "status",
         (_, path) if path.starts_with("/api/v0/keys") => "keys",
         (_, path) if path.starts_with("/api/v0/openfga/") => "openfga",

@@ -9,7 +9,7 @@ pub struct CommitDetails {
     pub context: std::collections::BTreeMap<String, String>,
     #[serde(deserialize_with = "crate::json0::deserialize_covers")]
     pub covers: num_bigint::BigUint,
-    pub edges: Vec<crate::heap::WireEdge>,
+    pub edges: Vec<crate::heap::WirePointer>,
     #[serde(deserialize_with = "crate::json0::deserialize_text")]
     pub flow: String,
     #[serde(deserialize_with = "Option::deserialize")]

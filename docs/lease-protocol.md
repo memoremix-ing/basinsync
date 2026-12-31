@@ -14,6 +14,7 @@
 [leasing-window]: <glossary/leasing-window.md>
 [milestone]: <glossary/milestone.md>
 [node]: <glossary/node.md>
+[node-pointer]: <glossary/node-pointer.md>
 [strength]: <glossary/strength.md>
 [sweeping-task]: <glossary/sweeping-task.md>
 
@@ -51,8 +52,8 @@ knows that state.
 
 A *marker*[~][commit-marker] may leave a *node*[~][node] to a lease until the *Flow's*[~][flow]
 *strength*[~][strength] passes that. By then a later one must have an edge to it, or a stronger
-lease, if the state still needs it. A client that knows only a *node's*[~][node] token and length
-can *lease it by those*[~][heap-protocol].
+lease, if the state still needs it. A client that has only a *node's*[~][node] *pointer*[~][node-pointer]
+can *lease it by that*[~][heap-protocol].
 
 Every later delta needs a `min` no lower than the *Flow's*[~][flow]
 *strength*[~][strength], so raising that ends the use of weaker leases, other clients'

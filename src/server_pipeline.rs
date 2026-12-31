@@ -987,6 +987,18 @@ impl Preparation {
         self.stager = Some(basin.into_stager());
         Ok(response)
     }
+    /// Whether a key may read some Flow, and nothing more.
+    async fn admit(&mut self, key: Option<Presented>) -> Result<ApiReply<()>> {
+        let gate = self.gate.clone();
+        let look = move |basin: &timeline::State| {
+            let decided = gate.reads(&basin.auth, key.as_ref());
+            Ok(decided.map_err(Into::into))
+        };
+        let (basin, decided) = self.look(false, look).await?;
+        let response = observed(decided, &basin.prefix());
+        self.stager = Some(basin.into_stager());
+        Ok(response)
+    }
     /// Where a client can read a marker, or why it cannot.
     async fn marker(
         &self,
@@ -1096,7 +1108,7 @@ impl Preparation {
                 Message::Commit(c) => c.trace.span.clone(),
                 Message::Deltaflow(d) => d.trace.span.clone(),
                 Message::Reserve(r) => r.trace.span.clone(),
-                Message::Status { span, .. } => span.clone(),
+                Message::Status { span, .. } | Message::Admit { span, .. } => span.clone(),
                 Message::Kernel(request) => request.span.clone(),
                 Message::Auth(request) => request.trace.span.clone(),
                 Message::Compactions(request) => request.span(),
@@ -1181,6 +1193,9 @@ impl Preparation {
                         ..
                     } => {
                         let _ = reply.send(self.status(key, flow, viewpoint).await?);
+                    }
+                    Message::Admit { key, reply, .. } => {
+                        let _ = reply.send(self.admit(key).await?);
                     }
                     first @ (Message::Commit(_) | Message::Deltaflow(_)) => {
                         progress!(self.bucket, |p| p.preparer = progress::Phase::Slot);
@@ -1309,6 +1324,7 @@ fn decide_commit(
         flow,
         marker,
         viewpoint,
+        stated,
         proofs,
         covers,
     } = &mut queued.request;
@@ -1321,7 +1337,7 @@ fn decide_commit(
     if let Some(refusal) = draft.refuse(flow, viewpoint, relied, stager)? {
         return Ok(Err(refusal.into()));
     }
-    if let Some(error) = stager.check_children(&marker.edges, proofs)? {
+    if let Some(error) = stager.check_children(&marker.edges, stated, proofs)? {
         let status = StatusCode::UNPROCESSABLE_ENTITY;
         return Ok(Err(Failure::new(status, error.code, error.message)));
     }

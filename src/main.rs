@@ -232,6 +232,8 @@ impl App {
 }
 
 struct Commit {
+    /// The revisions that its edges state.
+    stated: heap::Stated,
     proofs: heap::Proofs,
     covers: num_bigint::BigUint,
     flow: String,
@@ -278,7 +280,7 @@ impl Commit {
         // Structure (400) is settled above; content failures below are 422.
         basinsync::details::context_headers(&context)
             .map_err(|e| Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_context", e))?;
-        let edges = heap::authenticate_edges(edges, limits, None)
+        let (edges, stated) = heap::authenticate_edges(edges, limits, None)
             .map_err(|e| Failure::new(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message))?;
         let digest = Sha384::digest(&blob);
         if sha384.as_slice() != &digest[..] {
@@ -289,6 +291,7 @@ impl Commit {
             ));
         }
         Ok(Self {
+            stated,
             proofs: Default::default(),
             covers: covers.clone(),
             flow,
@@ -459,6 +462,12 @@ enum Message {
         viewpoint: Option<Viewpoint>,
         reply: oneshot::Sender<ApiReply<EpilogueStatus>>,
     },
+    /// Only whether a key may read some Flow.
+    Admit {
+        key: Option<Presented>,
+        span: tracing::Span,
+        reply: oneshot::Sender<ApiReply<()>>,
+    },
 }
 impl Message {
     fn reject(self, prefix: &timeline::Prefix) {
@@ -505,6 +514,9 @@ impl Message {
                 let _ = request.reply.send(observed(Err(stopped()), prefix));
             }
             Self::Status { reply, .. } => {
+                let _ = reply.send(observed(Err(stopped()), prefix));
+            }
+            Self::Admit { reply, .. } => {
                 let _ = reply.send(observed(Err(stopped()), prefix));
             }
         }
@@ -601,6 +613,54 @@ async fn epilogue_look(
         .await
         .map_err(|_| stopped())?;
     result.await.map_err(|_| stopped())
+}
+
+/// URLs to read the nodes that pointers name, for whoever may read any Flow.
+async fn heap_resolve(
+    State(app): State<Shared>,
+    Extension(term): Current,
+    Extension(caller): Extension<server_auth::Caller>,
+    body: axum::extract::Request,
+) -> Response {
+    let result = async {
+        let _admission = obs::measured(
+            "admission",
+            "resolve",
+            app.admission.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| stopped())?;
+        let body = Bytes::from_request(body, &app).await.map_err(|e| {
+            Failure::new(e.status(), "invalid_request", "invalid heap request body")
+        })?;
+        let pointers = heap::Pointers::parse(&body, &app.heap_limits).map_err(Failure::bad)?;
+        let (reply, result) = oneshot::channel();
+        term.queue()?
+            .send(Message::Admit {
+                key: caller.0,
+                span: tracing::Span::current(),
+                reply,
+            })
+            .await
+            .map_err(|_| stopped())?;
+        let timelines = match result.await.map_err(|_| stopped())? {
+            Ok(admitted) => admitted.timelines,
+            Err(error) => return Ok(Err(error)),
+        };
+        Ok(match pointers.sign(&app.bucket).await {
+            Ok(body) => Ok(ApiResponse { body, timelines }),
+            Err(_) => Err(ApiFailure {
+                failure: Failure::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "signing_failed",
+                    "unable to sign heap actions",
+                ),
+                timelines,
+            }),
+        })
+    }
+    .await;
+    app.respond(StatusCode::OK, result)
 }
 
 async fn heap_reserve(
@@ -717,6 +777,7 @@ fn router(app: Shared) -> Router {
         .route("/epilogue/status", get(epilogue_status))
         .route("/epilogue/marker", get(epilogue_marker))
         .route("/userspace/heap/reserve", post(heap_reserve))
+        .route("/userspace/heap/resolve", post(heap_resolve))
         .route("/branches", post(server_branching::branch))
         .route("/branches/peers", get(server_branching::peers))
         .route("/locks", get(server_branching::locks))

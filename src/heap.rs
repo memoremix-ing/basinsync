@@ -64,6 +64,10 @@ pub(crate) fn of_itself(error: NodeError) -> NodeError {
         ),
         "child_unavailable" => ("node_unavailable", "node's object verification failed"),
         "child_unverified" => ("node_unverified", "node's object has not been verified"),
+        "child_replaced" => (
+            "node_replaced",
+            "node has another allocation than its pointer's",
+        ),
         "child_changed" => (
             "node_changed",
             "node's allocation changed during verification; retry",
@@ -158,16 +162,28 @@ struct WireNode {
     context: BTreeMap<String, String>,
     auth: Auth,
     length: u64,
-    /// Null for a node that is there already, which its id alone names.
+    /// Null for a node that is there already, which its pointer alone names.
     #[serde(deserialize_with = "Option::deserialize")]
-    edges: Option<Vec<WireEdge>>,
+    edges: Option<Vec<WirePointer>>,
+    /// Only beside null `edges`.
+    #[serde(default, deserialize_with = "crate::json0::deserialize_optional_text")]
+    revision: Option<String>,
 }
 
+/// What names one allocation of a node, and shows that its reader was given it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WireEdge {
+pub struct WirePointer {
     auth: Auth,
     length: u64,
+    #[serde(deserialize_with = "crate::json0::deserialize_text")]
+    revision: String,
+}
+/// Node ids, each with a revision that a client gave for it.
+pub type Stated = BTreeSet<(String, String)>;
+/// The error for a pointer that isn't one.
+fn malformed() -> NodeError {
+    invalid("invalid_node", "invalid node fields or authentication")
 }
 fn authenticate(auth: Auth, length: u64, limits: &Limits) -> Result<(u64, String), NodeError> {
     let Auth(height, version, token) = auth;
@@ -198,12 +214,13 @@ fn authenticate(auth: Auth, length: u64, limits: &Limits) -> Result<(u64, String
     Ok((height, node_id(height, version, &token, length)))
 }
 pub fn authenticate_edges(
-    wire: Vec<WireEdge>,
+    wire: Vec<WirePointer>,
     limits: &Limits,
     parent_height: Option<u64>,
-) -> Result<BTreeSet<String>, NodeError> {
-    let mut edges = BTreeSet::new();
+) -> Result<(BTreeSet<String>, Stated), NodeError> {
+    let (mut edges, mut stated) = (BTreeSet::new(), Stated::new());
     for edge in wire {
+        valid_revision(&edge.revision).map_err(|_| malformed())?;
         let (height, id) = authenticate(edge.auth, edge.length, limits)?;
         if parent_height.is_some_and(|p| height >= p) {
             return Err(invalid(
@@ -211,7 +228,8 @@ pub fn authenticate_edges(
                 "parent height must exceed every child height",
             ));
         }
-        edges.insert(id);
+        edges.insert(id.clone());
+        stated.insert((id, edge.revision));
         if edges.len() > limits.max_degree {
             return Err(invalid(
                 "degree_limit",
@@ -219,7 +237,7 @@ pub fn authenticate_edges(
             ));
         }
     }
-    Ok(edges)
+    Ok((edges, stated))
 }
 pub fn marker_retainer(flow: &str, viewpoint: &Viewpoint) -> String {
     retainer(flow, viewpoint).replacen("_a_", "_m_", 1)
@@ -290,6 +308,8 @@ pub struct Rooted {
     pub node: Node,
     /// Whether it must be there already. Its context and children are then left out.
     pub known: bool,
+    /// The revisions that its children were given with, or itself if it is `known`.
+    pub stated: Stated,
 }
 pub struct Request {
     pub retainers: Vec<Retainer>,
@@ -309,9 +329,7 @@ impl Request {
             .nodes
             .into_iter()
             .map(|value| {
-                let wire: WireNode = serde_json::from_value(value).map_err(|_| {
-                    invalid("invalid_node", "invalid node fields or authentication")
-                })?;
+                let wire: WireNode = serde_json::from_value(value).map_err(|_| malformed())?;
                 let roots: BTreeSet<_> = (wire.roots.iter())
                     .map(|root| usize::try_from(*root).unwrap_or(usize::MAX))
                     .collect();
@@ -325,18 +343,31 @@ impl Request {
                 let (height, id) = authenticate(wire.auth, wire.length, limits)?;
                 let known = wire.edges.is_none();
                 if known && !context.is_empty() {
-                    let message = "a node given by its id alone has no context";
+                    let message = "a node given by its pointer alone has no context";
+                    return Err(invalid("invalid_node", message));
+                }
+                if known != wire.revision.is_some() {
+                    let message = "a node has a revision exactly if its edges are null";
                     return Err(invalid("invalid_node", message));
                 }
                 let edges = wire.edges.unwrap_or_default();
-                let edges = authenticate_edges(edges, limits, Some(height))?;
+                let (edges, mut stated) = authenticate_edges(edges, limits, Some(height))?;
+                if let Some(revision) = wire.revision {
+                    valid_revision(&revision).map_err(|_| malformed())?;
+                    stated.insert((id.clone(), revision));
+                }
                 let node = Node {
                     context,
                     id,
                     length: wire.length,
                     edges,
                 };
-                Ok(Rooted { roots, node, known })
+                Ok(Rooted {
+                    roots,
+                    node,
+                    known,
+                    stated,
+                })
             })
             .collect();
         Ok(Self {
@@ -358,6 +389,60 @@ impl Request {
         verify_children(&mut self.proofs, bucket, permits).await;
     }
 }
+
+/// Pointers to be made into URLs, for whoever may read some Flow.
+pub struct Pointers {
+    /// Node ids and revisions.
+    nodes: Vec<(String, String)>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WirePointers {
+    nodes: Vec<WirePointer>,
+}
+#[derive(Serialize)]
+pub struct Reading {
+    preview: Access,
+    read: Access,
+}
+#[derive(Serialize)]
+pub struct Resolution {
+    actions: Reading,
+}
+#[derive(Serialize)]
+pub struct Resolutions {
+    results: Vec<Resolution>,
+}
+impl Pointers {
+    pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Self> {
+        // Never propagate deserializer errors that could quote authentication material.
+        let invalid = || anyhow::anyhow!("invalid pointers");
+        let wire: WirePointers = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let nodes = wire.nodes.into_iter().map(|node| {
+            valid_revision(&node.revision).map_err(|_| invalid())?;
+            let named = authenticate(node.auth, node.length, limits);
+            let (_, id) = named.map_err(|error| anyhow::anyhow!(error.message))?;
+            Ok((id, node.revision))
+        });
+        Ok(Self {
+            nodes: nodes.collect::<Result<_>>()?,
+        })
+    }
+    /// Sign where each node may be. That needs no state: an object's key has the revision, so
+    /// one that is gone, or never came, is for the bucket to miss.
+    pub async fn sign(self, bucket: &s3::Bucket) -> Result<Resolutions> {
+        let mut results = Vec::with_capacity(self.nodes.len());
+        for (id, revision) in self.nodes {
+            let actions = Reading {
+                preview: range_get::presign_whole(bucket, &key(YOUNG, &id, &revision)).await?,
+                read: range_get::presign_whole(bucket, &key(OLD, &id, &revision)).await?,
+            };
+            results.push(Resolution { actions });
+        }
+        Ok(Resolutions { results })
+    }
+}
+
 pub type Proofs = BTreeMap<String, Result<Child, NodeError>>;
 pub async fn verify_children(
     proofs: &mut Proofs,
@@ -652,6 +737,8 @@ pub struct Actions {
 }
 #[derive(Serialize)]
 pub struct NodeResult {
+    #[serde(serialize_with = "crate::json0::serialize_text")]
+    pub revision: String,
     pub actions: Actions,
 }
 #[derive(Serialize)]
@@ -681,7 +768,8 @@ impl Outcome {
                 },
                 read: range_get::presign_whole(bucket, &key(OLD, &node.id, &node.revision)).await?,
             };
-            results.insert(index, NodeResult { actions });
+            let revision = node.revision;
+            results.insert(index, NodeResult { revision, actions });
         }
         Ok(Response {
             retainers: (!self.retainers.is_empty()).then_some(self.retainers),
@@ -731,6 +819,7 @@ pub(crate) mod tests {
             roots: roots.clone(),
             node,
             known: false,
+            stated: Default::default(),
         });
         Request {
             retainers: vec![retainer],
@@ -990,10 +1079,15 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A node that is there already may be held by its id alone, if its object is there too.
+    /// A text as JSON0 has it.
+    pub(crate) fn text(value: &str) -> serde_json::Value {
+        crate::json0::serialize_text(value, serde_json::value::Serializer).unwrap()
+    }
+
+    /// A node that is there already may be held by its pointer alone, if its object is there too.
     /// That allocates nothing, and leaves no more to upload.
     #[test]
-    fn a_known_node_is_held_by_its_id_alone() -> Result<()> {
+    fn a_known_node_is_held_by_its_pointer_alone() -> Result<()> {
         use serde_json::{Value, json};
         let mut stager = seeded(&["f"])?.into_stager();
         let lease = |strength: &str| json!([0, "lease", { "flow": "f", "strength": strength }]);
@@ -1017,12 +1111,15 @@ pub(crate) mod tests {
             stager.prepare_heap(request)
         };
         let code = |outcome: &Outcome| outcome.errors.get(&0).map(|error| error.code);
-        let known = |strength| parse(lease(strength), Value::Null, json!({}));
-
-        let (prepared, outcome) = ask(&mut stager, &mut known("0*Bw")?)?;
-        assert!(prepared.is_none() && code(&outcome) == Some("node_unknown"));
         let context = json!({ "context": { "tag": "x" } });
-        stager.prepare_heap(&parse(lease("0*Bw"), json!([]), context.clone())?)?;
+        let other = json!({ "revision": text(&uuid::Uuid::new_v4().to_string()) });
+        let mut unknown = parse(lease("0*Bw"), Value::Null, other)?;
+        let (prepared, outcome) = ask(&mut stager, &mut unknown)?;
+        assert!(prepared.is_none() && code(&outcome) == Some("node_unknown"));
+        let whole = parse(lease("0*Bw"), json!([]), context.clone())?;
+        let (_, outcome) = stager.prepare_heap(&whole)?;
+        let revision = json!({ "revision": text(&outcome.results[&0].revision) });
+        let known = |strength| parse(lease(strength), Value::Null, revision.clone());
         let (prepared, outcome) = stager.prepare_heap(&known("0*CA")?)?;
         assert!(prepared.is_none() && code(&outcome) == Some("node_unverified"));
         for error in ["child_missing", "child_length_mismatch"] {
@@ -1050,12 +1147,49 @@ pub(crate) mod tests {
         let mut again = known("0*CQ")?;
         stager.inspect_heap(&mut again)?;
         assert_eq!(again.proofs[&node.id].as_ref().unwrap().etag, "\"etag\"");
-        // What it was reserved with can't be said with it, or be left out.
-        let named = parse(lease("0*CA"), Value::Null, context)?;
+        // JSON0 has another `0` before a text that starts with one, as some revisions do.
+        let zero = "0a5e1b4c-6d2f-4a37-9c81-5b7e3f20d946".to_owned();
+        let named = parse(
+            lease("0*CA"),
+            Value::Null,
+            json!({ "revision": format!("0{zero}") }),
+        )?;
+        let stated = &named.nodes[0].as_ref().unwrap().stated;
+        assert_eq!(*stated, [(node.id.clone(), zero.clone())].into());
+        let read = Access {
+            url: String::new(),
+            headers: Default::default(),
+        };
+        let result = NodeResult {
+            revision: zero.clone(),
+            actions: Actions {
+                write: None,
+                preview: None,
+                read,
+            },
+        };
         assert_eq!(
-            named.nodes[0].as_ref().err().map(|e| e.code),
-            Some("invalid_node")
+            serde_json::to_value(result)?["revision"],
+            format!("0{zero}")
         );
+        // What it was reserved with can't be said with it, or be left out.
+        let both = json!({ "context": { "tag": "x" }, "revision": revision["revision"] });
+        for (edges, more) in [
+            (Value::Null, both),
+            (Value::Null, json!({})),
+            (Value::Null, json!({ "revision": "1" })),
+            (Value::Null, json!({ "revision": zero })),
+            (json!([]), revision.clone()),
+            (json!([{ "auth": [0, 0, "0*"], "length": 1 }]), json!({})),
+            (
+                json!([{ "auth": [0, 0, "0*"], "length": 1, "revision": "1" }]),
+                json!({}),
+            ),
+        ] {
+            let named = parse(lease("0*CA"), edges, more)?;
+            let error = named.nodes[0].as_ref().err().map(|e| e.code);
+            assert_eq!(error, Some("invalid_node"));
+        }
         let whole = json!({ "retainers": [lease("0*CA")], "nodes": [{ "roots": [0], "auth": [0, 0, "0*Bw"], "length": 1 }] });
         let whole = Request::parse(whole.to_string().as_bytes(), &Limits::default())?;
         assert!(whole.nodes[0].is_err());
@@ -1108,7 +1242,9 @@ pub(crate) mod tests {
     #[test]
     fn authenticated_edges_enforce_height_degree_and_child_limits() {
         use serde_json::{Value, json};
-        let edge = |auth: Value| json!({ "auth": auth, "length": 1 });
+        let revision = text(&uuid::Uuid::new_v4().to_string());
+        let long = |auth: Value, length: u64| json!({ "auth": auth, "length": length, "revision": revision });
+        let edge = |auth| long(auth, 1);
         let auth = |h: u64, token: &[u8]| {
             serde_json::json!([
                 h,
@@ -1129,7 +1265,7 @@ pub(crate) mod tests {
         ]);
         assert_eq!(parse(edges).nodes[0].as_ref().unwrap().node.edges.len(), 2);
         // Another length makes another node.
-        let edges = json!([edge(auth(0, b"a")), { "auth": auth(0, b"a"), "length": 2 }]);
+        let edges = json!([edge(auth(0, b"a")), long(auth(0, b"a"), 2)]);
         assert_eq!(parse(edges).nodes[0].as_ref().unwrap().node.edges.len(), 2);
         for (edges, code) in [
             (
@@ -1145,11 +1281,11 @@ pub(crate) mod tests {
             (json!([edge(auth(0, &[42; 65]))]), "token_limit"),
             (json!([edge(json!([0, 1, "0*"]))]), "unsupported_version"),
             (json!([edge(json!([0, 0, "bad-secret"]))]), "invalid_node"),
-            (json!([{ "auth": auth(0, b"a") }]), "invalid_node"),
             (
-                json!([{ "auth": auth(0, b"a"), "length": 1u64 << 63 }]),
-                "invalid_length",
+                json!([{ "auth": auth(0, b"a"), "revision": revision }]),
+                "invalid_node",
             ),
+            (json!([long(auth(0, b"a"), 1u64 << 63)]), "invalid_length"),
         ] {
             assert_eq!(parse(edges).nodes[0].as_ref().unwrap_err().code, code);
         }
