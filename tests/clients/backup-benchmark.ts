@@ -43,11 +43,11 @@ try{
     const config=configurations[(round+i)%configurations.length];delayMs=config.delay;backupPuts=0;
     const bucket=`backup-bench-${round}-${i}`;await s3.send(new CreateBucketCommand({Bucket:bucket}));
     const address=`127.0.0.1:${await port()}`,url=`http://${address}`;
-    const app=launch([`${root}/target/release/basinsync`],{S3_ENDPOINT:`http://127.0.0.1:${relay.port}`,S3_BUCKET:bucket,AWS_REGION:"us-east-1",AWS_ACCESS_KEY_ID:credentials.accessKeyId,AWS_SECRET_ACCESS_KEY:credentials.secretAccessKey,AWS_SESSION_TOKEN:"",BASINSYNC_LISTEN:address,BASINSYNC_BACKUP_MIN_BYTES:"0",BASINSYNC_BACKUP_MIN_GETS:"0",BASINSYNC_BACKUP_INTERVAL_MS:String(config.interval),BASINSYNC_DATA_DIR:`${artifacts}/state`,BASINSYNC_BATCH_MAX:"32",BASINSYNC_BATCH_WAIT_MS:"2"});
+    const app=launch([`${root}/target/release/basinsync`],{S3_ENDPOINT:`http://127.0.0.1:${relay.port}`,S3_BUCKET:bucket,AWS_REGION:"us-east-1",AWS_ACCESS_KEY_ID:credentials.accessKeyId,AWS_SECRET_ACCESS_KEY:credentials.secretAccessKey,AWS_SESSION_TOKEN:"",BASINSYNC_LISTEN:address,BASINSYNC_BACKUP_MIN_BYTES:"0",BASINSYNC_BACKUP_MIN_GETS:"0",BASINSYNC_BACKUP_INTERVAL_MS:String(config.interval),BASINSYNC_SCRATCH_DIR:`${artifacts}/scratch`,BASINSYNC_BATCH_MAX:"32",BASINSYNC_BATCH_WAIT_MS:"2"});
     await until(async()=>{assert.equal(app.exitCode,null);try{return (await fetch(`${url}/ready`)).status===404;}catch{return false;}});
     // A 16 KiB-page database with 1,024 initial Flow rows, outside measurement.
     const seed=await Promise.all(Array.from({length:32},async(_,lane)=>{
-      for(let n=lane;n<seedFlows;n+=32){const r=await commit(url,`seed-${n.toString().padStart(5,"0")}-${"x".repeat(140)}`,new Uint8Array(),0n);assert.equal(r.status,201);await r.text();}
+      for(let n=lane;n<seedFlows;n+=32){const r=await commit(url,`seed-${n.toString().padStart(5,"0")}-${"x".repeat(140)}`,new Uint8Array(),1n);assert.equal(r.status,201);await r.text();}
     }));void seed;
     const seeded=await committedObjects(s3,bucket,objectKeys.timeline);const seedTail=BigInt(seeded.length);
     await until(async()=>{if(!config.interval)return true;const list=await committedObjects(s3,bucket,objectKeys.basinEpilogue,{limit:1});const k=list[0]?.Key;if(!k)return false;const r=await s3.send(new GetObjectCommand({Bucket:bucket,Key:k}));await r.Body!.transformToByteArray();return BigInt(r.Metadata!.milestone)>=seedTail;});
@@ -55,14 +55,14 @@ try{
     const latencies:number[]=[],start=performance.now();
     await Promise.all(Array.from({length:flows},async(_,flow)=>{
       const payload=new Uint8Array(1024).fill(flow);
-      for(let n=0;n<perFlow;n++){const at=performance.now(),r=await commit(url,`live-${flow}`,payload,BigInt(n));assert.equal(r.status,201);await r.text();latencies.push(performance.now()-at);}
+      for(let n=0;n<perFlow;n++){const at=performance.now(),r=await commit(url,`live-${flow}`,payload,BigInt(n+1));assert.equal(r.status,201);await r.text();latencies.push(performance.now()-at);}
     }));
     const seconds=(performance.now()-start)/1000,putsDuringRequests=backupPuts;
     const events=await committedObjects(s3,bucket,objectKeys.timeline);const tail=BigInt(events.length);
     if(config.interval){
       await until(async()=>{const list=await committedObjects(s3,bucket,objectKeys.basinEpilogue,{limit:1});const k=list[0]?.Key;if(!k)return false;const r=await s3.send(new GetObjectCommand({Bucket:bucket,Key:k}));const bytes=await r.Body!.transformToByteArray();assert.equal(r.Metadata!.sha384,sha384(message(bytes)));return BigInt(r.Metadata!.milestone)>=tail;});
       for(let flow=0;flow<flows;flow++){
-        const state=await epilogueStatus(url,`live-${flow}`);assert.equal(state.latest?.viewpoint,BigInt(perFlow-1));
+        const state=await epilogueStatus(url,`live-${flow}`);assert.equal(state.latest?.viewpoint,BigInt(perFlow));
         assert(state.latest?.url);assert(state.latest.headers?.Range,"copied marker capabilities select the envelope message");assert(new URL(state.latest.url).pathname.includes(`/${objectKeys.userFlows}`));
         const r=await s3.send(new GetObjectCommand({Bucket:bucket,Key:decodeURIComponent(new URL(state.latest!.url!).pathname.slice(bucket.length+2)),Range:state.latest.headers?.Range}));assert.deepEqual(await r.Body!.transformToByteArray(),new Uint8Array(1024).fill(flow));
       }

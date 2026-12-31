@@ -58,10 +58,10 @@ try{
     });
     const server=await app(b,p,{BASINSYNC_CLEANUP_INTERVAL_MS:"1000"});
     const data=new Uint8Array(9*1024*1024+3).fill(42),node={auth:[0,0,bytes("copy-audit-token")] as [number,number,Uint8Array],length:data.length,edges:[]};
-    assert.equal((await commit(server.url,"f",new Uint8Array(),0n)).status,201);
-    const reservation=await reserveHeap(server.url,"f",1n,[node]);assert.equal(reservation.status,200);const actions=(await parseResponse<HeapResponse>(reservation)).results![0].actions;
+    assert.equal((await commit(server.url,"f",new Uint8Array(),1n)).status,201);
+    const reservation=await reserveHeap(server.url,"f",2n,[node]);assert.equal(reservation.status,200);const actions=(await parseResponse<HeapResponse>(reservation)).results![0].actions;
     const put=await fetch(actions.write!.url,{method:"PUT",headers:actions.write!.headers,body:data});assert(put.ok);
-    assert.equal((await commit(server.url,"f",bytes("marker"),1n,undefined,[{auth:node.auth}])).status,201);
+    assert.equal((await commit(server.url,"f",bytes("marker"),2n,undefined,[{auth:node.auth}])).status,201);
     await deadline(entered.promise);server.process.kill("SIGINT");await Bun.sleep(100);assert.equal(server.process.exitCode,null,"shutdown awaits the active COPY");
     release.resolve();assert.equal(await deadline(server.process.exited),0);assert.equal(copies,1);assert.equal(sourceReads,0);
     if(fault==="rejected"){
@@ -80,13 +80,13 @@ try{
     const b=await bucket(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let puts=0;
     const p=proxy(async request=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.timeline}`)){if(++puts===1){entered.resolve();await release.promise;}}});
     const server=await app(b,p),abort=new AbortController();
-    const request=fetch(`${server.url}/api/v0/epilogue`,{method:"PUT",body:form("disconnect",bytes("marker"),0n),signal:abort.signal}).then(()=>"response",()=>"disconnected");
+    const request=fetch(`${server.url}/api/v0/epilogue`,{method:"PUT",body:form("disconnect",bytes("marker"),1n),signal:abort.signal}).then(()=>"response",()=>"disconnected");
     await deadline(entered.promise);abort.abort();assert.equal(await request,"disconnected");
-    const successor=commit(server.url,"disconnect",bytes("next marker"),1n);
+    const successor=commit(server.url,"disconnect",bytes("next marker"),2n);
     await until(()=>preparedBatches(server.url),n=>n>=2);
     server.process.kill(signal);await Bun.sleep(100);assert.equal(server.process.exitCode,null,"shutdown waits for admitted work");
     release.resolve();assert.equal((await successor).status,201);assert.equal(await deadline(server.process.exited),0);assert.equal(puts,2);
-    const restored=await app(b,endpoint);assert.equal((await epilogueStatus(restored.url,"disconnect")).latest?.viewpoint,1n);await stop(restored.process);
+    const restored=await app(b,endpoint);assert.equal((await epilogueStatus(restored.url,"disconnect")).latest?.viewpoint,2n);await stop(restored.process);
     });
   }
   // Starting/stopping an idle replica must not advance the Timeline or create backups.
@@ -97,12 +97,12 @@ try{
     let timelinePuts=0;
     const p=proxy(async request=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.timeline}`))timelinePuts++;});
     const server=await app(b,p,options);
-    assert.equal((await commit(server.url,"no-final-backup",bytes("marker"),0n)).status,201);
+    assert.equal((await commit(server.url,"no-final-backup",bytes("marker"),1n)).status,201);
     const keys=async(prefix:string)=>(await committedObjects(s3,b,prefix)).map(o=>o.Key);
     const before=await keys(objectKeys.timeline);assert.equal(before.length,1);
     server.process.kill("SIGINT");assert.equal(await deadline(server.process.exited),0);
     assert.deepEqual(await keys(objectKeys.timeline),before);assert.deepEqual(await keys(objectKeys.basinEpilogue),[]);assert.deepEqual(await keys(objectKeys.kernelHeap),[]);assert.equal(timelinePuts,1);
-    const replica=await app(b,p,options);assert.equal((await epilogueStatus(replica.url,"no-final-backup")).latest!.viewpoint,0n);
+    const replica=await app(b,p,options);assert.equal((await epilogueStatus(replica.url,"no-final-backup")).latest!.viewpoint,1n);
     replica.process.kill("SIGINT");assert.equal(await deadline(replica.process.exited),0);assert.deepEqual(await keys(objectKeys.timeline),before);assert.equal(timelinePuts,1);
     });
   }
@@ -112,7 +112,7 @@ try{
     const b=await bucket(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let backups=0;
     const p=proxy(async request=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${b}/${objectKeys.basinEpilogue}`)&&request.headers.has("x-amz-meta-milestone")){backups++;entered.resolve();await release.promise;}});
     const server=await app(b,p,{BASINSYNC_BACKUP_INTERVAL_MS:interval,BASINSYNC_BACKUP_ON_SHUTDOWN:"true"});
-    assert.equal((await commit(server.url,"backup",bytes("marker"),0n)).status,201);assert.equal(backups,0);
+    assert.equal((await commit(server.url,"backup",bytes("marker"),1n)).status,201);assert.equal(backups,0);
     server.process.kill("SIGINT");await deadline(entered.promise);await Bun.sleep(50);assert.equal(server.process.exitCode,null);
     release.resolve();assert.equal(await deadline(server.process.exited),0);assert.equal(backups,1);
     });
@@ -122,7 +122,7 @@ try{
     const b=await bucket(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
     const p=proxy(async request=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.timeline}`)){entered.resolve();await release.promise;return new Response("not stored",{status:503});}});
     const server=await app(b,p,{BASINSYNC_SHUTDOWN_TIMEOUT_MS:"100"}),abort=new AbortController();
-    const request=fetch(`${server.url}/api/v0/epilogue`,{method:"PUT",body:form("timeout",bytes("marker"),0n),signal:abort.signal}).catch(()=>null);
+    const request=fetch(`${server.url}/api/v0/epilogue`,{method:"PUT",body:form("timeout",bytes("marker"),1n),signal:abort.signal}).catch(()=>null);
     await deadline(entered.promise);abort.abort();await request;server.process.kill("SIGINT");
     assert.equal(await deadline(server.process.exited),1,"an exhausted drain exits unsuccessfully");release.resolve();
     assert.equal((await committedObjects(s3,b,objectKeys.timeline)).length,0,"the unfinished batch stays unpublished");

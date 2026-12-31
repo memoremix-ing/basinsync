@@ -1,10 +1,9 @@
 [basin]: <basin.md>
 [datashed]: <datashed.md>
 [heap]: <heap.md>
-[jet]: <jet.md>
 [userspace]: <userspace.md>
 
 # KernelSpace
 
-A *Datashed's*[~][datashed] server-driven *Basin*[~][basin] and *Jet*[~][jet]
+A *Datashed's*[~][datashed] server-driven *Basin*[~][basin]
 state and its *Heap*[~][heap] graphs, separate from client-driven *UserSpace*[~][userspace].

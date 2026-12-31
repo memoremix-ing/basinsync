@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub struct CommitDetails {
     #[serde(default, deserialize_with = "crate::json0::deserialize_text_map")]
     pub context: std::collections::BTreeMap<String, String>,
+    #[serde(deserialize_with = "crate::json0::deserialize_covers")]
+    pub covers: num_bigint::BigUint,
     pub edges: Vec<crate::heap::WireEdge>,
     #[serde(deserialize_with = "crate::json0::deserialize_text")]
     pub flow: String,
@@ -60,7 +62,7 @@ mod tests {
     #[test]
     fn context_is_json0_text_and_valid_s3_metadata() {
         let details: CommitDetails = serde_json::from_value(serde_json::json!({
-            "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*",
+            "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*", "covers":"0x0",
             "context":{"Kind":"00x-literal", "empty":"", "0-key":"00"}
         }))
         .unwrap();
@@ -76,7 +78,7 @@ mod tests {
         ] {
             assert!(
                 serde_json::from_value::<CommitDetails>(serde_json::json!({
-                    "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*", "context":context
+                    "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*", "covers":"0x0", "context":context
                 }))
                 .is_err()
             );
@@ -111,9 +113,31 @@ mod tests {
     }
 
     #[test]
+    fn covers_is_a_milestone_or_zero() {
+        let details = serde_json::json!({
+            "flow":"f", "viewpoint":"0x1", "edges":[], "sha384":"0*"
+        });
+        assert!(serde_json::from_value::<CommitDetails>(details.clone()).is_err());
+        let parse = |covers: serde_json::Value| {
+            let mut details = details.clone();
+            details["covers"] = covers;
+            serde_json::from_value::<CommitDetails>(details).map(|details| details.covers)
+        };
+        assert_eq!(parse("0x0".into()).unwrap(), 0u8.into());
+        assert_eq!(parse("0x1f".into()).unwrap(), 31u8.into());
+        let most = format!("0x{}", "f".repeat(512));
+        assert_eq!(parse(most.into()).unwrap().bits(), 2048);
+        let more = format!("0x1{}", "0".repeat(512));
+        for covers in ["0~0", "7", "0x", more.as_str()] {
+            assert!(parse(covers.into()).is_err(), "{covers}");
+        }
+        assert!(parse(7.into()).is_err() && parse(serde_json::json!(null)).is_err());
+    }
+
+    #[test]
     fn json0_types_escaping_and_duplicate_rejection() {
         let details: CommitDetails = serde_json::from_str(
-            r#"{"flow":"00x1","viewpoint":"0x100000000000000000000000000000000","edges":[],"sha384":"0*AP8"}"#,
+            r#"{"flow":"00x1","viewpoint":"0x100000000000000000000000000000000","edges":[],"covers":"0x0","sha384":"0*AP8"}"#,
         )
         .unwrap();
         assert_eq!(details.flow, "0x1");
@@ -124,23 +148,23 @@ mod tests {
         assert_eq!(details.sha384, [0, 255]);
         for wire in ["0*AP8", "0*AP8=", "0%AP8=", "0%AP8"] {
             let details: CommitDetails = serde_json::from_value(serde_json::json!({
-                "flow": "00", "viewpoint": "0x0", "edges":[],"sha384": wire,
+                "flow": "00", "viewpoint": "0x0", "edges":[],"covers":"0x0","sha384": wire,
             }))
             .unwrap();
             assert_eq!(details.flow, "0");
             assert_eq!(details.sha384, [0, 255]);
         }
         for wire in [
-            r#"{"flow":"0x1","viewpoint":"0x0","edges":[],"sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0~0","edges":[],"sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0","edges":[],"sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":0,"edges":[],"sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"sha384":"00*"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"sha384":"0*?"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"sha384":"0* AP8"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"sha384":"0*AP9"}"#,
-            r#"{"flow":"f","flow":"g","viewpoint":"0x0","edges":[],"sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"sha384":"0*","extra":0}"#,
+            r#"{"flow":"0x1","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0~0","edges":[],"covers":"0x0","sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0","edges":[],"covers":"0x0","sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":0,"edges":[],"covers":"0x0","sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"00*"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*?"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0* AP8"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*AP9"}"#,
+            r#"{"flow":"f","flow":"g","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*","extra":0}"#,
         ] {
             assert!(
                 serde_json::from_str::<CommitDetails>(wire).is_err(),
@@ -157,7 +181,8 @@ mod tests {
             Some(serde_json::json!({})),
             Some(serde_json::json!("[]")),
         ] {
-            let mut value = serde_json::json!({"flow":"f","viewpoint":"0x0","sha384":"0*"});
+            let mut value =
+                serde_json::json!({"flow":"f","viewpoint":"0x0","covers":"0x0","sha384":"0*"});
             if let Some(edges) = edges {
                 value["edges"] = edges;
             }
@@ -171,7 +196,7 @@ mod tests {
             let integer = BigUint::from_bytes_be(&value);
             let wire = serde_json::json!({
                 "flow": "f", "viewpoint": format!("0x{integer:x}"),
-                "edges":[],"sha384": format!("0*{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&value)),
+                "edges":[],"covers":"0x0","sha384": format!("0*{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&value)),
             });
             let details: CommitDetails = serde_json::from_value(wire).unwrap();
             prop_assert_eq!(details.sha384, value);

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use basinsync::{
     event::{self, Marker},
-    timeline::Basin,
+    timeline,
 };
 use std::{
     collections::BTreeMap,
@@ -17,7 +17,7 @@ fn main() -> Result<()> {
             || arg == "--heap"
             || arg == "--graph"
     }) {
-        let state = basinsync::turso::State::from_image(std::fs::read(
+        let state = basinsync::turso::State::from_image(&std::fs::read(
             args.get(2)
                 .ok_or_else(|| anyhow::anyhow!("missing database path"))?,
         )?)?;
@@ -91,7 +91,7 @@ fn main() -> Result<()> {
         };
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("fixture.turso");
-        std::fs::write(&path, basinsync::turso::State::genesis()?.image)?;
+        std::fs::write(&path, basinsync::turso::State::genesis()?.image()?)?;
         {
             let db = Database::open(
                 Arc::new(PlatformIO::new()?),
@@ -108,16 +108,16 @@ fn main() -> Result<()> {
         }
         // A documented first event: both databases' edits, with the padded
         // image as default.turso's initial image, which readers adopt.
-        let mut basin = Basin {
-            database: Some(basinsync::turso::State::from_image(std::fs::read(path)?)?),
-            ..Basin::default()
+        let mut basin = timeline::State {
+            database: Some(basinsync::turso::State::from_image(&std::fs::read(path)?)?),
+            ..timeline::State::default()
         };
         let prepared = basin.prepare_wal(vec![event::FlowCommand { markers }])?;
         io::stdout().write_all(prepared.bytes())?;
         return Ok(());
     }
     // Legacy single-tuple event, which only this repository's server reads.
-    let command = Basin::default().prepare(markers)?.1;
+    let command = timeline::State::default().prepare(markers)?.1;
     io::stdout().write_all(&event::encode(command)?)?;
     Ok(())
 }

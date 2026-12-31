@@ -28,7 +28,7 @@
 
 # Object keys
 
-All implemented S3 key patterns, relative to the configured bucket:
+All S3 key patterns, relative to the configured bucket:
 
 | Object | Key |
 | --- | --- |
@@ -36,18 +36,19 @@ All implemented S3 key patterns, relative to the configured bucket:
 | *Basin*[~][basin] *Analogue*[~][analogue] *BulkOrder*[~][bulk-order] | `kernelspace/basin/analogue/${lex(~lowest)}/${lex(~highest)}/v0/${bulkmanifest_start}/${coordinate}` |
 | *Basin*[~][basin] backup *CommitMarker*[~][commit-marker] | `kernelspace/basin/epilogue/${lex(~viewpoint)}` |
 | *Basin*[~][basin] *PromotionSign*[~][promotion-sign] | `kernelspace/basin/epilogue/${lex(viewpoint)}` |
+| *Basin*[~][basin] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `kernelspace/basin/heap/young/${node_id}/${node_revision}` |
+| *Basin*[~][basin] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `kernelspace/basin/heap/old/${node_id}/${node_revision}` |
 | *Flow*[~][flow] *CommitMarker*[~][commit-marker] | `userspace/flows/${flow}/${flow_revision}/epilogue/${lex(~viewpoint)}` |
 | *Flow*[~][flow] *PromotionSign*[~][promotion-sign] | `userspace/flows/${flow}/${flow_revision}/epilogue/${lex(viewpoint)}` |
-| *KernelSpace*[~][kernelspace] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `kernelspace/basin/heap/young/${node_id}/${node_revision}` |
-| *KernelSpace*[~][kernelspace] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `kernelspace/basin/heap/old/${node_id}/${node_revision}` |
+| *Flow*[~][flow] *Analogue*[~][analogue] *BulkOrder*[~][bulk-order] | `userspace/flows/${flow}/${flow_revision}/analogue/${lex(~lowest)}/${lex(~highest)}/v0/${bulkmanifest_start}/${coordinate}` |
 | *UserSpace*[~][userspace] *Heap*[~][heap] *young-generation*[~][young-generation] *node*[~][node] | `userspace/heap/young/${node_id}/${node_revision}` |
 | *UserSpace*[~][userspace] *Heap*[~][heap] *old-generation*[~][old-generation] *node*[~][node] | `userspace/heap/old/${node_id}/${node_revision}` |
 
 `lex` is signed *Lexidecimal*[~][lexidecimal]; `~` is arbitrary-precision bitwise
 complement. *Viewpoints*[~][viewpoint]
-start at zero; *Milestones*[~][milestone] start at one.
+and *Milestones*[~][milestone] start at one.
 *Revisions*[~][revision] are lowercase UUIDv4 strings. A *Flow's*[~][flow]
-revision is assigned at its first commit; each *node*[~][node] allocation gets a
+revision is assigned when it is created; each *node*[~][node] allocation gets a
 new revision, shared across both generations. Object keys must fit S3's
 1024-byte limit.
 
@@ -78,12 +79,12 @@ _a_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # staging area
 _m_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # CommitMarker
 ```
 
-For *KernelSpace*[~][kernelspace], replace `${flow}` with the internal owner `basin`.
+For *KernelSpace*[~][kernelspace], replace `${flow}` with the internal owner,
+`basin`.
 
 An outgoing *node*[~][node] edge uses the parent's `node_id` as its
 *retainer*[~][retainer]. Require `retainer < node`; `_a_`/`_m_` precede `n-`,
 and complemented *heights*[~][node-height] order parents before children.
-Reserve `_r_` for future *retainers*[~][retainer].
 
 ## Object bodies
 

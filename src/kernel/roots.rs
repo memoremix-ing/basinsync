@@ -118,13 +118,14 @@ impl Cache {
         self.order.push_back(digest.clone());
         self.messages.insert(digest, blob);
     }
-    pub async fn load(&mut self, bucket: &s3::Bucket, index: &Index) -> Result<(Commit, Vec<u8>)> {
+    pub async fn load(&mut self, bucket: &Bucket, index: &Index) -> Result<(Commit, Vec<u8>)> {
         let blob = match self.messages.get(&index.sha384) {
             Some(blob) => blob.clone(),
             None => {
                 let reader = crate::object_read::if_present(bucket)?;
+                let key = index.viewpoint.key(crate::epilogue::BASIN_PREFIX)?;
                 // Prefer a stored marker: its source Timeline event may already be evicted.
-                let marker = reader.get_retrying(index.viewpoint.key()?).await?;
+                let marker = reader.get_retrying(&key).await?;
                 let blob = match marker.status_code() {
                     200 if marker.as_slice().len() >= 16 => {
                         let blob = crate::envbuf::message(marker.as_slice())?.to_vec();
@@ -136,11 +137,7 @@ impl Cache {
                     }
                     200 | 404 | 412 => {
                         if marker.status_code() == 200 {
-                            crate::sequence::check_short(
-                                bucket,
-                                &index.viewpoint.key()?,
-                                marker.as_slice(),
-                            )?;
+                            crate::sequence::check_short(bucket, &key, marker.as_slice())?;
                         }
                         let event = reader.get_retrying(timeline::key(&index.upstream)?).await?;
                         ensure!(
@@ -188,7 +185,7 @@ mod tests {
         assert_eq!(cache.messages.len(), 1);
         cache.remember(vec![8; BYTE_LIMIT + 1]);
         assert_eq!(cache.bytes, BYTE_LIMIT);
-        let state = turso::State::genesis_schema(SCHEMA)?;
+        let state = turso::State::genesis_schema(ID, &schema())?;
         let mut columns = vec![];
         turso::rows(
             state.connection(),

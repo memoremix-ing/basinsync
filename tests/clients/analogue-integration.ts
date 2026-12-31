@@ -127,20 +127,20 @@ try{
       assert.equal(restored.stats.rejected_orders,fault==="none"?0:1,"out-of-order completion is buffered, not ingested early");
     }
     // Footer probes can run beyond the two event-data slots. Hold the first
-    // data response until every later manifest is available.
+    // data response until every later manifest is available and the other slot is taken.
     {
-      const seen=new Set<string>(),release=Promise.withResolvers<void>();let firstHeld=false,premature=false,activeData=0,peakData=0,heads=0;
+      const seen=new Set<string>();const arrived=Promise.withResolvers<void>();let firstHeld=false,premature=false,activeData=0,peakData=0,heads=0;
       const ahead=f.relay(async(request,next)=>{
         const path=decodeURIComponent(new URL(request.url).pathname);
         if(!path.includes(`/${objectKeys.analogue}`))return next();
         if(request.method==="HEAD"){heads++;return next();}
         if(request.method!=="GET")return next();
         const name=path.slice(path.indexOf(objectKeys.analogue)),bounds=fromKey(name),range=`bytes=${bounds.start}-`;
-        if(request.headers.get("range")===range){const response=await next();seen.add(name);if(seen.size===4)setTimeout(()=>release.resolve(),100);return response;}
+        if(request.headers.get("range")===range){const response=await next();seen.add(name);return response;}
         activeData++;peakData=Math.max(peakData,activeData);
         try{
-          if(bounds.lowest===1n){firstHeld=true;const response=await next();await eventually(async()=>seen.size,n=>n===4,3000);await release.promise;firstHeld=false;return response;}
-          if(bounds.lowest>17n&&firstHeld)premature=true;
+          if(bounds.lowest===1n){firstHeld=true;arrived.resolve();const response=await next();await eventually(async()=>seen.size===4&&peakData>=2,ready=>ready);await Bun.sleep(100);firstHeld=false;return response;}
+          await arrived.promise;if(bounds.lowest>17n&&firstHeld)premature=true;
           return next();
         }finally{activeData--;}
       });
@@ -155,7 +155,7 @@ try{
   }
   passed("0zg4 bulk orders", "Rust/TS BulkOrder interoperability, overlapping and contained intervals, bounded recovery modes, exact images, range suffixes, corruption fallback, and nonblocking discovery");
 
-  // Hold an archive PUT while later foreground commits fill/drop the byte handoff.
+  // Commits go on while an archive PUT is held, and their events are archived from disk after it.
   {
     const b=await f.bucket(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let held=false,sources=0;
     const proxy=f.relay(async(request,next)=>{
@@ -165,28 +165,27 @@ try{
       return next();
     });
     const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"60000",BASINSYNC_BULK_TARGET_BYTES:"1"},proxy);
-    assert.equal((await commit(app.url,"live",new Uint8Array([0]),0n)).status,201);await entered.promise;
-    for(let n=1;n<8;n++)assert.equal((await commit(app.url,"live",new Uint8Array([n]),BigInt(n))).status,201);
-    release.resolve();await f.stop(app.process);assert(sources>0,"overflow catches up from durable Timeline");
-    const orders=(await committedObjects(f.s3,b,objectKeys.analogue));assert.equal(orders.length,8);
-    for(const object of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const bytes=await response.Body!.transformToByteArray();const {index,events,range}=decodeBulkOrder(bytes);assert.equal(events.length,1);assert.equal(response.Metadata!["bulkmanifest-range"],`bytes=${range.start}-${range.end-1}`);assert.equal(fromKey(object.Key!).start,range.start);const original=await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(index.lowest)}));assert.deepEqual(events[0],trimMargins(await original.Body!.transformToByteArray()));}
-    let puts=0;const observed=f.relay(async(request,next)=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.analogue}`))puts++;return next();});
-    const resumed=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1"},observed);await f.stop(resumed.process);assert.equal(puts,0,"resume existing contiguous archive coverage");
+    await f.committed(app.url,"live",new Uint8Array([0]),1n);await entered.promise;let last=0n;
+    for(let n=1;n<8;n++)last=await f.committed(app.url,"live",new Uint8Array([n]),BigInt(n+1));
+    release.resolve();const orders=await f.archived(b,last);await f.stop(app.process);assert.equal(sources,0,"a leader reads its own events from disk");
+    for(const object of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:object.Key}));const bytes=await response.Body!.transformToByteArray();const {index,events,range}=decodeBulkOrder(bytes);assert.equal(events.length,1);assert.equal(response.Metadata!["bulkmanifest-range"],`bytes=${range.start}-${range.end-1}`);assert.equal(object.start,range.start);const original=await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(index.lowest)}));assert.deepEqual(events[0],trimMargins(await original.Body!.transformToByteArray()));}
+    const resumed=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"1"});await Bun.sleep(200);await f.stop(resumed.process);
+    assert.deepEqual(await f.archived(b,last),orders,"the next server plans none for events that have them, nor for the indexes' own");
   }
-  // Byte threshold, age threshold, final drain, failed uploads, and competing workers.
+  // Byte threshold, age threshold, what a server leaves, failed uploads, and competing workers.
   {
     const b=await f.bucket(),app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"60000",BASINSYNC_BULK_TARGET_BYTES:"5242880"});
-    for(let n=0;n<64;n++)assert.equal((await commit(app.url,"large",new Uint8Array(98304).fill(n),BigInt(n))).status,201);
-    await eventually(()=>committedObjects(f.s3,b,objectKeys.analogue),r=>r.length>0);
-    await f.stop(app.process);const orders=(await committedObjects(f.s3,b,objectKeys.analogue));
-    const sorted=orders.map(o=>({...fromKey(o.Key!),key:o.Key!})).sort((a,b)=>a.lowest<b.lowest?-1:1);let next=1n;
-    for(const order of sorted){assert.equal(order.lowest,next);const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key:order.key}));const decoded=decodeBulkOrder(await response.Body!.transformToByteArray());if(order.highest!==65n)assert(decoded.range.start>=5*1024*1024);next=order.highest;}
-    assert.equal(next,65n);assert(sorted.length>=2);
-    const restored=await f.recover(b,"bulk");assert.equal(restored.flows.large,"63");
+    let last=0n;for(let n=0;n<64;n++)last=await f.committed(app.url,"large",new Uint8Array(98304).fill(n),BigInt(n+1));
+    await f.archived(b,1n);last=await f.committed(app.url,"large",new Uint8Array([64]),65n);await f.stop(app.process);
+    assert((await f.archived(b,1n)).at(-1)!.highest<=last,"a few events wait to grow old");
+    const heir=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"10",BASINSYNC_BULK_TARGET_BYTES:"5242880"}),orders=await f.archived(b,last);await f.stop(heir.process);
+    const sizes=[];for(const {Key} of orders){const response=await f.s3.send(new GetObjectCommand({Bucket:b,Key}));const {index}=decodeBulkOrder(await response.Body!.transformToByteArray());sizes.push(index.ends.at(-1)!);assert((index.ends.at(-2)??0)<5*1024*1024,"no order goes on after its target");}
+    assert(sizes[0]>=5*1024*1024&&sizes.length>=2);
+    const restored=await f.recover(b,"bulk");assert.equal(restored.flows.large,"65");
   }
   {
     const b=await f.bucket();let fail=true,refused=0;const proxy=f.relay(async(request,next)=>{if(request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.analogue}`)&&fail){refused++;return new Response(null,{status:500});}return next();});
-    const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"20"},proxy);assert.equal((await commit(app.url,"age",new Uint8Array([1]),0n)).status,201);
+    const app=await f.server(b,{BASINSYNC_BULK_MAX_AGE_MS:"20"},proxy);assert.equal((await commit(app.url,"age",new Uint8Array([1]),1n)).status,201);
     // A second refused PUT shows the upload is retried, not abandoned.
     await eventually(async()=>refused,n=>n>=2);fail=false;
     await eventually(()=>committedObjects(f.s3,b,objectKeys.analogue),r=>r.length===1);
@@ -194,8 +193,10 @@ try{
     const source=(await f.s3.send(new GetObjectCommand({Bucket:b,Key:timelineKey(1n)})));const event=await source.Body!.transformToByteArray();
     // New workers can overlap; one conditional winner supplies the same event identities.
     const other=await f.bucket();await f.s3.send(new PutObjectCommand({Bucket:other,Key:timelineKey(1n),Body:event}));
-    const apps=await Promise.all([f.server(other,{BASINSYNC_BULK_MAX_AGE_MS:"10"}),f.server(other,{BASINSYNC_BULK_MAX_AGE_MS:"10"})]);await Promise.all(apps.map(app=>f.stop(app.process)));
-    assert.equal((await committedObjects(f.s3,other,objectKeys.analogue)).length,1);
+    const apps=await Promise.all([f.server(other,{BASINSYNC_BULK_MAX_AGE_MS:"10"}),f.server(other,{BASINSYNC_BULK_MAX_AGE_MS:"10"})]);await f.archived(other,1n);
+    // Whichever loses the race to plan it stops by itself, and says so.
+    await Promise.all(apps.map(app=>{app.process.kill("SIGINT");return app.process.exited;}));
+    assert.equal((await f.archived(other,1n)).length,1);
   }
-  passed("0zg4 bulk orders", `byte/age/shutdown flushing, nonblocking bounded handoff, retry, restart, immutable races, and exact archived bytes. Artifacts: ${f.artifacts}`);
+  passed("0zg4 bulk orders", `byte/age flushing, handover, nonblocking bounded handoff, retry, restart, immutable races, and exact archived bytes. Artifacts: ${f.artifacts}`);
 }finally{await f.close();}

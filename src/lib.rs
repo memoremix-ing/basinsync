@@ -1,5 +1,8 @@
+pub mod archive;
 pub mod backup;
+pub mod batch;
 pub mod cleanup;
+pub mod deltaflow;
 pub mod details;
 pub mod diffuse16;
 pub mod envbuf;
@@ -7,7 +10,9 @@ pub mod epilogue;
 pub mod event;
 #[cfg(test)]
 mod fake_s3;
+mod feeds;
 pub mod flexbuffer;
+pub mod flow_orders;
 pub mod heap;
 pub mod json0;
 pub mod lexidecimal;
@@ -16,7 +21,9 @@ pub mod promotion;
 pub mod range_get;
 pub mod recovery;
 mod recovery_cache;
+pub mod scratch;
 pub mod sequence;
+pub mod spool;
 pub mod timeline;
 
 pub mod analogue;

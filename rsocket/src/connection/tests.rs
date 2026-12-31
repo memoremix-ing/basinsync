@@ -233,8 +233,17 @@ fn the_largest_n_grants_without_limit() {
 
 #[test]
 fn payloads_beyond_the_limit_end_only_their_stream() {
-    let big = Payload::new(vec![0; SMALL.max_payload + 1]);
-    let (mut a, mut b) = pair(SMALL, SMALL);
+    payloads_beyond_the_limit(SMALL);
+    // Whole in one frame.
+    payloads_beyond_the_limit(Limits {
+        mtu: MAX_FRAME,
+        ..SMALL
+    });
+}
+
+fn payloads_beyond_the_limit(limits: Limits) {
+    let big = Payload::new(vec![0; SMALL.max_payload]).with_metadata(vec![0]);
+    let (mut a, mut b) = pair(limits, limits);
     let kept = a
         .request(Interaction::Stream, 1, &Payload::default(), false)
         .unwrap();
@@ -378,8 +387,22 @@ fn a_peer_can_hold_only_so_much_open() {
         b.receive(&request(id, true, 600));
     }
     assert_eq!(refusal(&mut b), (3, code::REJECTED));
-    // Finishing the first makes room; its payloads are bounded by credit.
+    // Finishing the first makes room, also for its payloads.
     b.receive(&frame(1, text("!")));
     b.receive(&request(5, true, 1000));
     assert!(b.is_live(1) && b.is_live(5) && b.poll_frame().is_none());
+    b.grant(1, 2).unwrap();
+    b.poll_frame();
+    let more = Body::Payload {
+        follows: true,
+        complete: false,
+        next: true,
+        content: Content {
+            metadata: None,
+            data: b"?",
+        },
+    };
+    b.receive(&frame(1, more));
+    assert_eq!(refusal(&mut b), (1, code::CANCELED));
+    assert!(b.is_live(5));
 }

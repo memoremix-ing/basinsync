@@ -3,7 +3,7 @@ use crate::object_read::Retrying;
 use crate::{
     analogue::{self, Order},
     envbuf,
-    timeline::{self, Basin},
+    timeline::{self, State},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -184,23 +184,17 @@ async fn discover(
     floor: BigUint,
     output: mpsc::Sender<Candidate>,
 ) -> Result<()> {
+    let prefix = analogue::PREFIX;
     let mut previous: Option<String> = None;
     loop {
         let current = cursor.borrow_and_update().clone();
-        let boundary = analogue::seek(&current);
+        let boundary = analogue::seek(prefix, &current);
         if previous.as_ref().is_none_or(|old| boundary < *old) {
             let mut after = Some(boundary.clone());
             let mut coverage = Coverage::default();
             'pages: loop {
-                let (page, status) = bucket
-                    .list_page(
-                        analogue::PREFIX.into(),
-                        None,
-                        None,
-                        after.clone(),
-                        Some(128),
-                    )
-                    .await?;
+                let (page, status) =
+                    crate::object_read::list(&bucket, prefix, after.clone(), 128).await?;
                 ensure!(status == 200, "Analogue LIST returned HTTP {status}");
                 for object in &page.contents {
                     ensure!(
@@ -211,7 +205,7 @@ async fn discover(
                         break 'pages;
                     }
                     after = Some(object.key.clone());
-                    let order = match Order::from_key(&object.key) {
+                    let order = match Order::from_key(prefix, &object.key) {
                         Ok(order) => order,
                         Err(error) => {
                             tracing::warn!(%error, key=%object.key, "ignoring invalid BulkOrder key");
@@ -319,13 +313,18 @@ async fn ranged_get(
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
-async fn get_manifest(bucket: &Bucket, candidate: &Candidate) -> Result<analogue::Index> {
+/// A BulkOrder's index, and nothing else of it. It may have `limit` bytes.
+pub(crate) async fn get_manifest(
+    bucket: &s3::Bucket,
+    candidate: &Candidate,
+    limit: usize,
+) -> Result<analogue::Index> {
     let start = analogue::manifest_start(&candidate.key)?;
     let length = usize::try_from(candidate.size)?
         .checked_sub(start)
         .context("BulkManifest outside object")?;
     ensure!(
-        length > 0 && length <= MAX_MANIFEST_BYTES,
+        length > 0 && length <= limit,
         "BulkManifest tail exceeds limit"
     );
     let mut reader = crate::object_read::if_present(bucket)?;
@@ -375,7 +374,7 @@ async fn get_order(
         let index = if let Some(index) = cached {
             index
         } else {
-            get_manifest(bucket, candidate).await?
+            get_manifest(bucket, candidate, MAX_MANIFEST_BYTES).await?
         };
         let selected = index.range(&start, &high)?;
         let bytes = ranged_get(bucket, &candidate.key, selected.clone(), max_bytes).await?;
@@ -589,7 +588,7 @@ fn next_probe(
 
 pub async fn replay(
     bucket: &Bucket,
-    state: &mut Basin,
+    state: &mut State,
     tail: BigUint,
     config: &Config,
 ) -> Result<Stats> {
@@ -718,7 +717,7 @@ pub async fn replay(
                     stats.manifest_gets += 1;
                     stats.peak_manifest_reads = stats.peak_manifest_reads.max(probes.len());
                     let reader = bucket.clone();
-                    downloads.spawn(async move { (Some(candidate.key.clone()), None, get_manifest(&reader, &candidate).await.map(Fetched::Manifest)) });
+                    downloads.spawn(async move { (Some(candidate.key.clone()), None, get_manifest(&reader, &candidate, MAX_MANIFEST_BYTES).await.map(Fetched::Manifest)) });
                 }
             }
             if bulk {

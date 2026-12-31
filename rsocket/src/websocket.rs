@@ -1,6 +1,7 @@
 //! RSocket over WebSockets: one frame per binary message.
 use crate::connection::Limits;
 use crate::frame::MAX_FRAME;
+use crate::memory::{Memory, Meter, Metered};
 use crate::socket::{self, RSocket, Responder, Transport};
 use crate::{Error, Failure, Setup};
 use bytes::Bytes;
@@ -10,7 +11,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response, create_response};
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// Connect to a `ws://` URL. See [`socket::connect`].
@@ -41,6 +43,38 @@ where
     socket::serve(transport(stream), limits, accept).await
 }
 
+/// What a server allows its clients.
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub limits: Limits,
+    /// Bounds what the connections that share it hold.
+    pub memory: Memory,
+    /// How long a client may take none of what waits for it.
+    pub patience: std::time::Duration,
+}
+
+/// What an HTTP server answers to a request for a WebSocket, after which the connection
+/// is one.
+pub fn handshake(request: &Request) -> Result<Response, Error> {
+    create_response(request).map_err(closed)
+}
+
+/// Serve a connection that is a WebSocket already, for clients that are not trusted. See
+/// [`handshake`] and [`socket::serve`].
+pub async fn serve_public<S, R, A, F>(stream: S, policy: &Policy, accept: A) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: Responder,
+    A: FnOnce(Setup, RSocket) -> F + Send,
+    F: Future<Output = Result<R, Failure>> + Send,
+{
+    let meter = Meter::new(policy.memory.clone());
+    let stream = Metered::new(stream, meter.clone(), policy.patience);
+    let config = config().read_buffer_size(READ_BUFFER);
+    let stream = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await;
+    socket::serve_metered(transport(stream), policy.limits, Some(meter), accept).await
+}
+
 /// Carry frames over an established WebSocket.
 pub fn transport<S>(stream: WebSocketStream<S>) -> impl Transport
 where
@@ -48,6 +82,9 @@ where
 {
     Frames(stream)
 }
+
+/// What each connection of a public server reads at once.
+const READ_BUFFER: usize = 64 << 10;
 
 fn config() -> WebSocketConfig {
     WebSocketConfig::default()

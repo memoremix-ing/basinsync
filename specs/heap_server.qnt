@@ -48,7 +48,7 @@ module heap_server {
     nondet n = NODES.oneOf()
     nondet rev = REVISIONS.oneOf()
     upload(n, rev),
-    nondet roots = (if (viewpoint == 0) Set(Set()) else NODES.powerset()).oneOf()
+    nondet roots = NODES.powerset().oneOf()
     commit(roots),
     nondet vp = VIEWPOINTS.oneOf()
     serverSweep(vp),

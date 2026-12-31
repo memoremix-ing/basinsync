@@ -8,22 +8,12 @@ use s3::Bucket;
 use std::collections::HashMap;
 
 pub const BASIN_PREFIX: &str = "kernelspace/basin/epilogue/";
-
 pub fn flow_prefix(flow: &str, revision: &uuid::Uuid) -> String {
     format!("userspace/flows/{flow}/{revision}/epilogue/")
 }
 pub fn flow_key(flow: &str, revision: &uuid::Uuid, viewpoint: &Viewpoint) -> Result<String> {
     event::valid_flow(flow)?;
-    let key = format!(
-        "{}{}",
-        flow_prefix(flow, revision),
-        viewpoint.key()?.strip_prefix(BASIN_PREFIX).unwrap()
-    );
-    ensure!(
-        key.len() <= 1024,
-        "Flow CommitMarker key exceeds S3's key size limit"
-    );
-    Ok(key)
+    viewpoint.key(&flow_prefix(flow, revision))
 }
 /// Validate an incoming Flow namespace before its revision has been allocated.
 pub fn check_flow_key(flow: &str, viewpoint: &Viewpoint) -> Result<()> {
@@ -94,9 +84,6 @@ pub fn conditional_headers() -> HeaderMap {
     )])
 }
 
-pub async fn latest_key(bucket: &Bucket, prefix: &str) -> Result<Option<(String, Viewpoint)>> {
-    key_after(bucket, prefix, None).await
-}
 /// The latest marker whose key follows `after`: one older than that key's.
 async fn key_after(
     bucket: &Bucket,
@@ -104,9 +91,7 @@ async fn key_after(
     mut after: Option<String>,
 ) -> Result<Option<(String, Viewpoint)>> {
     loop {
-        let (page, status) = bucket
-            .list_page(prefix.into(), None, None, after.clone(), Some(1))
-            .await?;
+        let (page, status) = crate::object_read::list(bucket, prefix, after.clone(), 1).await?;
         ensure!(status == 200, "Epilogue LIST returned HTTP {status}");
         let Some(object) = page.contents.first() else {
             return Ok(None);
@@ -124,7 +109,7 @@ async fn key_after(
             crate::lexidecimal::decode(suffix)?;
             return Ok(None);
         }
-        let viewpoint = Viewpoint::from_key(&format!("{BASIN_PREFIX}{suffix}"))?;
+        let viewpoint = Viewpoint::from_key(prefix, &object.key)?;
         if object.size >= 16 {
             return Ok(Some((object.key.clone(), viewpoint)));
         }
@@ -219,9 +204,9 @@ impl Checkpoint {
         }
         Ok(headers)
     }
-    pub async fn load(&self, bucket: &Bucket) -> Result<crate::timeline::Basin> {
+    pub async fn load(&self, bucket: &Bucket) -> Result<crate::timeline::State> {
         let response = crate::object_read::if_present(bucket)?
-            .get_retrying(self.viewpoint.key()?)
+            .get_retrying(self.viewpoint.key(BASIN_PREFIX)?)
             .await?;
         ensure!(
             response.status_code() == 200,
@@ -237,18 +222,16 @@ impl Checkpoint {
                 && actual.sha384 == self.sha384,
             "backup metadata changed"
         );
-        let image = crate::envbuf::message(response.as_slice())?.to_vec();
+        let blob = crate::envbuf::message(response.as_slice())?;
         ensure!(
-            event::digest(&image) == self.sha384,
+            event::digest(blob) == self.sha384,
             "backup checksum mismatch"
         );
-        let (database, kernel_database) = if image.starts_with(b"SQLite format 3\0") {
-            (
-                tokio::task::spawn_blocking(move || turso::State::from_image(image)).await??,
-                None,
-            )
+        // Before there were nodes, the marker had the database itself.
+        let (database, kernel_database) = if blob.starts_with(b"SQLite format 3\0") {
+            (turso::State::from_image(blob)?, None)
         } else {
-            let graph = crate::kernel::Graph::decode(&image)?;
+            let graph = crate::kernel::Graph::decode(blob)?;
             ensure!(
                 graph.milestone == self.milestone.to_string()
                     && graph.coordinate == self.coordinate.to_string()
@@ -256,28 +239,20 @@ impl Checkpoint {
                     && graph.parent == self.digest,
                 "backup graph prefix mismatch"
             );
-            let (primary, kernel) = tokio::try_join!(
-                crate::kernel::image(bucket, &graph.databases[turso::ID]),
-                crate::kernel::image(bucket, &graph.databases[crate::kernel::ID])
-            )?;
-            let pair = tokio::task::spawn_blocking(move || {
-                Ok::<_, anyhow::Error>((
-                    turso::State::from_image(primary)?,
-                    turso::State::from_image(kernel)?,
-                ))
-            })
-            .await??;
+            let restore = |id| crate::kernel::restore(bucket, id, &graph.databases[id]);
+            let (primary, kernel) =
+                tokio::try_join!(restore(turso::ID), restore(crate::kernel::ID))?;
             ensure!(
-                pair.1.milestone()? == self.milestone.to_string(),
+                kernel.milestone()? == self.milestone.to_string(),
                 "kernel backup Milestone mismatch"
             );
-            (pair.0, Some(pair.1))
+            (primary, Some(kernel))
         };
         ensure!(
             database.milestone()? == self.milestone.to_string(),
             "backup database Milestone mismatch"
         );
-        Ok(crate::timeline::Basin {
+        Ok(crate::timeline::State {
             milestone: self.milestone.clone(),
             coordinate: self.coordinate.clone(),
             crc32c: self.crc32c,
@@ -297,9 +272,10 @@ pub async fn checkpoint_before(
     bucket: &Bucket,
     newer: Option<&Checkpoint>,
 ) -> Result<Option<Checkpoint>> {
-    let mut after = newer.map(|cp| cp.viewpoint.key()).transpose()?;
+    let prefix = BASIN_PREFIX;
+    let mut after = newer.map(|cp| cp.viewpoint.key(prefix)).transpose()?;
     loop {
-        let Some((key, viewpoint)) = key_after(bucket, BASIN_PREFIX, after.clone()).await? else {
+        let Some((key, viewpoint)) = key_after(bucket, prefix, after.clone()).await? else {
             return Ok(None);
         };
         let (head, status) = crate::object_read::if_present(bucket)?
@@ -320,6 +296,9 @@ pub async fn checkpoint_before(
     }
 }
 
+/// The last of its Flow's events that a marker's state includes.
+const COVERS: &str = "x-amz-meta-covers";
+
 pub async fn replicate(
     bucket: &Bucket,
     flow: &str,
@@ -330,6 +309,7 @@ pub async fn replicate(
     let key = flow_key(flow, revision, &viewpoint)?;
     let mut headers = conditional_headers();
     headers.insert("x-amz-meta-sha384", marker.sha384.parse()?);
+    headers.insert(COVERS, marker.covers.parse()?);
     headers.extend(crate::details::context_headers(&marker.context)?);
     let bytes = crate::envbuf::wrap(&marker.blob)?;
     let result = crate::sequence::put_feed(bucket, &key, &bytes, headers).await;
@@ -352,8 +332,13 @@ pub async fn replicate(
                 crate::envbuf::message(existing.as_slice())? == marker.blob,
                 "conflicting stored Flow CommitMarker"
             );
-            let actual: std::collections::BTreeMap<_, _> = existing
-                .headers()
+            let stored = existing.headers();
+            let covers = (stored.iter()).find(|(key, _)| key.eq_ignore_ascii_case(COVERS));
+            ensure!(
+                covers.is_some_and(|(_, covers)| covers.trim() == marker.covers),
+                "conflicting stored Flow coverage"
+            );
+            let actual: std::collections::BTreeMap<_, _> = stored
                 .into_iter()
                 .filter_map(|(key, value)| {
                     key.to_ascii_lowercase()
@@ -416,12 +401,11 @@ mod tests {
     #[test]
     fn reservoir_keys_are_disjoint_and_flow_ids_are_unambiguous() -> Result<()> {
         let revision = uuid::Uuid::new_v4();
-        let vp = Viewpoint::zero();
+        let vp = Viewpoint::first();
         let ids = ["a", "0", "0x1", "dot.id", "a-b", "a_b", "__proto__"];
         let mut keys = std::collections::BTreeSet::new();
         for flow in ids {
             let key = flow_key(flow, &revision, &vp)?;
-            assert!(!key.starts_with(BASIN_PREFIX));
             assert!(keys.insert(key));
         }
         assert!(flow_key(&"x".repeat(600), &revision, &vp).is_err());
@@ -432,14 +416,14 @@ mod tests {
     fn layouts_match_the_shared_object_key_table() -> Result<()> {
         let table: HashMap<String, String> =
             serde_json::from_str(include_str!("../tests/vectors/object-keys.json"))?;
-        assert_eq!(table["timeline"], crate::timeline::PREFIX);
-        assert_eq!(table["basinEpilogue"], BASIN_PREFIX);
-        assert_eq!(table["analogue"], crate::analogue::PREFIX);
-        assert_eq!(
-            format!("{}young/", table["kernelHeap"]),
-            crate::kernel::YOUNG
-        );
-        assert_eq!(format!("{}old/", table["kernelHeap"]), crate::kernel::OLD);
+        for (name, key) in [
+            ("timeline", crate::timeline::PREFIX),
+            ("basinEpilogue", BASIN_PREFIX),
+            ("analogue", crate::analogue::PREFIX),
+            ("kernelHeap", crate::kernel::HEAP),
+        ] {
+            assert_eq!(table[name], key);
+        }
         assert_eq!(format!("{}young/", table["userHeap"]), crate::heap::YOUNG);
         assert_eq!(format!("{}old/", table["userHeap"]), crate::heap::OLD);
         let revision = uuid::Uuid::nil();
@@ -447,6 +431,38 @@ mod tests {
             flow_prefix("f", &revision),
             format!("{}f/{revision}/epilogue/", table["userFlows"])
         );
+        Ok(())
+    }
+    /// A retry finds its own marker, and never takes another for it.
+    #[test]
+    fn replication_verifies_what_is_there() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let (fake, gates) = crate::fake_s3::Fake::start(&runtime, &[], &["s"]);
+        let bucket = fake.bucket(&gates["s"].0);
+        let revision = uuid::Uuid::nil();
+        let marker = |covers: &str, blob: &[u8], owner: &str| event::Marker {
+            covers: covers.into(),
+            context: [("owner".into(), owner.into())].into(),
+            edges: Default::default(),
+            verified: Default::default(),
+            viewpoint: "1".into(),
+            sha384: event::digest(blob),
+            blob: blob.into(),
+        };
+        let replicate =
+            |marker: event::Marker| runtime.block_on(replicate(&bucket, "f", &revision, &marker));
+        replicate(marker("7", b"a", "x"))?;
+        replicate(marker("7", b"a", "x"))?;
+        for other in [
+            marker("8", b"a", "x"),
+            marker("0", b"a", "x"),
+            marker("7", b"b", "x"),
+            marker("7", b"a", "y"),
+        ] {
+            assert!(replicate(other.clone()).is_err(), "{other:?}");
+        }
         Ok(())
     }
     #[test]
@@ -461,12 +477,12 @@ mod tests {
             let sign = flow_promotion_key("f-snow", &revision, &vp)?;
             assert!(sign.ends_with(&vp.lexidecimal()));
             assert!(marker < sign);
-            assert!(Viewpoint::from_key(&promotion_key(BASIN_PREFIX, &vp)?).is_err());
+            assert!(Viewpoint::from_key("e/", &promotion_key("e/", &vp)?).is_err());
             markers.push(marker);
             signs.push(sign);
         }
         assert!(markers.iter().all(|m| signs.iter().all(|s| m < s)));
-        assert!(flow_promotion_key(&"x".repeat(600), &revision, &Viewpoint::zero()).is_err());
+        assert!(flow_promotion_key(&"x".repeat(600), &revision, &Viewpoint::first()).is_err());
         Ok(())
     }
     #[test]
@@ -474,7 +490,7 @@ mod tests {
         let cp = Checkpoint {
             crc32c: 0x12345678,
             coordinate: 4096u32.into(),
-            viewpoint: Viewpoint::zero(),
+            viewpoint: Viewpoint::first(),
             milestone: 42u8.into(),
             digest: "a".repeat(96),
             sha384: "b".repeat(96),

@@ -10,13 +10,14 @@
 use axum::{
     Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::any,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -37,6 +38,11 @@ pub enum Kind {
 
 enum Verdict {
     Serve,
+    /// Serve, but answer only once this ends.
+    Land {
+        stored: oneshot::Sender<()>,
+        answer: oneshot::Receiver<()>,
+    },
     /// Answer 500; a PUT first stores its bytes if `store` and its condition holds.
     Fail {
         store: bool,
@@ -57,11 +63,23 @@ impl Held {
     pub fn serve(self) -> bool {
         self.release.send(Verdict::Serve).is_ok()
     }
+    /// Serve the request, but keep the answer until the returned sender is used
+    /// or dropped.
+    pub async fn land(self) -> oneshot::Sender<()> {
+        let (stored, landed) = oneshot::channel();
+        let (release, answer) = oneshot::channel();
+        let _ = self.release.send(Verdict::Land { stored, answer });
+        let _ = landed.await;
+        release
+    }
     /// Fail with 500, storing a PUT's bytes first if `store`.
     pub fn fail(self, store: bool) -> bool {
         self.release.send(Verdict::Fail { store }).is_ok()
     }
 }
+
+/// When every object was last modified.
+const MODIFIED: &str = "Thu, 01 Jan 2026 00:00:00 GMT";
 
 pub struct Object {
     pub bytes: Vec<u8>,
@@ -69,15 +87,23 @@ pub struct Object {
     pub meta: Vec<(String, String)>,
     /// The bucket that stored it, or empty for the test's own writes.
     pub writer: String,
+    /// Whether it came with a `Content-MD5`, which was right.
+    pub checked: bool,
 }
 
 #[derive(Default)]
 pub struct Store {
     pub objects: BTreeMap<String, Object>,
     etags: u64,
+    /// Those that a read found not modified since the time it gave.
+    pub unmodified: BTreeSet<String>,
     /// The status of each bucket's last released gated request.
     pub last: BTreeMap<String, u16>,
+    /// Keys that servers got, but not their clients, which say that they are.
+    pub got: Vec<String>,
 }
+/// The header that a client says so with.
+pub const CLIENT: &str = "x-client";
 
 impl Store {
     pub fn fresh(&mut self) -> String {
@@ -97,6 +123,7 @@ impl Store {
             etag,
             meta: vec![],
             writer: String::new(),
+            checked: false,
         };
         self.objects.insert(key, object);
     }
@@ -112,7 +139,7 @@ impl Store {
     ) -> Response {
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
         let fail = match verdict {
-            Verdict::Serve => None,
+            Verdict::Serve | Verdict::Land { .. } => None,
             Verdict::Fail { store } => Some(store),
         };
         if method != Method::PUT && fail.is_some() {
@@ -145,46 +172,89 @@ impl Store {
                 (StatusCode::NOT_MODIFIED, [("etag", object.etag.clone())]).into_response()
             };
         }
+        if header("if-modified-since") == Some(MODIFIED) && current.is_some() {
+            self.unmodified.insert(key.to_owned());
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
         if method == Method::PUT {
             if fail == Some(false) {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
-            let etag = if body.is_empty() {
-                EMPTY.to_owned()
-            } else {
-                self.fresh()
-            };
             let meta = headers
                 .iter()
                 .filter(|(name, _)| name.as_str().starts_with("x-amz-meta-"))
                 .filter_map(|(name, value)| {
                     Some((name.to_string(), value.to_str().ok()?.to_owned()))
-                })
-                .collect();
+                });
+            let meta = meta.collect();
+            let mut bytes = body.to_vec();
+            let md5 = header("content-md5");
+            if md5.is_some_and(|sent| sent != STANDARD.encode(md5::compute(&bytes).0)) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let copied = header("x-amz-copy-source");
+            if let Some(source) = copied {
+                let source = source.trim_start_matches('/');
+                let source = source.split_once('/').map_or("", |(_, key)| key);
+                let Some(source) = self.objects.get(source) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                if header("x-amz-copy-source-if-match").is_some_and(|etag| etag != source.etag) {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+                // Its metadata is the request's own, as every COPY here asks.
+                bytes = source.bytes.clone();
+            }
+            let etag = if bytes.is_empty() {
+                EMPTY.to_owned()
+            } else {
+                self.fresh()
+            };
             let object = Object {
-                bytes: body.to_vec(),
+                bytes,
                 etag: etag.clone(),
                 meta,
                 writer: bucket.to_owned(),
+                checked: md5.is_some(),
             };
             self.objects.insert(key.to_owned(), object);
             return if fail.is_some() {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            } else if copied.is_some() {
+                let xml = format!("<CopyObjectResult><ETag>{etag}</ETag></CopyObjectResult>");
+                (StatusCode::OK, xml).into_response()
             } else {
                 (StatusCode::OK, [("etag", etag)]).into_response()
             };
         }
+        if method == Method::DELETE {
+            self.objects.remove(key);
+            return StatusCode::NO_CONTENT.into_response();
+        }
         let Some(object) = current else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let mut response = if method == Method::HEAD {
-            StatusCode::OK.into_response()
-        } else {
-            (StatusCode::OK, object.bytes.clone()).into_response()
+        let part = header("range").and_then(|range| {
+            let (start, last) = range.strip_prefix("bytes=")?.split_once('-')?;
+            let start: usize = start.parse().ok()?;
+            match last {
+                "" => object.bytes.get(start..),
+                last => object.bytes.get(start..=last.parse().ok()?),
+            }
+        });
+        let length = part.map_or(object.bytes.len(), <[u8]>::len);
+        if method == Method::GET && header(CLIENT).is_none() {
+            self.got.push(key.to_owned());
+        }
+        let mut response = match part {
+            _ if method == Method::HEAD => StatusCode::OK.into_response(),
+            Some(part) => (StatusCode::PARTIAL_CONTENT, part.to_vec()).into_response(),
+            None => (StatusCode::OK, object.bytes.clone()).into_response(),
         };
         let headers = response.headers_mut();
         headers.insert("etag", object.etag.parse().unwrap());
-        headers.insert(header::CONTENT_LENGTH, object.bytes.len().into());
+        headers.insert(header::LAST_MODIFIED, MODIFIED.parse().unwrap());
+        headers.insert(header::CONTENT_LENGTH, length.into());
         for (name, value) in &object.meta {
             headers.insert(
                 header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
@@ -297,10 +367,21 @@ async fn object(
     } else {
         Verdict::Serve
     };
-    let mut store = shared.store.lock().unwrap();
-    let response = store.serve(&bucket, &method, &key, &headers, body, verdict);
-    if gated {
-        store.last.insert(bucket, response.status().as_u16());
+    let (verdict, landing) = match verdict {
+        Verdict::Land { stored, answer } => (Verdict::Serve, Some((stored, answer))),
+        verdict => (verdict, None),
+    };
+    let response = {
+        let mut store = shared.store.lock().unwrap();
+        let response = store.serve(&bucket, &method, &key, &headers, body, verdict);
+        if gated {
+            store.last.insert(bucket, response.status().as_u16());
+        }
+        response
+    };
+    if let Some((stored, answer)) = landing {
+        let _ = stored.send(());
+        let _ = answer.await;
     }
     response
 }
@@ -354,6 +435,7 @@ impl Fake {
             .route("/{bucket}", any(listing))
             .route("/{bucket}/", any(listing))
             .route("/{bucket}/{*key}", any(object))
+            .layer(DefaultBodyLimit::disable())
             .with_state(shared.clone());
         runtime.spawn(async move { axum::serve(listener, app).await });
         let fake = Self {
@@ -373,6 +455,10 @@ impl Fake {
         *s3::Bucket::new(name, region, credentials)
             .unwrap()
             .with_path_style()
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {

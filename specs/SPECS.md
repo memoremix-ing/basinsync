@@ -14,6 +14,13 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   drivers that replay them against it (`../.docs/development.md` lists them);
 - `rsocket.qnt`: one RSocket connection, following `../docs/rsocket.md`; no clean
   room has checked it;
+- `deltaflow.qnt`: atomic appends to several Flows beside commits, following
+  `../docs/deltaflow-protocol.md`: update ids, pipelined and null requests, and the
+  BulkOrders of whole deltas, and of the Basin's own events, that a backup waits for. It
+  leaves recovery to `timeline.qnt`, and has no driver or clean room yet;
+- `orders.qnt`: that enough happens, where the others check that nothing wrong does. Once
+  servers stop failing, every client event reaches a BulkOrder, and the servers then stop
+  journaling too. It follows `../docs/basin-backup.md`;
 - `mutants.json`: the safety and trace mutants `check.py` and `compare-specs.py`
   apply.
 
@@ -25,10 +32,14 @@ Mutants marked `trace` break behaviour that no invariant sees;
 reject their traces. Mutants marked `internal` show only in private state, and
 `compare-specs.py` skips them.
 
+TLC checks each `temporal live_…` property, in every behaviour of its spec's model:
+up to 2 client events, two servers, and 2 failures in `orders`. `check.py` always runs it.
+
 `quint verify` (Apalache) finds no violation of `safety` in any behaviour of up
 to 5 steps of `epilogue` and `timeline` and 6 of `heap` (for kit v2, `epilogue`
 takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
 minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes.
+`deltaflow` has none in 3 steps; more were not tried.
 Deeper behaviour is only simulated.
 
 ## History

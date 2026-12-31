@@ -39,12 +39,12 @@ pub struct Limits {
     /// The longest frame to send, 64 to 16,777,215 bytes; longer payloads are
     /// fragmented.
     pub mtu: usize,
-    /// The largest payload to reassemble from fragments.
+    /// The largest payload to accept, metadata included.
     pub max_payload: usize,
     /// Streams the peer may have open at once.
     pub max_streams: usize,
-    /// Bytes to hold of all the peer's requests whose fragments are still
-    /// arriving. Later payloads need credit instead.
+    /// Bytes to hold of all the peer's payloads whose fragments are still
+    /// arriving.
     pub max_unfinished: usize,
 }
 
@@ -152,6 +152,8 @@ pub struct Connection {
     frames: VecDeque<(Bytes, usize)>,
     events: VecDeque<Event>,
     receiving: bool,
+    /// The size of the waiting frames.
+    waiting: usize,
     /// The size of the waiting frames that only answer the peer's.
     unread: usize,
 }
@@ -232,6 +234,7 @@ impl Connection {
             frames: VecDeque::new(),
             events: VecDeque::new(),
             receiving: false,
+            waiting: 0,
             unread: 0,
         })
     }
@@ -246,10 +249,14 @@ impl Connection {
     pub fn poll_frame(&mut self) -> Option<Bytes> {
         let (frame, unread) = self.frames.pop_front()?;
         self.unread -= unread;
+        self.waiting -= frame.len();
         Some(frame)
     }
     pub fn frames_waiting(&self) -> usize {
         self.frames.len()
+    }
+    pub fn bytes_waiting(&self) -> usize {
+        self.waiting
     }
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
@@ -270,6 +277,7 @@ impl Connection {
             0
         };
         self.unread += unread;
+        self.waiting += frame.len();
         self.frames.push_back((frame, unread));
         Ok(())
     }
@@ -564,6 +572,9 @@ impl Connection {
             self.reassemble(id, content, None);
         } else {
             self.streams.insert(id, stream);
+            if content.size() > self.limits.max_payload {
+                return self.overrun(id);
+            }
             self.ask(id, own(bytes, content), complete);
         }
     }
@@ -624,6 +635,9 @@ impl Connection {
             }
             spend(&mut s.credit);
             if let Some(last) = last {
+                if content.size() > self.limits.max_payload {
+                    return self.overrun(id);
+                }
                 return self.deliver(id, own(bytes, content), last);
             }
             s.partial = Some(Partial::default());
@@ -631,11 +645,10 @@ impl Connection {
         self.reassemble(id, content, last);
     }
 
-    /// The bytes held of requests that are not whole yet.
-    fn unfinished(&self) -> usize {
+    /// The bytes held of payloads that are not whole yet.
+    pub fn unfinished(&self) -> usize {
         self.streams
             .values()
-            .filter(|s| !s.asked)
             .filter_map(|s| s.partial.as_ref())
             .map(Partial::len)
             .sum()
@@ -650,7 +663,10 @@ impl Connection {
             return self.overrun(id);
         }
         let (asked, interaction) = (s.asked, s.interaction);
-        if !asked && self.unfinished() > self.limits.max_unfinished {
+        if self.unfinished() > self.limits.max_unfinished {
+            if asked {
+                return self.overrun(id);
+            }
             self.streams.remove(&id);
             if interaction != Interaction::FireAndForget {
                 self.push_error(id, code::REJECTED, "too many unfinished requests");

@@ -12,8 +12,7 @@ prerequisites: []
 
 Implement *RSocket*[~][glossary/rsocket] in Rust, and its client in TypeScript, as
 libraries that know nothing of basinsync. In a later milestone the basinsync
-server itself accepts these connections, on a port of their own beside the HTTP
-API.
+server itself accepts these connections, at the address of its HTTP API.
 
 1. Specify one connection's protocol in Quint, following the
    *RSocket reference*[~][docs/rsocket], and prove the frame codec and

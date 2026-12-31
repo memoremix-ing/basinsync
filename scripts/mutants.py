@@ -22,8 +22,10 @@ TIMEOUT = int(os.environ.get("MUTANT_TIMEOUT", "900"))
 
 
 def run(command, **env):
+    # Any failure catches a mutant, so none needs to be made simpler.
+    env = {**os.environ, "PROPTEST_MAX_SHRINK_ITERS": "0", **env}
     try:
-        done = subprocess.run(command, cwd=ROOT, env={**os.environ, **env}, timeout=TIMEOUT,
+        done = subprocess.run(command, cwd=ROOT, env=env, timeout=TIMEOUT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         return done.returncode, done.stdout
     except subprocess.TimeoutExpired as error:

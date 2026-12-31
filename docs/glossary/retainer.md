@@ -13,4 +13,3 @@ a *Flow*[~][flow] *Viewpoint's*[~][viewpoint] `_a_` staging area for
 See the *retainer layouts*[~][object-keys].
 
 Require `retainer < node`; `_a_`/`_m_` precede `n-`.
-Reserve `_r_` for future retainers.

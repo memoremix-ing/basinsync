@@ -6,6 +6,7 @@
 //! other: only payloads wait for a slow transport.
 use crate::connection::{Connection, Event, Limits, Phase};
 use crate::frame::{Interaction, MAX_N};
+use crate::memory::Meter;
 use crate::{Error, Failure, Payload, Setup};
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -31,8 +32,9 @@ impl<T> Transport for T where
 {
 }
 
-/// Frames waiting to be written before payloads are held back.
+/// Frames, and bytes of them, waiting to be written before payloads are held back.
 const PAYLOADS_WAITING: usize = 64;
+const BYTES_WAITING: usize = 256 << 10;
 /// How long to wait for the peer's side of the closing handshake.
 const CLOSING: Duration = Duration::from_secs(1);
 
@@ -381,6 +383,14 @@ impl Sender {
         Ok(())
     }
 
+    /// Wait until the peer will accept a payload, so as to make it only then. Fails
+    /// with [`Error::Canceled`] once the peer wants no more.
+    pub async fn ready(&self) -> Result<(), Error> {
+        // Dropping the permit gives it back.
+        let ready = self.credit.acquire().await;
+        ready.map(drop).map_err(|_| Error::Canceled)
+    }
+
     /// Payloads the peer will accept now.
     pub fn credit(&self) -> usize {
         self.credit.available_permits()
@@ -454,7 +464,23 @@ where
     A: FnOnce(Setup, RSocket) -> F + Send,
     F: Future<Output = Result<R, Failure>> + Send,
 {
-    let (driver, socket) = Driver::new(transport, Connection::server(limits)?);
+    serve_metered(transport, limits, None, accept).await
+}
+
+/// As [`serve`], reading only while `meter` has room.
+pub(crate) async fn serve_metered<R, A, F>(
+    transport: impl Transport,
+    limits: Limits,
+    meter: Option<Arc<Meter>>,
+    accept: A,
+) -> Result<(), Error>
+where
+    R: Responder,
+    A: FnOnce(Setup, RSocket) -> F + Send,
+    F: Future<Output = Result<R, Failure>> + Send,
+{
+    let (mut driver, socket) = Driver::new(transport, Connection::server(limits)?);
+    driver.meter = meter;
     driver.run(accept).await;
     socket.closed().await
 }
@@ -468,6 +494,7 @@ struct Entry {
 
 struct Driver<T, R> {
     connection: Connection,
+    meter: Option<Arc<Meter>>,
     sink: SplitSink<T, Bytes>,
     stream: SplitStream<T>,
     unflushed: bool,
@@ -517,6 +544,7 @@ impl<T: Transport, R: Responder> Driver<T, R> {
         let (sink, stream) = transport.split();
         let driver = Self {
             connection,
+            meter: None,
             sink,
             stream,
             unflushed: false,
@@ -561,8 +589,12 @@ impl<T: Transport, R: Responder> Driver<T, R> {
             if matches!(woke, Woke::Accepted(_)) {
                 accepting = None;
             }
+            let read = matches!(woke, Woke::Read(_));
             self.wake(woke);
             self.events();
+            if read {
+                self.received();
+            }
             if self.leaving && self.entries.is_empty() {
                 self.connection.drain();
                 self.events();
@@ -594,8 +626,15 @@ impl<T: Transport, R: Responder> Driver<T, R> {
         };
         let waiting = self.connection.frames_waiting();
         let writing = waiting > 0 || self.unflushed;
+        let room = waiting < PAYLOADS_WAITING && self.connection.bytes_waiting() < BYTES_WAITING;
         let (connection, sink, unflushed) =
             (&mut self.connection, &mut self.sink, &mut self.unflushed);
+        let read = async {
+            if let Some(meter) = &self.meter {
+                meter.memory.room().await;
+            }
+            self.stream.next().await
+        };
         let due = async |at: Option<Instant>| match at {
             Some(at) => sleep_until(at).await,
             None => std::future::pending().await,
@@ -603,9 +642,9 @@ impl<T: Transport, R: Responder> Driver<T, R> {
         tokio::select! {
             result = accepted => Woke::Accepted(result),
             result = poll_fn(|cx| write(connection, sink, unflushed, cx)), if writing => Woke::Wrote(result),
-            message = self.stream.next(), if !deciding => Woke::Read(message),
+            message = read, if !deciding => Woke::Read(message),
             Some(command) = self.control.recv() => Woke::Command(command),
-            Some(command) = self.payloads.recv(), if waiting < PAYLOADS_WAITING => Woke::Payload(command),
+            Some(command) = self.payloads.recv(), if room => Woke::Payload(command),
             () = due(self.beat.map(|(_, at)| at)) => Woke::Beat,
             () = due(deadline.map(|lifetime| self.heard + lifetime)) => Woke::Expired,
         }
@@ -663,6 +702,10 @@ impl<T: Transport, R: Responder> Driver<T, R> {
                 if let Some((interval, at)) = &mut self.beat {
                     *at = Instant::now() + *interval;
                 }
+            }
+            // Whatever the peer said, this end was not listening.
+            Woke::Expired if self.meter.as_ref().is_some_and(|m| m.waits()) => {
+                self.heard = Instant::now();
             }
             Woke::Expired => self.connection.expire(),
         }
@@ -784,16 +827,28 @@ impl<T: Transport, R: Responder> Driver<T, R> {
         }
     }
 
+    /// Count what the application gets against the shared memory.
+    fn hold(&self, mut payload: Payload) -> Payload {
+        if let Some(meter) = &self.meter {
+            payload.metadata = payload.metadata.map(|bytes| meter.memory.hold(bytes));
+            payload.data = meter.memory.hold(payload.data);
+        }
+        payload
+    }
+
     fn events(&mut self) {
         while let Some(event) = self.connection.poll_event() {
             match event {
-                Event::Setup(setup) => self.setup = Some(setup),
+                Event::Setup(mut setup) => {
+                    setup.payload = self.hold(setup.payload);
+                    self.setup = Some(setup);
+                }
                 Event::Request {
                     id,
                     interaction,
                     payload,
-                } => self.respond(id, interaction, payload),
-                Event::Payload { id, payload } => self.give(id, Item::Payload(payload)),
+                } => self.respond(id, interaction, self.hold(payload)),
+                Event::Payload { id, payload } => self.give(id, Item::Payload(self.hold(payload))),
                 Event::Complete { id } => {
                     self.give(id, Item::Complete);
                     self.forget(id);
@@ -814,6 +869,7 @@ impl<T: Transport, R: Responder> Driver<T, R> {
                     self.forget(id);
                 }
                 Event::MetadataPush(metadata) => {
+                    let metadata = self.hold(Payload::new(metadata)).data;
                     let responder = self.responder.borrow().clone();
                     match responder {
                         Some(responder) => responder.metadata_push(metadata),
@@ -824,6 +880,13 @@ impl<T: Transport, R: Responder> Driver<T, R> {
                     self.ended.send_replace(Some(error.map_or(Ok(()), Err)));
                 }
             }
+        }
+    }
+
+    /// Now that its events hold what was whole, count only the rest as unfinished.
+    fn received(&self) {
+        if let Some(meter) = &self.meter {
+            meter.received(self.connection.unfinished());
         }
     }
 

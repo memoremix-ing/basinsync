@@ -28,7 +28,7 @@ reports zero for its numbers.
 
 ## `epilogue`: one sequence of conditionally written objects
 
-Servers `"s1"`, `"s2"`; Viewpoints `0.to(2)`; bodies `"x"`, `"y"`. Both servers
+Servers `"s1"`, `"s2"`; Viewpoints `1.to(3)`; bodies `"x"`, `"y"`. Both servers
 start running on an empty bucket, and no operator places objects in it. Each
 server writes one commit at a time.
 
@@ -54,7 +54,7 @@ var reply: { server: str, status: int, viewpoint: int }
 
 Servers `"s1"`, `"s2"`; Milestones `1.to(4)`; at most 2 requests per batch;
 Flows `"f1"`, `"f2"`. Requests may be admitted in any order: `"r1"` commits `f1` at
-Viewpoint 0, `"r2"` `f1` at 1, `"r3"` `f2` at 0, and `"r4"` `f1` at 0 again.
+Viewpoint 1, `"r2"` `f1` at 2, `"r3"` `f2` at 1, and `"r4"` `f1` at 1 again.
 Requests pass content checks before they are queued. A client may resubmit a
 request after 503 or after no reply. Creating an event is one step: `epilogue`
 covers how. A backup's own reservation and commit events are one `"backup"`
@@ -93,11 +93,10 @@ var anchors: int -> (str -> int)  // partial, by anchored Milestone: each Flow's
 ## `heap`: one Flow's Heap
 
 Nodes `"a"`, `"b"` (height 0), `"c"` (height 1, children a, b), `"d"` (height 2,
-children b, c). Viewpoints `0.to(2)`. Revisions are `1.to(7)`, taken in order
-by new allocations. A retainer is a parent's node id, `"_a_1"` or `"_a_2"` for
-staging, or `"_m_0"`, `"_m_1"` or `"_m_2"` for a CommitMarker. The first
-commit creates the Flow. With one Flow and an initially empty Heap, that
-commit has no edges. Each
+children b, c). Viewpoints `1.to(3)`. Revisions are `1.to(7)`, taken in order
+by new allocations. A retainer is a parent's node id, `"_a_1"` to `"_a_3"` for
+staging, or `"_m_1"` to `"_m_3"` for a CommitMarker. The first
+reservation or commit creates the Flow. Each
 database transaction is one step and so is each object operation, except that
 `reserve` and `commit` include their own child checks: HEADs of children
 without a cached ETag, whose ETags the step caches. Those reads change nothing
@@ -105,7 +104,7 @@ else, so a child uploaded but not yet verified may be referenced at once.
 
 | Action | Step |
 | --- | --- |
-| `reserve(n)` | reserve a node at an existing Flow's next Viewpoint |
+| `reserve(n)` | reserve a node at the Flow's next Viewpoint |
 | `upload(n, rev)` | a client PUTs through a write URL it was ever given |
 | `verify(n)` | cache the ETag of an observed upload in a request that does not use it, as one may when another of its checks fails |
 | `commit(roots)` | commit at the next Viewpoint with these edges |

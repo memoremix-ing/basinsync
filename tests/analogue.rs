@@ -1,15 +1,27 @@
 use anyhow::Result;
 use basinsync::{
-    analogue::{self, Builder, Order},
+    analogue::{self, Builder, End, Order},
     event::{self, FlowCommand, Marker},
     recovery::{Candidate, Coverage},
-    timeline::Basin,
+    timeline::State,
 };
 use num_bigint::BigUint;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
+const PREFIX: &str = "kernelspace/basin/analogue/";
+fn begin(lowest: &BigUint) -> Builder {
+    Builder::new(End {
+        milestone: lowest - 1u8,
+        ..End::default()
+    })
+}
+/// The BulkOrder's bounds, its bytes, and where its footer is.
+fn finish(builder: Builder) -> Result<(Order, Vec<u8>, Range<usize>)> {
+    let sealed = builder.finish()?;
+    Ok((sealed.index.order(), sealed.body.read()?, sealed.footer))
+}
 fn events() -> Result<Vec<Vec<u8>>> {
-    let mut state = Basin::default().into_stager();
+    let mut state = State::default().into_stager();
     (0..4)
         .map(|n| {
             let blob = vec![n as u8; n * 100 + 1];
@@ -18,7 +30,8 @@ fn events() -> Result<Vec<Vec<u8>>> {
                     markers: BTreeMap::from([(
                         "f".into(),
                         Marker {
-                            viewpoint: n.to_string(),
+                            covers: "0".into(),
+                            viewpoint: (n + 1).to_string(),
                             sha384: event::digest(&blob),
                             blob,
                             edges: Default::default(),
@@ -36,19 +49,19 @@ fn events() -> Result<Vec<Vec<u8>>> {
 #[test]
 fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() -> Result<()> {
     let events = events()?;
-    let mut builder = Builder::new(1u8.into())?;
+    let mut builder = begin(&1u8.into());
     for (n, bytes) in events.iter().enumerate() {
         builder.append(&(n + 1).into(), bytes)?;
     }
-    let (order, bytes, range) = builder.finish()?;
+    let (order, bytes, range) = finish(builder)?;
     let index = analogue::decode(&bytes, &order)?;
     assert_eq!(index.lowest, 1u8.into());
     assert_eq!(index.coordinate, 0u8.into());
     assert_eq!(order.highest, 5u8.into());
     assert_eq!(index.ends.last(), Some(&range.start));
     assert_eq!(analogue::footer(&bytes)?.1, range);
-    let mut actual = Basin::default();
-    let mut expected = Basin::default();
+    let mut actual = State::default();
+    let mut expected = State::default();
     for (n, original) in events.iter().enumerate() {
         let m: BigUint = (n + 1).into();
         let selected = index.range(&m, &(&m + 1u8))?;
@@ -64,8 +77,8 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
         expected.apply_entry(m, original)?;
     }
     assert_eq!(
-        actual.database.unwrap().image,
-        expected.database.unwrap().image
+        actual.database.unwrap().image()?,
+        expected.database.unwrap().image()?
     );
     assert_eq!(
         index.range(&2u8.into(), &4u8.into())?,
@@ -90,10 +103,7 @@ fn bulk_orders_trim_margins_and_preserve_messages_digests_ranges_and_recovery() 
     assert!(analogue::decode(&bad, &order).is_err());
     let mut margins = bytes.clone();
     basinsync::envbuf::append(&mut margins, &[7], basinsync::envbuf::MARGIN)?;
-    analogue::verify_same_events(&margins, &bytes, &order)?;
-    let marker = event::blob_ranges(&events[0])?.remove(0);
-    margins[usize::try_from(marker.offset)?] ^= 1;
-    assert!(analogue::verify_same_events(&margins, &bytes, &order).is_err());
+    assert_eq!(analogue::footer(&margins)?, (index, range));
     Ok(())
 }
 
@@ -109,11 +119,11 @@ fn lowest_extensions_are_canonical_at_short_and_widened_vector_lengths() -> Resu
         BigUint::from(1u8) << 2048usize,
     ] {
         for count in 1..=4 {
-            let mut builder = Builder::new(lowest.clone())?;
+            let mut builder = begin(&lowest);
             for (n, event) in events.iter().take(count).enumerate() {
                 builder.append(&(&lowest + n), event)?;
             }
-            let (order, bytes, range) = builder.finish()?;
+            let (order, bytes, range) = finish(builder)?;
             let index = analogue::decode(&bytes, &order)?;
             assert_eq!(index.lowest, lowest);
             assert_eq!(index.ends.len(), count);
@@ -144,7 +154,7 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
             highest: b.into(),
         })
         .collect::<Vec<_>>();
-    orders.sort_by_key(|o| o.key(16, &0u8.into()).unwrap());
+    orders.sort_by_key(|o| o.key(PREFIX, 16, &0u8.into()).unwrap());
     assert_eq!(
         orders
             .iter()
@@ -159,8 +169,8 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
     );
     let mut coverage = Coverage::default();
     for order in &orders {
-        let key = order.key(16, &0u8.into())?;
-        assert_eq!(Order::from_key(&key)?, *order);
+        let key = order.key(PREFIX, 16, &0u8.into())?;
+        assert_eq!(Order::from_key(PREFIX, &key)?, *order);
         assert_eq!(analogue::manifest_start(&key)?, 16);
         assert!(key.ends_with("/v0/16/0"));
         coverage.observe(&Candidate {
@@ -170,11 +180,11 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
         })?;
     }
     assert_eq!(coverage.covered.len(), 3);
-    assert!(orders[0].key(16, &0u8.into())? > analogue::seek(&2u8.into()));
+    assert!(orders[0].key(PREFIX, 16, &0u8.into())? > analogue::seek(PREFIX, &2u8.into()));
     assert!(
         orders
             .iter()
-            .all(|o| o.key(16, &0u8.into()).unwrap() > analogue::seek(&3u8.into()))
+            .all(|o| o.key(PREFIX, 16, &0u8.into()).unwrap() > analogue::seek(PREFIX, &3u8.into()))
     );
     for bad in [
         "0yvf/0yve/v0/16/0",
@@ -182,7 +192,7 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
         "0zg1/0zg2/v0/16/0",
         "0yve/0yvd/v0/16/0/extra",
     ] {
-        assert!(Order::from_key(&format!("{}{bad}", analogue::PREFIX)).is_err());
+        assert!(Order::from_key(PREFIX, &format!("{}{bad}", PREFIX)).is_err());
     }
     for suffix in [
         "v0/016",
@@ -192,11 +202,10 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
         "v1/16",
         "v0/18446744073709551616",
     ] {
-        assert!(Order::from_key(&format!("{}0yve/0yvd/{suffix}/0", analogue::PREFIX)).is_err());
+        assert!(Order::from_key(PREFIX, &format!("{}0yve/0yvd/{suffix}/0", PREFIX)).is_err());
     }
-    assert!(Builder::new(0u8.into()).is_err());
-    assert!(Builder::new(1u8.into())?.finish().is_err());
-    let mut builder = Builder::new(1u8.into())?;
+    assert!(begin(&1u8.into()).finish().is_err());
+    let mut builder = begin(&1u8.into());
     assert!(builder.append(&2u8.into(), &events()?[0]).is_err());
     Ok(())
 }
@@ -205,11 +214,11 @@ fn keys_seek_descending_bounds_and_coverage_detects_contained_intervals() -> Res
 fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()> {
     let originals = events()?;
     let mut variants = vec![];
-    let mut builder = Builder::new(1u8.into())?;
+    let mut builder = begin(&1u8.into());
     let mut logical = 0;
     let mut physical = 0;
     let mut expected_ends = vec![];
-    let mut expected = Basin::default();
+    let mut expected = State::default();
     for (i, original) in originals.iter().enumerate() {
         let mut changed = event::coordinate_bytes(original)?.to_vec();
         for n in 0..i {
@@ -256,13 +265,13 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
             event::entry_digest(&aligned)?
         );
     }
-    let (order, bytes, range) = builder.finish()?;
+    let (order, bytes, range) = finish(builder)?;
     let index = analogue::decode(&bytes, &order)?;
-    let mut from_originals = Builder::new(1u8.into())?;
+    let mut from_originals = begin(&1u8.into());
     for (i, event) in originals.iter().enumerate() {
         from_originals.append(&(i + 1).into(), event)?;
     }
-    let (_, same, same_range) = from_originals.finish()?;
+    let (_, same, same_range) = finish(from_originals)?;
     assert_eq!(
         bytes, same,
         "transport margins cannot change the canonical BulkOrder"
@@ -270,7 +279,7 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
     assert_eq!(range, same_range);
     assert_eq!(index.ends, expected_ends);
     assert_eq!(index.ends.len(), originals.len());
-    let mut recovered = Basin::default();
+    let mut recovered = State::default();
     for (i, variant) in variants.iter().enumerate() {
         let selected = index.range(&(i + 1).into(), &(i + 2).into())?;
         assert_eq!(
@@ -289,8 +298,8 @@ fn margins_are_trimmed_and_ends_share_logical_and_physical_spans() -> Result<()>
     assert_eq!(range.start, logical);
     assert_ne!(physical, logical);
     assert_eq!(
-        recovered.database.unwrap().image,
-        expected.database.unwrap().image
+        recovered.database.unwrap().image()?,
+        expected.database.unwrap().image()?
     );
     Ok(())
 }
@@ -300,7 +309,7 @@ fn crc32c_accumulates_exactly_the_margin_free_coordinate_run() -> Result<()> {
     let originals = events()?;
     let mut accumulated = vec![];
     let mut before = 0;
-    let mut state = Basin::default();
+    let mut state = State::default();
     for (i, original) in originals.iter().enumerate() {
         let trimmed = event::trim_margins(original)?;
         accumulated.extend_from_slice(&trimmed);

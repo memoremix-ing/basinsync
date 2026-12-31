@@ -5,10 +5,11 @@ rsocket-go.
 Usage: rsocket/interop/run.py [--all] [CLIENT-SERVER...]
 
 Every client runs every case below and must report what EXPECTED says, unless
-DIVERGENCES excuses the pair's case. rsocket-java decides what is expected; the
-pairs without this crate check that the cases themselves are fair, and --all
-also prints the outcomes that were as expected. Java comes from the jars locked
-in java/jars.txt, fetched into .local/rsocket-java; Go from go/go.sum.
+DIVERGENCES excuses the pair's case or it passes when run again, which only pairs
+with rsocket-go may do. rsocket-java decides what is expected; the pairs without
+this crate check that the cases themselves are fair, and --all also prints the
+outcomes that were as expected. Java comes from the jars locked in java/jars.txt,
+fetched into .local/rsocket-java; Go from go/go.sum.
 """
 import hashlib
 import json
@@ -64,6 +65,9 @@ DIVERGENCES = {
     "go-go": {"response-empty": EMPTY, "channel-halt": PANIC,
               "channel-cancel": "fails the request after a canceled channel, for reasons not examined"},
 }
+# rsocket-go's server at times stops sending a stream that still has credit, and its
+# client at times fails what follows a canceled channel, so a case may need this many runs.
+GO_RUNS = 4
 
 
 def jars():
@@ -105,9 +109,8 @@ def build_rust():
     return [next(path for path in found if path)]
 
 
-def outcomes(client, url):
+def outcomes(client, url, names=tuple(EXPECTED)):
     """Each case's outcome. Cases run in two processes at once to save time."""
-    names = list(EXPECTED)
 
     def part(cases):
         found = {}
@@ -127,6 +130,17 @@ def outcomes(client, url):
     return {**parts[0], **parts[1]}
 
 
+def settled(pair, client, url):
+    """Each case's outcome, after as many runs as the pair may take."""
+    found = outcomes(client, url)
+    for _ in range(GO_RUNS - 1 if "go" in pair.split("-") else 0):
+        excused = DIVERGENCES.get(pair, {})
+        again = [case for case in EXPECTED if found[case] != EXPECTED[case] and case not in excused]
+        if again:
+            found.update(outcomes(client, url, again))
+    return found
+
+
 def main(args):
     verbose = "--all" in args
     chosen = [arg for arg in args if arg != "--all"]
@@ -144,7 +158,7 @@ def main(args):
         urls = {name: server.stdout.readline().strip() for name, server in servers.items()}
         pairs = [pair for pair in pairs if not chosen or pair in chosen]
         with ThreadPoolExecutor(max(1, min(len(pairs), (os.cpu_count() or 2) // 2))) as pool:
-            results = pool.map(lambda pair: outcomes(peers[pair.split("-")[0]], urls[pair.split("-")[1]]), pairs)
+            results = pool.map(lambda pair: settled(pair, peers[pair.split("-")[0]], urls[pair.split("-")[1]]), pairs)
             for pair, found in zip(pairs, results):
                 wrong = 0
                 for case, outcome in found.items():

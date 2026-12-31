@@ -2,7 +2,7 @@
 //! Heap's Turso transactions and compare state after every step.
 //!
 //! Database steps run the server's own planning and transactions through a
-//! `Stager`, and each published event is replayed into a second `Basin`, whose
+//! `Stager`, and each published event is replayed into a second state, whose
 //! state is compared with the spec's. S3 is the driver's model: young and old
 //! objects, PromotionSigns, and the DELETEs it issued. A HEAD of a child or root
 //! without a cached ETag succeeds when the model stores that revision.
@@ -57,7 +57,7 @@ struct HeapState {
 
 struct HeapDriver {
     writer: timeline::Stager,
-    replay: timeline::Basin,
+    replay: timeline::State,
     ids: BTreeMap<&'static str, String>,
     /// Allocation revisions, numbered in order as the spec numbers them.
     revs: BTreeMap<String, i64>,
@@ -90,8 +90,8 @@ impl HeapDriver {
         let order: Vec<_> = ["d", "c", "a", "b"].iter().map(|n| &ids[n]).collect();
         assert!(order.is_sorted(), "node ids must sort as d, c, a, b");
         Self {
-            writer: timeline::Basin::default().into_stager(),
-            replay: timeline::Basin::default(),
+            writer: timeline::State::default().into_stager(),
+            replay: timeline::State::default(),
             ids,
             revs: BTreeMap::new(),
             young: BTreeSet::new(),
@@ -129,7 +129,7 @@ impl HeapDriver {
         Ok(
             match self.db().map(|db| db.latest(FLOW)).transpose()?.flatten() {
                 Some(v) => v.next(),
-                None => Viewpoint::zero(),
+                None => Viewpoint::first(),
             },
         )
     }
@@ -165,12 +165,8 @@ impl HeapDriver {
             length: 1,
             edges: children(n).iter().map(|c| self.id(c)).collect(),
         };
-        let mut request = heap::Request {
-            flow: FLOW.into(),
-            viewpoint: self.next_viewpoint()?,
-            nodes: vec![Ok(node)],
-            proofs: BTreeMap::new(),
-        };
+        let stage = heap::tests::stage(FLOW, self.next_viewpoint()?);
+        let mut request = heap::tests::held(stage, vec![node]);
         self.writer.inspect_heap(&mut request)?;
         let mut proofs = std::mem::take(&mut request.proofs);
         for (id, proof) in proofs.iter_mut() {
@@ -217,6 +213,7 @@ impl HeapDriver {
             );
         }
         let marker = event::Marker {
+            covers: "0".into(),
             context: Default::default(),
             edges: roots.iter().map(|r| self.id(r)).collect(),
             verified,
@@ -253,10 +250,11 @@ impl HeapDriver {
     }
     fn sweep(&mut self, vp: i64) -> Result {
         let mut command = Self::cleanup_command()?;
-        command.tasks.push(cleanup::Task {
+        let task = cleanup::Task {
             flow: FLOW.into(),
             viewpoint: vp.to_string(),
-        });
+        };
+        command.tasks.push(task);
         self.cleanup(command)
     }
     fn release(&mut self, p: &str) -> Result {
@@ -402,7 +400,7 @@ impl SpecState<HeapDriver> for HeapState {
                 .iter()
                 .map(|n| (driver.id(n), n.to_string()))
                 .collect();
-            for vp in 0..3u8 {
+            for vp in 1..=3u8 {
                 let viewpoint = Viewpoint::parse(&vp.to_string())?;
                 retainers.push((heap::retainer(FLOW, &viewpoint), format!("_a_{vp}")));
                 retainers.push((heap::marker_retainer(FLOW, &viewpoint), format!("_m_{vp}")));
@@ -412,6 +410,13 @@ impl SpecState<HeapDriver> for HeapState {
                     edges.insert((driver.name(&child)?, label.clone()));
                 }
             }
+            let next = driver.next_viewpoint()?;
+            let staged = !db.heap_children(&heap::retainer(FLOW, &next))?.is_empty();
+            let area = db.staging_area(FLOW)?.map(|area| area.viewpoint);
+            ensure!(
+                area == staged.then(|| next.decimal()),
+                "the staging area is for {area:?}, not {next:?}"
+            );
             let total = db.heap_counts()?["userspace_edges"];
             ensure!(
                 total == edges.len() as u64,

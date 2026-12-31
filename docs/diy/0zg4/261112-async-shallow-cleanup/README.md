@@ -36,18 +36,18 @@ CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed, id);
 CREATE TABLE sweeping_tasks (
   flow TEXT NOT NULL,
   viewpoint TEXT NOT NULL,
-  prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  prioritized DATETIME NOT NULL,
   PRIMARY KEY (flow, viewpoint)
 );
 CREATE INDEX sweeping_tasks_prioritized
   ON sweeping_tasks(prioritized, flow, viewpoint);
 ```
 
-Flow task `viewpoint` values are decimal, like `flows.viewpoint`.
+Flow task `viewpoint` values are decimal, like `flows.viewpoint`. `prioritized` is when the
+task was queued, or last left unfinished. Write it as other times are: SQL's
+`CURRENT_TIMESTAMP` has another format, which doesn't sort among them.
 Every commit transaction inserts a *sweeping task*[~][sweeping-task] alongside
 its *Viewpoint*[~][viewpoint] advancement, including intermediate commits in a batch.
-The first task has no staging edges because *reservations*[~][heap-reservation]
-require an existing *Flow*[~][flow].
 
 A separate worker reads consistent *VFS snapshots*[~][virtual-file-system] while requests continue.
 For a bounded task batch, transactionally remove the tasks and their `_a_` staging

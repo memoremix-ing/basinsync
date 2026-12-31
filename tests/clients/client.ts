@@ -5,21 +5,33 @@ export type Position = { viewpoint: bigint };
 export type Timelines = { basin: { milestone: bigint } };
 export type ApiResponse<T> = T & { timelines: Timelines };
 export type CommitResponse = ApiResponse<Position>;
-export type LatestMarker = Position & { length: number; url?: string; headers?: Record<string,string> };
+export type LatestMarker = Position & { covers: bigint; length: number; url?: string; headers?: Record<string,string> };
 export type EpilogueStatus = ApiResponse<{
   latest: LatestMarker | null;
 }>;
 export type ViewpointMismatch = ApiResponse<{ next: Position }>;
-export type ApiError = ApiResponse<{ error: string; message: string }>;
+export type ApiError = ApiResponse<{ error: string; message: string; covers?: bigint }>;
 export type Action = {url:string;headers:Record<string,string>};
 export type Edge = {auth:[height:number,version:number,token:Uint8Array]};
 export type HeapNode = Edge & {length:number;edges:Edge[];context?:Record<string,string>};
+/** A Flow, and how strong the leases of it are that something relies on, or the weakest and the strongest. */
+export type Leases = [flow:string,both:Uint8Array]|[flow:string,min:Uint8Array,max:Uint8Array];
+export const leases = (flow:string,min:Uint8Array,max=min):Leases => Buffer.compare(min,max)===0?[flow,min]:[flow,min,max];
+export type Retainer = [version:0,kind:"stage",{flow:string;viewpoint:bigint}];
+/** `roots` has indices into the retainers of its reservation. */
+export type Rooted = HeapNode & {roots:number[]};
+export type RetainerError = {code:string;message:string;next?:Position};
 export type HeapResponse = ApiResponse<{
+  retainers:Record<number,RetainerError>|null;
   errors:Record<number,{code:string;message:string}>|null;
   results:Record<number,{actions:{write:Action|null;preview:Action|null;read:Action}}>|null;
 }>;
+/** Stage nodes for a Flow's next Viewpoint. */
 export async function reserveHeap(url:string,flow:string,viewpoint:bigint,nodes:HeapNode[]):Promise<Response>{
-  return fetch(`${url}/api/v0/userspace/heap/reserve`,{method:"POST",headers:{"content-type":"application/json"},body:stringify({flow,viewpoint,nodes}),signal:AbortSignal.timeout(30_000)});
+  return reserve(url,[[0,"stage",{flow,viewpoint}]],nodes.map(node=>({roots:[0],...node})));
+}
+export async function reserve(url:string,retainers:Retainer[],nodes:Rooted[]):Promise<Response>{
+  return fetch(`${url}/api/v0/userspace/heap/reserve`,{method:"POST",headers:{"content-type":"application/json"},body:stringify({retainers,nodes}),signal:AbortSignal.timeout(30_000)});
 }
 export async function parseResponse<T>(response: Response): Promise<T> {
   return parse<T>(await response.text());
@@ -27,19 +39,19 @@ export async function parseResponse<T>(response: Response): Promise<T> {
 export const sha384 = (blob: Uint8Array): string =>
   createHash("sha384").update(blob).digest("hex");
 
-export type CommitDetails = { flow: string; viewpoint: bigint; sha384: Uint8Array; edges: Edge[]; context: Record<string,string> };
+export type CommitDetails = { flow: string; viewpoint: bigint; sha384: Uint8Array; edges: Edge[]; context: Record<string,string>; covers: bigint };
 export const sha384Bytes = (blob: Uint8Array): Uint8Array =>
   new Uint8Array(createHash("sha384").update(blob).digest());
 
-export function form(flow: string, blob: Uint8Array, viewpoint: bigint, digest = sha384Bytes(blob), edges: Edge[] = [], context: Record<string,string> = {}): FormData {
+export function form(flow: string, blob: Uint8Array, viewpoint: bigint, digest = sha384Bytes(blob), edges: Edge[] = [], context: Record<string,string> = {}, covers = 0n): FormData {
   const data = new FormData();
-  data.set("details", stringify({ flow, viewpoint, sha384: digest, edges, context } satisfies CommitDetails));
+  data.set("details", stringify({ flow, viewpoint, sha384: digest, edges, context, covers } satisfies CommitDetails));
   data.set("blob", new Blob([new Uint8Array(blob)]), "marker");
   return data;
 }
 
-export async function commit(url: string, flow: string, blob: Uint8Array, viewpoint: bigint, digest?: Uint8Array, edges: Edge[] = [], context: Record<string,string> = {}): Promise<Response> {
-  return fetch(`${url}/api/v0/epilogue`, { method: "PUT", body: form(flow, blob, viewpoint, digest, edges, context), signal: AbortSignal.timeout(30_000) });
+export async function commit(url: string, flow: string, blob: Uint8Array, viewpoint: bigint, digest?: Uint8Array, edges: Edge[] = [], context: Record<string,string> = {}, covers = 0n): Promise<Response> {
+  return fetch(`${url}/api/v0/epilogue`, { method: "PUT", body: form(flow, blob, viewpoint, digest, edges, context, covers), signal: AbortSignal.timeout(30_000) });
 }
 
 export async function epilogueStatus(url: string, flow: string): Promise<EpilogueStatus> {

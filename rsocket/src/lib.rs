@@ -4,12 +4,14 @@
 //! - [`connection`] is one endpoint's protocol state, with no I/O: it follows
 //!   `specs/rsocket.qnt`, which its tests replay against it;
 //! - [`socket`] runs a connection over any message transport with Tokio;
+//! - [`memory`] bounds what a server's connections hold;
 //! - [`websocket`] supplies that transport.
 
 pub mod connection;
 pub mod frame;
 #[cfg(kani)]
 mod kani_proofs;
+pub mod memory;
 pub mod socket;
 pub mod websocket;
 

@@ -1,3 +1,5 @@
+[basin]: <glossary/basin.md>
+[bulk-order]: <glossary/bulk-order.md>
 [metric]: <glossary/metric.md>
 [milestone]: <glossary/milestone.md>
 [tracing]: <glossary/tracing.md>
@@ -29,16 +31,16 @@ resampled from recovered state, approximately once per second.
 | `basinsync_background_pending`, `basinsync_background_oldest_age_seconds` | `space`, `queue` | Sweeping, marking, freed-node, and promotion queues |
 | `basinsync_background_sample_timestamp_seconds` | none | Freshness of the last successful queue sample |
 | `basinsync_s3_copy_total` | `status` | COPY attempts; destination verification determines promotion success |
-| `basinsync_analogue_buffer_bytes` | none | Archive buffering |
+| `basinsync_analogue_buffer_bytes` | none | Bytes on disk that the *Basin's*[~][basin] next *BulkOrder*[~][bulk-order] has so far |
 | `basinsync_last_success_timestamp_seconds` | `operation` | Last local Timeline, backup, or archive publication |
 
 Stages include `admission`, `prepare`, `publish` (operation `timeline`, once per
 Timeline PUT), and `acknowledgement`, which times each submission from admission
 to its final result.
 
-`operation` names the request or batch kind, such as `commit`, `reserve`,
+`operation` names the request or batch kind, such as `commit`, `deltaflow`, `reserve`,
 `status`, `kernel`, `promotion`, or `cleanup`; `outcome` uses the
-final-result values above.
+final-result values above. A batch of commits and deltaflows is a `commit`.
 
 Histograms expose `_bucket`, `_sum`, and `_count`. Queue wait runs from submission
 to preparation; acknowledgement latency runs from submission to the final

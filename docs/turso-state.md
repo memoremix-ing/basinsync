@@ -1,11 +1,16 @@
+[basin]: <glossary/basin.md>
+[basin-backup]: <basin-backup.md>
 [delta-event]: <glossary/delta-event.md>
+[deltaflow-protocol]: <deltaflow-protocol.md>
 [logical-frame]: <glossary/logical-frame.md>
 [message-schemas]: <message-schemas.md>
 [milestone]: <glossary/milestone.md>
 [physical-frame]: <glossary/physical-frame.md>
 [sha384]: <glossary/sha384.md>
+[timeline]: <glossary/timeline.md>
 [turso]: <glossary/turso.md>
 [turso-source]: <https://github.com/tursodatabase/turso/tree/032f5bb2c7e74107f7ef9b66d576312379000a88>
+[virtual-file-system]: <glossary/virtual-file-system.md>
 [wal]: <glossary/wal.md>
 
 # Materialized state edits
@@ -88,7 +93,28 @@ before its first transaction; readers adopt whichever image the event carries. T
 to a verified initial image and ordered history without hashing whole database
 files per transaction.
 
-All participants in one group share the same base, resulting *Milestone*[~][milestone],
-and predecessor digest. Validate every candidate before advancing the visible
+## Files
+
+Keep every database in a file, whether a server serves or recovers. Never hold
+one in memory, nor a whole image of one, however small it is.
+
+Replay an event by installing its pages in the files of the state before it, through a
+copy-on-write *VFS*[~][virtual-file-system]: its work grows with what the event changed,
+not with the database. Check the new version while the prior one can still be read, and
+go on from the prior one if the event is refused. A database that no event carries, such as
+the index of *recent events*[~][deltaflow-protocol], goes forward and back with those that do. A server that has recovered
+writes to the files it has. Branch a database, when needed, by sharing
+its unchanged pages. Stream a *backup's*[~][basin-backup] images to and from files, and
+compute their checksums on the way.
+
+Sync none of these files, whatever the engine asks. A server that starts reads only its
+*Basin's*[~][basin] backup and *Timeline*[~][timeline], never what an earlier one left in a file, so a
+crash can lose nothing that counts. Servers may share a folder for these files, each
+locking what it uses, so that one that starts can delete what a killed one left.
+
+## Groups
+
+All participants in one group share the same base, resulting
+*Milestone*[~][milestone], and predecessor digest. Validate every candidate before advancing the visible
 prefix. Local rollback restores the whole group, including writers' engine state
 and sidecars; the published *Timeline event*[~][delta-event] remains the boundary.

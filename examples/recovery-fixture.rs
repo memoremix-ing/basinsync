@@ -11,12 +11,13 @@ async fn main() -> Result<()> {
         Some("--generate") => {
             let count: usize = args.get(2).context("missing count")?.parse()?;
             let length: usize = args.get(3).context("missing blob length")?.parse()?;
-            let mut state = timeline::Basin::default().into_stager();
+            let mut state = timeline::State::default().into_stager();
             let mut output = std::io::BufWriter::new(std::io::stdout());
             for n in 0..count {
                 let blob = vec![(n % 251) as u8; length];
                 let marker = basinsync::event::Marker {
-                    viewpoint: n.to_string(),
+                    covers: "0".into(),
+                    viewpoint: (n + 1).to_string(),
                     sha384: basinsync::event::digest(&blob),
                     blob,
                     edges: Default::default(),
@@ -44,7 +45,13 @@ async fn main() -> Result<()> {
             let mut bytes = vec![];
             std::io::stdin().read_to_end(&mut bytes)?;
             let mut next: num_bigint::BigUint = args.get(2).context("missing lowest")?.parse()?;
-            let mut builder = analogue::Builder::new(next.clone())?;
+            let first = &bytes[..basinsync::envbuf::at(&bytes, 0)?.end];
+            let coordinate = basinsync::event::coordinate(first)?.unwrap_or_default();
+            let mut builder = analogue::Builder::new(analogue::End {
+                milestone: &next - 1u8,
+                coordinate,
+                crc32c: 0,
+            });
             for event in basinsync::envbuf::all(&bytes)?
                 .into_iter()
                 .filter(|event| event.format != basinsync::envbuf::MARGIN)
@@ -52,8 +59,7 @@ async fn main() -> Result<()> {
                 builder.append(&next, &bytes[event.start..event.end])?;
                 next += 1u8;
             }
-            let (_, bytes, _) = builder.finish()?;
-            std::io::stdout().write_all(&bytes)?;
+            std::io::stdout().write_all(&builder.finish()?.body.read()?)?;
         }
         Some("--recover") => {
             let credentials = Credentials::new(
@@ -85,9 +91,11 @@ async fn main() -> Result<()> {
                 .into_iter()
                 .map(|(flow, point)| (flow, point.decimal()))
                 .collect();
+            let kernel = state.kernel_database.as_ref().map(|db| db.image());
+            let kernel = kernel.transpose()?.map(|b| basinsync::event::digest(&b));
             println!(
                 "{}",
-                serde_json::json!({"kernel_sha384":state.kernel_database.as_ref().map(|db|basinsync::event::digest(&db.image)),"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"sha384":basinsync::event::digest(&database.image),"flows":flows,"stats":state.recovery_stats})
+                serde_json::json!({"kernel_sha384":kernel,"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"sha384":basinsync::event::digest(&database.image()?),"flows":flows,"stats":state.recovery_stats})
             );
         }
         _ => anyhow::bail!("expected --generate, --pack, --decode, or --recover"),

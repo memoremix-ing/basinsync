@@ -3,6 +3,7 @@ use crate::{
     lexidecimal::Viewpoint,
 };
 use anyhow::{Context, Result, ensure};
+use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
@@ -11,11 +12,13 @@ pub const NAMESPACE: &str = "sync.memoremix.com";
 pub const COMMIT_KERNEL: &str = "sts/0/databasin/commitkernel";
 pub const COMMIT_FLOW: &str = "sts/0/databasin/commitflow";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Marker {
     #[serde(default)]
     pub context: BTreeMap<String, String>,
+    /// The Flow's last Milestone that its state includes, in decimal, or zero.
+    pub covers: String,
     pub edges: std::collections::BTreeSet<String>,
     #[serde(skip)]
     pub verified: BTreeMap<String, crate::heap::Child>,
@@ -29,14 +32,13 @@ impl Marker {
     pub fn validate(&self) -> Result<Viewpoint> {
         crate::details::context_headers(&self.context)?;
         let viewpoint = Viewpoint::parse(&self.viewpoint)?;
+        let covers: BigUint = self.covers.parse()?;
+        ensure!(
+            covers.bits() <= MAX_COVERS_BITS && covers.to_string() == self.covers,
+            "invalid covered Milestone"
+        );
         for id in &self.edges {
-            crate::heap::Node {
-                context: Default::default(),
-                id: id.clone(),
-                length: 0,
-                edges: Default::default(),
-            }
-            .validate()?;
+            crate::heap::valid_node_id(id)?;
         }
         ensure!(
             self.sha384 == format!("{:x}", Sha384::digest(&self.blob)),
@@ -44,6 +46,23 @@ impl Marker {
         );
         Ok(viewpoint)
     }
+    /// Validate this as the marker to come after the one at `place`.
+    pub fn after(&self, place: &Place) -> Result<()> {
+        let viewpoint = self.validate()?;
+        ensure!(viewpoint == place.viewpoint.next(), "Viewpoint gap");
+        let covers: BigUint = self.covers.parse()?;
+        ensure!(covers >= place.covers, "covers less than the marker before");
+        Ok(())
+    }
+}
+/// A covered Milestone goes in object metadata, which has little room.
+pub const MAX_COVERS_BITS: u64 = 2048;
+
+/// Where a Flow's latest marker is, with both zero before the first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    pub viewpoint: Viewpoint,
+    pub covers: BigUint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,14 +169,15 @@ mod tests {
     fn unary_batch_and_binary_blob() {
         let blob = vec![0, 255, 0, 128];
         let marker = Marker {
+            covers: "0".into(),
             context: Default::default(),
             edges: Default::default(),
             verified: Default::default(),
-            viewpoint: "0".into(),
+            viewpoint: "1".into(),
             sha384: format!("{:x}", Sha384::digest(&blob)),
             blob: blob.clone(),
         };
-        let state = crate::timeline::Basin::default();
+        let state = crate::timeline::State::default();
         let (_, command) = state
             .prepare(BTreeMap::from([("snow-flow".into(), marker)]))
             .unwrap();
@@ -198,10 +218,17 @@ enum CommandBody {
     Flow(FlowCommand),
     Ingest(IngestTurso),
 }
+/// What a client asked for.
+#[derive(Clone, Debug)]
+pub enum Command {
+    Commit(FlowCommand),
+    Deltaflow(crate::deltaflow::Request),
+}
 pub enum Entry {
     Legacy(CommitFlow),
     Wal {
-        commands: Vec<FlowCommand>,
+        /// Each after where the event has it, in the order they were decided in.
+        commands: Vec<(usize, Command)>,
         edit: Box<crate::turso::wal::Edit>,
         kernel: Option<Box<crate::turso::wal::Edit>>,
         kernels: Vec<crate::kernel::Commit>,
@@ -269,7 +296,7 @@ fn decode_vector_entry(bytes: &[u8]) -> Result<Entry> {
             for flow in body.markers.keys() {
                 valid_flow(flow)?;
             }
-            commands.push(body);
+            commands.push((0, Command::Commit(body)));
         }
     }
     Ok(Entry::Wal {
@@ -379,6 +406,7 @@ pub struct BlobRange {
     pub offset: u64,
     pub length: u64,
     pub sha384: String,
+    pub covers: BigUint,
 }
 
 type CommandPrefix = (Vec<u8>, String, String);
@@ -420,10 +448,25 @@ impl FlowChunks {
     pub fn ranges(&self) -> &[BlobRange] {
         &self.ranges
     }
+    /// Journal a client's command, a deltaflow as it sent it, and return where.
+    pub fn append_command(&mut self, command: &Command) -> Result<usize> {
+        let start = self.bytes.len();
+        match command {
+            Command::Commit(command) => self.append_commit(command)?,
+            Command::Deltaflow(request) => {
+                self.append_tuple(crate::deltaflow::COMMAND, request.bytes())?;
+            }
+        }
+        Ok(crate::envbuf::at(&self.bytes, start)?.content_start)
+    }
     fn append(&mut self, path: &str, body: &impl Serialize) -> Result<()> {
         let species = Extension::WellKnownSymbol("species".into()).payload()?;
-        let content = flexbuffers::to_vec((species.clone(), NAMESPACE, path, body))?;
-        let end = crate::envbuf::append(&mut self.bytes, &content, crate::envbuf::FLEXBUFFERS)?;
+        let content = flexbuffers::to_vec((species, NAMESPACE, path, body))?;
+        self.append_tuple(path, &content)
+    }
+    fn append_tuple(&mut self, path: &str, content: &[u8]) -> Result<()> {
+        let species = Extension::WellKnownSymbol("species".into()).payload()?;
+        let end = crate::envbuf::append(&mut self.bytes, content, crate::envbuf::FLEXBUFFERS)?;
         self.envelopes.insert(
             crate::lexidecimal::encode(&(end - 8).into()),
             Some((species, NAMESPACE.into(), path.into())),
@@ -496,7 +539,7 @@ impl FlowChunks {
     }
 }
 
-fn tuple(content: &[u8]) -> Result<flexbuffers::VectorReader<&[u8]>> {
+pub(crate) fn tuple(content: &[u8]) -> Result<flexbuffers::VectorReader<&[u8]>> {
     let tuple = crate::flexbuffer::root(content)?.get_vector()?;
     ensure!(
         tuple.len() == 4
@@ -547,6 +590,7 @@ fn ranges_from(
             offset: u64::try_from(base.checked_add(offset).context("blob offset overflow")?)?,
             length: blob.len() as u64,
             sha384,
+            covers: marker.index("covers")?.get_str()?.parse()?,
         });
     }
     Ok(ranges)
@@ -658,10 +702,14 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
             body.graph.validate()?;
             Viewpoint::parse(&body.viewpoint)?;
             kernels.push(body);
+        } else if path == crate::deltaflow::COMMAND {
+            let request = crate::deltaflow::Request::decode(envelope.content.to_vec())?;
+            commands.push((envelope.content_start + 8, Command::Deltaflow(request)));
         } else {
             ensure!(path == COMMIT_FLOW, "unknown command envelope");
             ranges.extend(ranges_in(envelope.content, envelope.content_start + 8)?);
-            commands.push(FlowCommand::deserialize(command.index(3)?)?);
+            let commit = FlowCommand::deserialize(command.index(3)?)?;
+            commands.push((envelope.content_start + 8, Command::Commit(commit)));
         }
     }
     Ok((
@@ -734,7 +782,7 @@ mod envelope_tests {
     #[test]
     fn margin_is_skipped_without_affecting_marker_ranges_or_recovery() -> Result<()> {
         let commands = commands();
-        let mut writer = crate::turso::wal::Writer::open(&crate::turso::State::genesis()?.image)?;
+        let mut writer = crate::turso::wal::Writer::open(crate::turso::State::genesis()?)?;
         let mut chunks = FlowChunks::new(&[])?;
         chunks.append_margin(&[])?;
         let first_margin_end = chunks.bytes.len();
@@ -747,7 +795,9 @@ mod envelope_tests {
             }
         }
         let locations = chunks.ranges().to_vec();
-        let edit = writer.prepare_with_ranges(&0u8.into(), None, &commands, &locations)?;
+        let draft =
+            crate::batch::Draft::commits(commands.clone(), &crate::turso::State::genesis()?)?;
+        let edit = writer.prepare_batch(&0u8.into(), None, &draft, &locations)?;
         chunks.append_margin(&[2])?;
         chunks.append_margin(&[3])?;
         chunks.append(
@@ -819,9 +869,9 @@ mod envelope_tests {
         append_margin(&mut padded, &[1, 2, 3])?;
         assert_eq!(manifest_range(&padded)?, Some(expected_manifest));
         assert_eq!(blob_ranges(&padded)?, locations);
-        let mut recovered = crate::timeline::Basin::default();
+        let mut recovered = crate::timeline::State::default();
         recovered.apply_entry(1u8.into(), &padded)?;
-        assert_eq!(recovered.database.unwrap().image, writer.image()?);
+        assert_eq!(recovered.database.unwrap().image()?, writer.image()?);
         let mut bad = padded.clone();
         bad[first_margin_end - 1] ^= 1;
         assert!(decode_entry(&bad).is_err());
@@ -841,10 +891,11 @@ mod envelope_tests {
                     markers: BTreeMap::from([(
                         format!("{i}-snow"),
                         Marker {
+                            covers: "0".into(),
                             context: Default::default(),
                             edges: Default::default(),
                             verified: Default::default(),
-                            viewpoint: "0".into(),
+                            viewpoint: "1".into(),
                             sha384: digest(&blob),
                             blob,
                         },
@@ -858,7 +909,7 @@ mod envelope_tests {
         let commands = commands();
         let chunks = FlowChunks::new(&commands)?;
         let locations = chunks.ranges().to_vec();
-        let mut writer = crate::turso::wal::Writer::open(&crate::turso::State::genesis()?.image)?;
+        let mut writer = crate::turso::wal::Writer::open(crate::turso::State::genesis()?)?;
         let edit = writer.prepare(&0u8.into(), None, &commands)?;
         let old = encode_vector_wal(commands.clone(), edit.clone())?;
         assert!(matches!(decode_entry(&old)?, Entry::Wal { .. }));
@@ -893,15 +944,15 @@ mod envelope_tests {
             assert_eq!(&bytes[start..start + location.length as usize], original);
             assert_eq!(digest(original), location.sha384);
         }
-        let mut recovered = crate::timeline::Basin::default();
+        let mut recovered = crate::timeline::State::default();
         recovered.apply_entry(1u8.into(), &bytes)?;
-        assert_eq!(recovered.database.unwrap().image, writer.image()?);
+        assert_eq!(recovered.database.unwrap().image()?, writer.image()?);
         Ok(())
     }
     #[test]
     fn missing_manifest_wrong_prefix_and_shifted_boundaries_are_rejected() -> Result<()> {
         let commands = commands();
-        let mut writer = crate::turso::wal::Writer::open(&crate::turso::State::genesis()?.image)?;
+        let mut writer = crate::turso::wal::Writer::open(crate::turso::State::genesis()?)?;
         let edit = writer.prepare(&0u8.into(), None, &commands)?;
         let bytes = encode_wal(commands, edit)?;
         let frames = frames(&bytes)?;
@@ -935,11 +986,12 @@ mod envelope_tests {
                 1 => locations[1].length += 1,
                 _ => locations[1].sha384 = "00".repeat(48),
             }
-            let mut writer =
-                crate::turso::wal::Writer::open(&crate::turso::State::genesis()?.image)?;
-            let edit = writer.prepare_with_ranges(&0u8.into(), None, &commands, &locations)?;
+            let mut writer = crate::turso::wal::Writer::open(crate::turso::State::genesis()?)?;
+            let before = crate::turso::State::genesis()?;
+            let draft = crate::batch::Draft::commits(commands.clone(), &before)?;
+            let edit = writer.prepare_batch(&0u8.into(), None, &draft, &locations)?;
             let bytes = encode_wal(commands, edit)?;
-            let mut recovered = crate::timeline::Basin::default();
+            let mut recovered = crate::timeline::State::default();
             let error = recovered.apply_entry(1u8.into(), &bytes).err().unwrap();
             assert!(error.to_string().contains("marker location"), "{error:?}");
             assert_eq!(recovered.milestone, num_bigint::BigUint::from(0u8));

@@ -6,7 +6,7 @@
     ["compacts out of order", "VIEWPOINTS.forall(v => v < vp implies bucket.get(v).kind == \"tombstone\"),", "true,"],
     ["compacts the latest marker", "VIEWPOINTS.exists(v => v > vp and bucket.get(v).kind == \"data\"),", "true,"],
     ["writes at the requested Viewpoint", "} else if (vp != expected.get(s)) all {", "} else if (vp < expected.get(s)) all {"],
-    ["recovers at zero", "up' = up.set(s, true), expected' = expected.set(s, t),", "up' = up.set(s, true), expected' = expected.set(s, 0),", "trace"],
+    ["recovers at the start", "up' = up.set(s, true), expected' = expected.set(s, t),", "up' = up.set(s, true), expected' = expected.set(s, 1),", "trace"],
     ["advances on 409", "reply' = { server: s, status: 409, viewpoint: expected.get(s) }, write' = write,", "reply' = { server: s, status: 409, viewpoint: expected.get(s) + 1 }, write' = write,", "trace"],
     ["loser keeps running", "up' = up.set(s, false),\n    expected' = expected.set(s, 0),\n    reply'", "up' = up,\n    expected' = expected,\n    reply'", "trace"]
   ],
@@ -36,7 +36,6 @@
     ["repairs while its backup is open", "      pipeline.get(s).foldl(true, (none, p) => none and p.backup < 0),\n      missing != Set() or starts,", "      missing != Set() or (starts and pipeline.get(s).foldl(true, (none, p) => none and p.backup < 0)),", "trace"]
   ],
   "heap": [
-    ["reserves before the first commit", "viewpoint > 0,", "true,"],
     ["frees nodes that are still retained", "if (es.exists(e => e._1 == n)) rs else", "if (false) rs else"],
     ["never frees", "if (es.exists(e => e._1 == n)) rs else", "if (true) rs else"],
     ["erases unfreed nodes", "live(n), rows.get(n).freed,\n    not(holds(n)),", "live(n),\n    not(holds(n)),"],
@@ -79,5 +78,37 @@
     ["leaks a fire-and-forget stream", "outOpen: kind != \"fnf\", demand:", "outOpen: true, demand:"],
     ["never answers a PING", "{ ...quiet(end), out: [frame(\"PONG\", \"\", f.n)] }", "quiet(end)"],
     ["forgets streams still live when it closes", "    if (end.phase == \"closed\") { ...end, streams: IDS.mapBy(_ => NOTHING) } else end", "    end"]
+  ],
+  "deltaflow": [
+    ["checks Milestones without update ids", "flows.get(f) == REQUESTS.get(r).get(f).at),", "flows.get(f).milestone == REQUESTS.get(r).get(f).at.milestone),"],
+    ["decides against the published prefix", "foldl({ flows: prefix(s),", "foldl({ flows: replay(timeline, applied.get(s)),"],
+    ["publishes over an event", "if (not(isEvent(timeline, b.milestone))) all {", "if (b.milestone > 0) all {"],
+    ["answers before publication", "pipeline.get(s)[0].durable,", "true,"],
+    ["answers null feeds from a stale server", "probes(s),\n      writes(b)", "writes(b)"],
+    ["answers null feeds behind an open batch", "      writes(b) or drained(s),\n", ""],
+    ["publishes null feeds", "durable: r.appends == Set(),", "durable: false,"],
+    ["prepares a third batch", "open(s).length() < PIPELINE,\n      writes(b)", "open(s).length() <= PIPELINE,\n      writes(b)"],
+    ["catches up with batches open", "drained(s),\n    isEvent(", "isEvent("],
+    ["a conflict reports the Milestone alone", "mapBy(f => st.flows.get(f))", "mapBy(f => { ...st.flows.get(f), id: 0 })"],
+    ["counts planned BulkOrders as uploaded", "val done = uploadedBy(timeline, applied.get(s))", "val done = plannedBy(timeline, applied.get(s))"],
+    ["uploads before the plan is published", "val waiting = plannedBy(timeline, applied.get(s)).exclude(uploadedBy(timeline, applied.get(s)))\n    all {", "val waiting = open(s).foldl(plannedBy(timeline, applied.get(s)), (a, b) => a.union(b.upkeep.planned)).exclude(uploadedBy(timeline, applied.get(s)))\n    all {"],
+    ["plans while another plan is open", "      workerIdle(s),\n", ""],
+    ["plans from the last uploaded BulkOrder", "lowest: endOf(plannedBy(timeline, applied.get(s)), f)", "lowest: endOf(uploadedBy(timeline, applied.get(s)), f)"],
+    ["records BulkOrders it has not found", "      .filter(o => objects.keys().contains(o))\n", ""],
+    ["appends to the Flows that match", "REQUESTS.get(r).keys().forall(f => flows.get(f) == REQUESTS.get(r).get(f).at),", "REQUESTS.get(r).keys().exists(f => flows.get(f) == REQUESTS.get(r).get(f).at),"],
+    ["covers an event that isn't there", "    covers(r) <= flows.get(\"f1\").milestone,\n", ""],
+    ["commits a backup before its BulkOrders are recorded", "      logged(timeline, m).forall(a => done.exists(o => holds(o, a))),\n", ""],
+    ["a backup covers part of a BulkOrder", "      done.exists(o => o.flow == BASIN and o.highest == m + 1),\n", ""],
+    ["ends a BulkOrder inside a delta", " and a.milestone == o.highest - 1 and a.last))\n    all {", " and a.milestone == o.highest - 1))\n    all {"],
+    ["plans events that are not published", "      .filter(o => appended.exists(a => a.flow == o.flow and a.milestone == o.highest - 1 and a.last))\n", ""],
+    ["gives a BulkOrder its first update id", "a.milestone == cuts.get(f) - 1).fold(0", "a.milestone == endOf(plannedBy(timeline, applied.get(s)), f)).fold(0"]
+  ],
+  "orders": [
+    ["plans the Basin's BulkOrders for backups alone", "      backing == 0 and aged,\n", "      false,\n"],
+    ["counts its own bookkeeping as activity", "leader != \"\", activity > basin.planned, not(aged),", "leader != \"\", latest > basin.planned, not(aged),"],
+    ["leaves what another server planned", "    waiting,\n    journal,", "    waiting, leader == \"s1\",\n    journal,"],
+    ["nobody takes over from a leader that is gone", "leader == \"\" or failures < FAILURES,", "leader != \"\" and failures < FAILURES,"],
+    ["backs up without the Flow's BulkOrders", "flow' = { ...flow, planned: backing },", "flow' = flow,"],
+    ["a BulkOrder ends past what the backup covers", "      basin' = { ...basin, planned: backing }, flow'", "      basin' = { ...basin, planned: latest }, flow'"]
   ]
 }

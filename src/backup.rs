@@ -1,58 +1,60 @@
-//! A coalescing background consumer: replicate Flow markers before backing up a Basin.
+//! A coalescing background consumer: copy to S3 what the Basin has for Flows, then back it up.
 use crate::object_read::Retrying;
 use crate::{
-    epilogue, event,
+    archive::{self, Upkeep, Wanted},
+    epilogue, event, kernel,
     lexidecimal::Viewpoint,
-    timeline::{self, Snapshot},
+    timeline::Snapshot,
     turso,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use s3::Bucket;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::watch;
 
-/// Replicate every Flow marker through this immutable, durable snapshot.
+/// The markers that an event has for each Flow.
+fn markers(bytes: &[u8]) -> Result<BTreeMap<String, Vec<event::Marker>>> {
+    let commits: Vec<_> = match event::decode_entry(bytes)? {
+        event::Entry::Legacy(command) => vec![command.markers],
+        event::Entry::Wal { commands, .. } => {
+            let commands = commands.into_iter().map(|(_, command)| command);
+            let commits = commands.filter_map(|command| match command {
+                event::Command::Commit(commit) => Some(commit.markers),
+                event::Command::Deltaflow(_) => None,
+            });
+            commits.collect()
+        }
+    };
+    let mut flows = BTreeMap::<String, Vec<_>>::new();
+    for (flow, marker) in commits.into_iter().flatten() {
+        flows.entry(flow).or_default().push(marker);
+    }
+    Ok(flows)
+}
+/// Copy every Flow marker through this immutable, durable snapshot of the Basin, whose events
+/// since the latest backup are on disk.
 async fn replicate_flows(bucket: &Bucket, snapshot: &Snapshot) -> Result<()> {
     let previous = epilogue::latest_checkpoint(bucket).await?;
-    let mut milestone = previous
-        .as_ref()
-        .map_or_else(|| 0u8.into(), |cp| cp.milestone.clone());
+    let (mut milestone, mut coordinate) = previous.as_ref().map_or_else(
+        || (0u8.into(), 0u8.into()),
+        |cp| (cp.milestone.clone(), cp.coordinate.clone()),
+    );
     if milestone >= *snapshot.prefix.milestone() {
         return Ok(());
     }
     let conn = snapshot.view.connect()?;
     let mut parent = previous.as_ref().map(|cp| cp.digest.clone());
     while milestone < *snapshot.prefix.milestone() {
-        let next = &milestone + 1u8;
-        let response = crate::object_read::if_present(bucket)?
-            .get_retrying(timeline::key(&next)?)
-            .await?;
-        ensure!(
-            response.status_code() == 200,
-            "replication Timeline GET returned HTTP {}",
-            response.status_code()
-        );
-        let bytes = response.as_slice();
-        let commands = match event::decode_entry(bytes)? {
-            event::Entry::Legacy(command) => vec![event::FlowCommand {
-                markers: command.markers,
-            }],
-            event::Entry::Wal { commands, edit, .. } => {
-                edit.validate_version()?;
-                edit.physical
-                    .validate_binding(&milestone, parent.as_deref())?;
-                commands
-            }
-        };
-        let mut flows = std::collections::BTreeMap::<String, Vec<event::Marker>>::new();
-        for command in commands {
-            for (flow, marker) in command.markers {
-                flows.entry(flow).or_default().push(marker);
-            }
-        }
+        let (spool, start) = (snapshot.spool.clone(), coordinate.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            let (_, event) = spool.event(&start)?;
+            let end = start + event.len();
+            anyhow::Ok((markers(&event)?, event::entry_digest(&event)?, end))
+        });
+        let (markers, digest, end) = read.await??;
         let mut copies = tokio::task::JoinSet::new();
-        for (flow, markers) in flows {
+        for (flow, markers) in markers {
             let revision = turso::flow_revision(&conn, &flow)?.context("missing Flow revision")?;
             if copies.len() == 8 {
                 let copy = copies.join_next().await.context("missing Flow copy")?;
@@ -69,8 +71,9 @@ async fn replicate_flows(bucket: &Bucket, snapshot: &Snapshot) -> Result<()> {
         while let Some(copy) = copies.join_next().await {
             copy??;
         }
-        milestone = next;
-        parent = Some(event::entry_digest(bytes)?);
+        milestone += 1u8;
+        coordinate = end;
+        parent = Some(digest);
     }
     ensure!(
         parent.as_deref() == snapshot.prefix.digest(),
@@ -113,14 +116,14 @@ async fn publish_roots(
         let (command, blob) = cache.load(bucket, &index).await?;
         let cp = command.graph.checkpoint(viewpoint, &blob)?;
         let bytes = crate::envbuf::wrap(&blob)?;
-        let key = cp.viewpoint.key()?;
+        let key = cp.viewpoint.key(epilogue::BASIN_PREFIX)?;
         let result = crate::sequence::put_feed(bucket, &key, &bytes, cp.headers()?).await;
         match result {
             Ok(response) if (200..300).contains(&response.status_code()) => {}
             result => {
                 ensure!(
                     crate::sequence::present(bucket, &key).await?,
-                    "Basin graph marker not published: {result:?}"
+                    "graph marker not published: {result:?}"
                 );
                 let existing = crate::object_read::if_present(bucket)?
                     .get_retrying(&key)
@@ -128,14 +131,14 @@ async fn publish_roots(
                 ensure!(
                     existing.status_code() == 200
                         && crate::envbuf::message(existing.as_slice())? == blob,
-                    "conflicting Basin graph marker: {result:?}"
+                    "conflicting graph marker: {result:?}"
                 );
                 cp.verify_headers(&existing.headers())?;
             }
         }
         metrics::gauge!("basinsync_last_success_timestamp_seconds", "operation"=>"backup")
             .set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
-        tracing::info!(viewpoint=%cp.viewpoint.decimal(),milestone=%cp.milestone,"Basin backup graph published");
+        tracing::info!(viewpoint=%cp.viewpoint.decimal(),milestone=%cp.milestone,"backup graph published");
     }
     Ok(())
 }
@@ -147,12 +150,10 @@ pub struct Cadence {
     pub interval: Duration,
     pub bytes: BigUint,
     pub gets: BigUint,
-    /// BulkOrders a catch-up could fetch instead of single events.
-    pub coverage: crate::analogue::Coverage,
 }
 impl Cadence {
     /// Whether catching up from `previous` to `snapshot` costs enough to back up.
-    fn due(&self, previous: Option<&epilogue::Checkpoint>, snapshot: &Snapshot) -> bool {
+    fn due(&self, previous: Option<&epilogue::Checkpoint>, snapshot: &Snapshot) -> Result<bool> {
         let zero = BigUint::from(0u8);
         let (milestone, coordinate) =
             previous.map_or((&zero, &zero), |cp| (&cp.milestone, &cp.coordinate));
@@ -163,36 +164,48 @@ impl Cadence {
         } else {
             zero.clone()
         };
-        let gets = match self.coverage.lock() {
-            Ok(chain) => crate::analogue::gets_after(&chain, milestone, tail),
-            Err(_) => crate::analogue::gets_after(&[], milestone, tail),
-        };
-        bytes >= self.bytes || gets >= self.gets
+        if bytes >= self.bytes {
+            return Ok(true);
+        }
+        // It could fetch these BulkOrders in place of the events that they have.
+        let kernel = snapshot.kernel_view.as_ref();
+        let kernel = kernel.context("no kernel.turso")?.connect()?;
+        let orders = kernel::orders::after(&kernel, milestone)?.into_iter();
+        let orders = orders.filter(|planned| !planned.etag.is_empty());
+        let orders: Vec<_> = orders
+            .map(|planned| (planned.order.lowest, planned.order.highest))
+            .collect();
+        Ok(crate::analogue::gets_after(&orders, milestone, tail) >= self.gets)
     }
 }
 
-#[tracing::instrument(skip_all, name = "basin.backup")]
+#[tracing::instrument(skip_all, name = "backup")]
 async fn backup_graph(
     bucket: &Bucket,
     snapshot: &Snapshot,
     queue: &tokio::sync::mpsc::Sender<crate::kernel::Request>,
     cache: &mut crate::kernel::roots::Cache,
-    thresholds: Option<&Cadence>,
+    orders: &Upkeep,
+    cadence: Option<&Cadence>,
 ) -> Result<()> {
     // Complete roots whose Timeline command survived a crash before Epilogue publication.
     publish_roots(bucket, snapshot, cache).await?;
     let previous = epilogue::latest_checkpoint(bucket).await?;
-    if previous
-        .as_ref()
-        .is_some_and(|cp| cp.milestone >= snapshot.activity)
-    {
+    if (previous.as_ref()).is_some_and(|cp| cp.milestone >= snapshot.activity) {
         return Ok(());
     }
     // Recovery can always catch up from the Timeline; back up only once that costs enough.
-    if thresholds.is_some_and(|t| !t.due(previous.as_ref(), snapshot)) {
+    if let Some(cadence) = cadence
+        && !cadence.due(previous.as_ref(), snapshot)?
+    {
         return Ok(());
     }
-    replicate_flows(bucket, snapshot).await?; // replicate Flow markers through the pinned prefix
+    replicate_flows(bucket, snapshot).await?;
+    let wanted = Wanted {
+        flows: None,
+        basin: orders.basin(),
+    };
+    archive::archive(bucket, snapshot, queue, orders.config.target_bytes, wanted).await?;
     let views = [
         (turso::ID, snapshot.view.clone()),
         (
@@ -216,7 +229,7 @@ async fn backup_graph(
         .map(|(id, (file, sha384))| {
             Ok((
                 (*id).into(),
-                crate::kernel::Node::new(file.as_file().metadata()?.len(), sha384.clone()),
+                crate::kernel::Node::new(file.metadata()?.len(), sha384.clone()),
             ))
         })
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
@@ -229,7 +242,7 @@ async fn backup_graph(
         crate::observability::measured(
             "upload",
             "kernelspace",
-            crate::kernel::upload(bucket, node, file.path(), headers),
+            crate::kernel::upload(bucket, node, file, headers),
         )
         .await?;
     }
@@ -256,14 +269,17 @@ pub fn hold(hold: Hold) {
 }
 
 /// One active snapshot and one replaceable pending target; errors never gate client acks.
+/// `orders` is what keeps events archived meanwhile.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
-    bucket: Box<Bucket>,
+    bucket: Bucket,
     mut targets: watch::Receiver<Option<Snapshot>>,
     cadence: Cadence,
     queue: tokio::sync::mpsc::Sender<crate::kernel::Request>,
     mut shutdown: watch::Receiver<bool>,
     backup_on_shutdown: bool,
     promotion: crate::kernel::promotion::Limits,
+    mut orders: Upkeep,
 ) {
     let interval = cadence.interval;
     let driven = HOLD.get().and_then(|hold| (hold.passes)(&bucket.name()));
@@ -274,8 +290,11 @@ pub async fn run(
     if let Some(snapshot) = start
         && let Err(error) = publish_roots(&bucket, &snapshot, &mut cache).await
     {
-        tracing::warn!(%error, "Basin graph publication will retry");
+        tracing::warn!(%error, "backup graph publication will retry");
     }
+    let archiving = orders.demand.clone();
+    let mut look = tokio::time::interval(orders.period());
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if let Some(hold) = HOLD.get() {
             (hold.waiting)(&bucket.name());
@@ -291,6 +310,20 @@ pub async fn run(
                 _ = shutdown.changed() => break true,
                 _ = &mut sleep, if !interval.is_zero() && driven.is_none() => break false,
                 _ = async { if let Some(passes) = &driven { passes.notified().await } }, if driven.is_some() => break false,
+                // A test that drives the passes has nothing happen between them.
+                _ = async {
+                    tokio::select! {
+                        _ = look.tick() => {}
+                        () = archiving.bell.notified() => {}
+                    }
+                }, if driven.is_none() => {
+                    let target = targets.borrow().clone();
+                    if let Some(target) = target
+                        && let Err(error) = orders.run(&bucket, &target, &queue).await
+                    {
+                        tracing::warn!(%error, "BulkOrders will retry");
+                    }
+                }
                 changed = targets.changed() => if changed.is_err() { break true; },
             }
         };
@@ -300,18 +333,13 @@ pub async fn run(
         }
         let target = targets.borrow_and_update().clone();
         let mut failed = false;
+        // An opted-in final backup runs whatever the Timeline's length.
+        let cadence = (!closing).then_some(&cadence);
         if let Some(snapshot) = target.filter(|s| s.activity > completed) {
             match crate::observability::measured(
                 "backup",
                 "basin",
-                // An opted-in final backup runs whatever the Timeline's length.
-                backup_graph(
-                    &bucket,
-                    &snapshot,
-                    &queue,
-                    &mut cache,
-                    (!closing).then_some(&cadence),
-                ),
+                backup_graph(&bucket, &snapshot, &queue, &mut cache, &orders, cadence),
             )
             .await
             {
@@ -322,12 +350,13 @@ pub async fn run(
                         && let Err(error) = publish_roots(&bucket, &target, &mut cache).await
                     {
                         completed = 0u8.into();
-                        tracing::warn!(%error,"Basin graph publication will retry");
+                        tracing::warn!(%error,"backup graph publication will retry");
                     }
                 }
                 Err(error) => {
                     failed = true;
-                    tracing::warn!(%error, "Basin backup will retry");
+                    orders.again();
+                    tracing::warn!(%error, "backup will retry");
                 }
             }
         }

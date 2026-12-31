@@ -45,14 +45,60 @@ fn invalid(code: &'static str, message: &'static str) -> NodeError {
     NodeError { code, message }
 }
 
+pub(crate) fn invalid_root() -> NodeError {
+    invalid("invalid_root", "node names an invalid retainer")
+}
+
+/// Why a retainer is invalid.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Refusal {
+    Viewpoint { next: Position },
+}
+/// Where a Flow's next CommitMarker goes.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Position {
+    #[serde(serialize_with = "crate::json0::serialize_viewpoint")]
+    pub viewpoint: Viewpoint,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RetainerError {
+    pub code: &'static str,
+    pub message: &'static str,
+    #[serde(flatten)]
+    pub refusal: Refusal,
+}
+impl From<Refusal> for RetainerError {
+    fn from(refusal: Refusal) -> Self {
+        let (code, message) = match &refusal {
+            Refusal::Viewpoint { .. } => (
+                "viewpoint_mismatch",
+                "only the Flow's next Viewpoint can be staged",
+            ),
+        };
+        Self {
+            code,
+            message,
+            refusal,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireRequest {
+    retainers: Vec<WireRetainer>,
+    nodes: Vec<serde_json::Value>,
+}
+#[derive(Deserialize)]
+struct WireRetainer(u64, String, serde_json::Value);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireStage {
     #[serde(deserialize_with = "crate::json0::deserialize_text")]
     flow: String,
     #[serde(deserialize_with = "crate::json0::deserialize_viewpoint")]
     viewpoint: Viewpoint,
-    nodes: Vec<serde_json::Value>,
 }
 #[derive(Deserialize)]
 struct Auth(
@@ -63,6 +109,7 @@ struct Auth(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireNode {
+    roots: Vec<u64>,
     #[serde(default, deserialize_with = "crate::json0::deserialize_text_map")]
     context: BTreeMap<String, String>,
     auth: Auth,
@@ -131,19 +178,59 @@ pub struct Child {
     pub etag: String,
 }
 
+/// What is to hold the nodes that a reservation accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Retainer {
+    /// The staging area of a Flow's next Viewpoint.
+    Stage { flow: String, viewpoint: Viewpoint },
+}
+impl Retainer {
+    fn parse(wire: WireRetainer) -> Result<Self> {
+        let WireRetainer(version, kind, fields) = wire;
+        ensure!(version == 0, "only version zero is supported");
+        match kind.as_str() {
+            "stage" => {
+                let WireStage { flow, viewpoint } = serde_json::from_value(fields)?;
+                let flow = event::normalize_flow(&flow)?;
+                crate::epilogue::check_flow_key(&flow, &viewpoint)?;
+                Ok(Self::Stage { flow, viewpoint })
+            }
+            _ => anyhow::bail!("unknown kind of retainer"),
+        }
+    }
+    pub fn flow(&self) -> &str {
+        match self {
+            Self::Stage { flow, .. } => flow,
+        }
+    }
+    /// What an edge from it has as its `retainer`.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Stage { flow, viewpoint } => retainer(flow, viewpoint),
+        }
+    }
+}
+
+/// A node to reserve, and which of the request's retainers are to hold it.
+#[derive(Clone, Debug)]
+pub struct Rooted {
+    pub roots: BTreeSet<usize>,
+    pub node: Node,
+}
 pub struct Request {
-    pub flow: String,
-    pub viewpoint: Viewpoint,
-    pub nodes: Vec<Result<Node, NodeError>>,
+    pub retainers: Vec<Retainer>,
+    pub nodes: Vec<Result<Rooted, NodeError>>,
     pub proofs: BTreeMap<String, Result<Child, NodeError>>,
 }
 impl Request {
     pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Self> {
         // Never propagate deserializer errors that could quote authentication material.
-        let mut wire: WireRequest =
+        let wire: WireRequest =
             serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid heap request"))?;
-        wire.flow = event::normalize_flow(&wire.flow)?;
-        crate::epilogue::check_flow_key(&wire.flow, &wire.viewpoint)?;
+        let retainers = wire.retainers.into_iter().map(Retainer::parse);
+        let retainers = retainers
+            .collect::<Result<Vec<_>>>()
+            .map_err(|_| anyhow::anyhow!("invalid retainer"))?;
         let nodes = wire
             .nodes
             .into_iter()
@@ -151,27 +238,35 @@ impl Request {
                 let wire: WireNode = serde_json::from_value(value).map_err(|_| {
                     invalid("invalid_node", "invalid node fields or authentication")
                 })?;
+                let roots: BTreeSet<_> = (wire.roots.iter())
+                    .map(|root| usize::try_from(*root).unwrap_or(usize::MAX))
+                    .collect();
+                match roots.last() {
+                    None => return Err(invalid("no_roots", "node names no retainer")),
+                    Some(last) if *last >= retainers.len() => return Err(invalid_root()),
+                    Some(_) => {}
+                }
                 let context = canonical_context(&wire.context)
                     .map_err(|_| invalid("invalid_context", "invalid S3 context metadata"))?;
                 let (height, id) = authenticate(wire.auth, limits)?;
-                let edges = authenticate_edges(wire.edges, limits, Some(height))?;
                 if wire.length > i64::MAX as u64 {
                     return Err(invalid(
                         "invalid_length",
                         "content length exceeds the database integer range",
                     ));
                 }
-                Ok(Node {
+                let edges = authenticate_edges(wire.edges, limits, Some(height))?;
+                let node = Node {
                     context,
                     id,
                     length: wire.length,
                     edges,
-                })
+                };
+                Ok(Rooted { roots, node })
             })
             .collect();
         Ok(Self {
-            flow: wire.flow,
-            viewpoint: wire.viewpoint,
+            retainers,
             nodes,
             proofs: BTreeMap::new(),
         })
@@ -303,45 +398,37 @@ impl Node {
             canonical_context(&self.context)? == self.context,
             "noncanonical node context"
         );
-        let parts: Vec<_> = self.id.split('/').collect();
-        ensure!(
-            parts.len() == 4
-                && parts[0].starts_with("n-")
-                && parts[1] == format!("v.{}", lexidecimal::encode(&0.into())),
-            "invalid node id"
-        );
+        valid_node_id(&self.id)?;
         let height = node_height(&self.id)?;
         for edge in &self.edges {
-            Node {
-                context: Default::default(),
-                id: edge.clone(),
-                length: 0,
-                edges: BTreeSet::new(),
-            }
-            .validate()?;
+            valid_node_id(edge)?;
             ensure!(node_height(edge)? < height, "invalid edge height");
         }
-        let size = parts[2]
-            .strip_prefix("t.")
-            .ok_or_else(|| anyhow::anyhow!("missing token size"))?;
-        let size = lexidecimal::decode(size)?;
-        ensure!(
-            size >= 0.into() && format!("t.{}", lexidecimal::encode(&size)) == parts[2],
-            "invalid token size"
-        );
-        let digest = parts[3]
-            .strip_prefix("d_")
-            .ok_or_else(|| anyhow::anyhow!("missing derived subkey"))?;
-        ensure!(
-            digest.len() == 96
-                && digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid derived subkey"
-        );
-        ensure!(self.length <= i64::MAX as u64, "invalid content length");
         Ok(())
     }
+}
+
+pub fn valid_node_id(id: &str) -> Result<()> {
+    let parts: Vec<_> = id.split('/').collect();
+    let [_, version, size, digest] = parts[..] else {
+        anyhow::bail!("invalid node id");
+    };
+    node_height(id)?;
+    ensure!(
+        version == format!("v.{}", lexidecimal::encode(&0.into())),
+        "invalid node version"
+    );
+    let size = size.strip_prefix("t.").map(lexidecimal::decode);
+    let size = size.and_then(|size| u64::try_from(size.ok()?).ok());
+    ensure!(size.is_some(), "invalid token size");
+    ensure!(
+        digest.strip_prefix("d_").is_some_and(|digest| {
+            let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            digest.len() == 96 && digest.bytes().all(hex)
+        }),
+        "invalid derived subkey"
+    );
+    Ok(())
 }
 
 pub fn node_height(id: &str) -> Result<BigInt> {
@@ -377,6 +464,7 @@ pub struct Allocation {
     pub edges: BTreeSet<String>,
     pub id: String,
     pub length: u64,
+    pub retainers: BTreeSet<String>,
     pub revision: String,
 }
 impl Allocation {
@@ -388,20 +476,23 @@ impl Allocation {
             edges: self.edges.clone(),
         }
         .validate()?;
+        ensure!(!self.retainers.is_empty(), "no retainer for reserved node");
         valid_revision(&self.revision)
     }
 }
 #[derive(Clone, Debug)]
 pub struct Command {
-    pub flow: String,
-    pub viewpoint: String,
+    /// Flows whose staging areas hold some of the nodes, and their next Viewpoints.
+    pub stages: BTreeMap<String, Viewpoint>,
     pub reserved: String,
     pub nodes: Vec<Allocation>,
     pub children: BTreeMap<String, Child>,
 }
 impl Command {
-    pub fn validate(&self) -> Result<Viewpoint> {
-        event::valid_flow(&self.flow)?;
+    pub fn validate(&self) -> Result<()> {
+        for flow in self.stages.keys() {
+            event::valid_flow(flow)?;
+        }
         ensure!(!self.nodes.is_empty(), "empty heap reservation command");
         time::OffsetDateTime::parse(
             &self.reserved,
@@ -412,7 +503,7 @@ impl Command {
             node.validate()?;
             ensure!(ids.insert(&node.id), "duplicate reserved node");
         }
-        Viewpoint::parse(&self.viewpoint)
+        Ok(())
     }
 }
 
@@ -426,6 +517,7 @@ pub struct Reserved {
 }
 #[derive(Default)]
 pub struct Outcome {
+    pub retainers: BTreeMap<usize, RetainerError>,
     pub errors: BTreeMap<usize, NodeError>,
     pub results: BTreeMap<usize, Reserved>,
 }
@@ -441,6 +533,7 @@ pub struct NodeResult {
 }
 #[derive(Serialize)]
 pub struct Response {
+    pub retainers: Option<BTreeMap<usize, RetainerError>>,
     pub errors: Option<BTreeMap<usize, NodeError>>,
     pub results: Option<BTreeMap<usize, NodeResult>>,
 }
@@ -468,6 +561,7 @@ impl Outcome {
             results.insert(index, NodeResult { actions });
         }
         Ok(Response {
+            retainers: (!self.retainers.is_empty()).then_some(self.retainers),
             errors: (!self.errors.is_empty()).then_some(self.errors),
             results: (!results.is_empty()).then_some(results),
         })
@@ -478,45 +572,61 @@ impl Outcome {
 pub(crate) mod tests {
     use super::*;
     use base64::Engine;
-    pub(crate) fn seeded(flows: &[&str]) -> Result<crate::timeline::Basin> {
+    pub(crate) fn seeded(flows: &[&str]) -> Result<crate::timeline::State> {
         let markers = flows
             .iter()
-            .map(|flow| {
-                (
-                    flow.to_string(),
-                    event::Marker {
-                        viewpoint: "0".into(),
-                        blob: vec![],
-                        sha384: event::digest(&[]),
-                        context: Default::default(),
-                        edges: Default::default(),
-                        verified: Default::default(),
-                    },
-                )
-            })
+            .map(|flow| (flow.to_string(), marker("1")))
             .collect();
         // These WAL tests replay the UserSpace database in isolation.
         let commands = vec![event::FlowCommand { markers }];
-        let mut writer = crate::turso::wal::Writer::open(&crate::turso::State::genesis()?.image)?;
+        let mut writer = crate::turso::wal::Writer::open(crate::turso::State::genesis()?)?;
         let edit = writer.prepare(&0u8.into(), None, &commands)?;
-        let mut replay = crate::timeline::Basin::default();
+        let mut replay = crate::timeline::State::default();
         replay.apply_entry(1u8.into(), &event::encode_wal(commands, edit)?)?;
         Ok(replay)
+    }
+    fn marker(viewpoint: &str) -> event::Marker {
+        event::Marker {
+            covers: "0".into(),
+            viewpoint: viewpoint.into(),
+            blob: vec![],
+            sha384: event::digest(&[]),
+            context: Default::default(),
+            edges: Default::default(),
+            verified: Default::default(),
+        }
+    }
+    pub(crate) fn stage(flow: &str, viewpoint: Viewpoint) -> Retainer {
+        let flow = flow.into();
+        Retainer::Stage { flow, viewpoint }
+    }
+    /// Nodes that one retainer is to hold.
+    pub(crate) fn held(retainer: Retainer, nodes: Vec<Node>) -> Request {
+        let roots = BTreeSet::from([0]);
+        let nodes = nodes.into_iter().map(|node| Rooted {
+            roots: roots.clone(),
+            node,
+        });
+        Request {
+            retainers: vec![retainer],
+            nodes: nodes.map(Ok).collect(),
+            proofs: BTreeMap::new(),
+        }
     }
     pub(crate) fn request(flow: &str, token: &[u8], length: u64) -> Request {
         let token = format!(
             "0*{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
         );
-        Request::parse(serde_json::json!({"flow":flow,"viewpoint":"0x0","nodes":[{"auth":[0,0,token],"length":length,"edges":[]}]}).to_string().as_bytes(),&Limits::default()).unwrap()
+        Request::parse(serde_json::json!({"retainers":[[0,"stage",{"flow":flow,"viewpoint":"0x1"}]],"nodes":[{"roots":[0],"auth":[0,0,token],"length":length,"edges":[]}]}).to_string().as_bytes(),&Limits::default()).unwrap()
     }
     #[test]
     fn ordered_node_ids_and_per_node_validation() {
         let child = node_id(0, 0, b"child");
         let parent = node_id(1, 0, b"parent");
         assert!(parent < child);
-        assert!(retainer("snow-flow", &Viewpoint::zero()) < child);
-        assert!(marker_retainer("snow-flow", &Viewpoint::zero()) < child);
+        assert!(retainer("snow-flow", &Viewpoint::first()) < child);
+        assert!(marker_retainer("snow-flow", &Viewpoint::first()) < child);
         Node {
             context: Default::default(),
             id: child,
@@ -533,7 +643,7 @@ pub(crate) mod tests {
                 .code,
             "token_limit"
         );
-        let request=Request::parse(br#"{"flow":"f","viewpoint":"0x0","nodes":[{"auth":[1,0,"0*"],"length":0,"edges":[]},{"auth":[0,1,"0*"],"length":0,"edges":[]},{"auth":[0,0,"0*"],"length":0,"edges":["edge"]},{"auth":[0,0,"secret-not-json0"],"length":0,"edges":[]}]}"#,&Limits::default()).unwrap();
+        let request=Request::parse(br#"{"retainers":[[0,"stage",{"flow":"f","viewpoint":"0x1"}]],"nodes":[{"roots":[0],"auth":[1,0,"0*"],"length":0,"edges":[]},{"roots":[0],"auth":[0,1,"0*"],"length":0,"edges":[]},{"roots":[0],"auth":[0,0,"0*"],"length":0,"edges":["edge"]},{"roots":[0],"auth":[0,0,"secret-not-json0"],"length":0,"edges":[]}]}"#,&Limits::default()).unwrap();
         assert_eq!(
             request
                 .nodes
@@ -545,20 +655,25 @@ pub(crate) mod tests {
         );
     }
 
+    /// The UserSpace database that `state` has, in a file of its own.
+    fn copy(state: &crate::timeline::State) -> Result<crate::turso::State> {
+        crate::turso::State::from_image(&state.database.as_ref().unwrap().image()?)
+    }
+
     #[test]
     fn heap_frames_reconstruct_without_tokens_and_reject_false_commands() -> Result<()> {
         let secret = b"heap-test-secret-only-the-client-knows-92741";
-        let missing = request("missing", secret, 128);
+        let mut missing = request("missing", secret, 128);
+        missing.retainers = vec![stage("missing", Viewpoint::first().next())];
         let mut request = request("f", secret, 128);
         let mut recovered = seeded(&["f"])?;
-        let mut writer =
-            crate::turso::wal::Writer::open(&recovered.database.as_ref().unwrap().image)?;
-        assert!(
-            writer
-                .prepare_heap(&recovered.milestone, recovered.head.as_deref(), &missing)
-                .is_err()
-        );
-        request.viewpoint = Viewpoint::zero().next();
+        let mut writer = crate::turso::wal::Writer::resume(copy(&recovered)?)?;
+        let (captured, outcome) =
+            writer.prepare_heap(&recovered.milestone, recovered.head.as_deref(), &missing)?;
+        assert!(captured.is_none());
+        assert_eq!(outcome.retainers[&0].code, "viewpoint_mismatch");
+        assert_eq!(outcome.errors[&0].code, "invalid_root");
+        request.retainers = vec![stage("f", Viewpoint::first().next())];
         let (captured, outcome) =
             writer.prepare_heap(&recovered.milestone, recovered.head.as_deref(), &request)?;
         assert_eq!(outcome.results.len(), 1);
@@ -569,18 +684,16 @@ pub(crate) mod tests {
         assert_eq!(crate::event::envelope(&bytes)?.end, bytes.len());
         assert!(event::blob_ranges(&bytes)?.is_empty());
         assert!(!bytes.windows(secret.len()).any(|w| w == secret));
-        let before =
-            crate::turso::State::from_image(recovered.database.as_ref().unwrap().image.clone())?;
+        let before = copy(&recovered)?;
         recovered.apply_entry(2u8.into(), &bytes)?;
         let state = recovered.database.as_ref().unwrap();
-        assert!(!state.image.windows(secret.len()).any(|w| w == secret));
-        assert_eq!(recovered.latest("f")?, Some(Viewpoint::zero()));
+        assert!(!state.image()?.windows(secret.len()).any(|w| w == secret));
+        assert_eq!(recovered.latest("f")?, Some(Viewpoint::first()));
         let event::Entry::Wal { edit, .. } = event::decode_entry(&bytes)? else {
             unreachable!()
         };
-        let base = &before.image;
-        let logical = crate::turso::State::ingest_logical(base, &edit.logical)?;
-        assert_eq!(logical.image, state.image);
+        let logical = crate::turso::State::ingest_logical(&before, &edit.logical)?;
+        assert_eq!(logical.image()?, state.image()?);
         state.verify_heap(&before, &command)?;
         for fault in 0..4 {
             let mut command = command.clone();
@@ -592,9 +705,139 @@ pub(crate) mod tests {
                         .context
                         .insert("changed".into(), "metadata".into());
                 }
-                _ => command.viewpoint = "0".into(),
+                _ => {
+                    command.stages.insert("f".into(), Viewpoint::first());
+                }
             }
             assert!(state.verify_heap(&before, &command).is_err());
+        }
+        Ok(())
+    }
+
+    /// A Flow that a reservation creates has no CommitMarker until its first commit, which
+    /// keeps its revision and queues the sweep of what was staged.
+    #[test]
+    fn a_reservation_creates_its_flow() -> Result<()> {
+        let mut stager = crate::timeline::State::default().into_stager();
+        let mut replay = crate::timeline::State::default();
+        let mut refused = request("f", b"node", 1);
+        refused.retainers = vec![stage("f", Viewpoint::first().next())];
+        assert!(stager.prepare_heap(&refused)?.0.is_none());
+        refused.retainers = vec![stage("f", Viewpoint::first())];
+        refused.nodes = vec![Err(NodeError {
+            code: "invalid_node",
+            message: "",
+        })];
+        assert!(stager.prepare_heap(&refused)?.0.is_none());
+
+        let (prepared, _) = stager.prepare_heap(&request("f", b"node", 1))?;
+        replay.apply_entry(1u8.into(), prepared.unwrap().bytes())?;
+        let staged = copy(&replay)?;
+        let revision = staged.flow_revision("f")?;
+        assert!(revision.is_some());
+        assert_eq!((staged.latest("f")?, replay.latest("f")?), (None, None));
+        assert_eq!(stager.expected("f")?, Viewpoint::first());
+
+        let markers = [("f".into(), marker("1"))].into();
+        let commit = stager.prepare(vec![event::FlowCommand { markers }])?;
+        replay.apply_entry(2u8.into(), commit.bytes())?;
+        let committed = copy(&replay)?;
+        assert_eq!(committed.latest("f")?, Some(Viewpoint::first()));
+        assert_eq!(committed.flow_revision("f")?, revision);
+        assert!(committed.sweeping_task(&crate::cleanup::Task {
+            flow: "f".into(),
+            viewpoint: Viewpoint::first().decimal(),
+        })?);
+        Ok(())
+    }
+
+    /// Each accepted node is held by all that it names. A retainer is judged by what is
+    /// published, whatever else the request asks for, and refuses the nodes that name it.
+    #[test]
+    fn nodes_are_held_by_every_retainer_they_name() -> Result<()> {
+        use serde_json::json;
+        let parse = |retainers: serde_json::Value, roots: &[serde_json::Value]| {
+            let nodes = roots.iter().enumerate().map(|(n, roots)| {
+                let token =
+                    crate::json0::encode_scalar(&crate::json0::Scalar::Bytes(vec![n as u8]));
+                json!({ "roots": roots, "auth": [0, 0, token.unwrap()], "length": 1, "edges": [] })
+            });
+            let nodes: Vec<_> = nodes.collect();
+            let body = json!({ "retainers": retainers, "nodes": nodes }).to_string();
+            Request::parse(body.as_bytes(), &Limits::default())
+        };
+        let mut stager = seeded(&["f", "g"])?.into_stager();
+        let retainers = json!([
+            [0, "stage", { "flow": "F", "viewpoint": "0x2" }],
+            [0, "stage", { "flow": "g", "viewpoint": "0x2" }],
+            [0, "stage", { "flow": "new", "viewpoint": "0x1" }],
+            [0, "stage", { "flow": "f", "viewpoint": "0x1" }],
+        ]);
+        let roots = [
+            json!([0, 1, 1]),
+            json!([1]),
+            json!([0, 3]),
+            json!([]),
+            json!([4]),
+            json!([2]),
+        ];
+        let (prepared, outcome) = stager.prepare_heap(&parse(retainers.clone(), &roots)?)?;
+        let codes = |outcome: &Outcome| {
+            let retainers = outcome.retainers.iter().map(|(at, e)| (*at, e.code));
+            let errors = outcome.errors.iter().map(|(at, e)| (*at, e.code));
+            (retainers.collect::<Vec<_>>(), errors.collect::<Vec<_>>())
+        };
+        let expected = (
+            vec![(3, "viewpoint_mismatch")],
+            vec![(2, "invalid_root"), (3, "no_roots"), (4, "invalid_root")],
+        );
+        assert_eq!(codes(&outcome), expected);
+        let next = serde_json::to_value(&outcome.retainers[&3])?;
+        assert_eq!(next["next"], json!({ "viewpoint": "0x2" }));
+        assert!(prepared.is_some());
+        // Another retainer alone adds an edge.
+        let repeat = parse(retainers, &[json!([0, 1]), json!([1, 2])])?;
+        let (prepared, outcome) = stager.prepare_heap(&repeat)?;
+        assert_eq!(codes(&outcome).0, [(3, "viewpoint_mismatch")]);
+        assert!(outcome.errors.is_empty() && prepared.is_some());
+        assert!(stager.prepare_heap(&repeat)?.0.is_none());
+        let snapshot = prepared.unwrap().snapshot().unwrap();
+        let state = crate::turso::State::at(snapshot.view.clone())?;
+        let second = |flow| retainer(flow, &Viewpoint::first().next());
+        let new = retainer("new", &Viewpoint::first());
+        let held = [vec![second("f"), second("g")], vec![second("g"), new]];
+        for (rooted, held) in repeat.nodes.iter().zip(&held) {
+            let id = &rooted.as_ref().unwrap().node.id;
+            for retainer in held {
+                assert!(state.heap_edge(id, retainer)?, "{retainer}");
+            }
+        }
+        let edges = held.iter().flatten().count() as u64;
+        assert_eq!(state.heap_counts()?["userspace_edges"], edges + 1);
+
+        // So is one that the request names twice, by all that either names.
+        let stages = ["h", "i"].map(|f| json!([0, "stage", { "flow": f, "viewpoint": "0x1" }]));
+        let mut twice = parse(json!(stages), &[json!([0])])?;
+        let mut again = twice.nodes[0].as_ref().unwrap().clone();
+        again.roots = [1].into();
+        twice.nodes.push(Ok(again));
+        let snapshot = stager.prepare_heap(&twice)?.0.unwrap().snapshot().unwrap();
+        let state = crate::turso::State::at(snapshot.view.clone())?;
+        let id = &twice.nodes[0].as_ref().unwrap().node.id;
+        for flow in ["h", "i"] {
+            assert!(
+                state.heap_edge(id, &retainer(flow, &Viewpoint::first()))?,
+                "{flow}"
+            );
+        }
+
+        for malformed in [
+            json!([1, "stage", { "flow": "f", "viewpoint": "0x2" }]),
+            json!([0, "keep", { "flow": "f", "viewpoint": "0x2" }]),
+            json!([0, "stage", { "flow": "f", "viewpoint": 2 }]),
+            json!([0, "stage", { "flow": "", "viewpoint": "0x2" }]),
+        ] {
+            assert!(parse(json!([malformed]), &[]).is_err(), "{malformed}");
         }
         Ok(())
     }
@@ -602,8 +845,7 @@ pub(crate) mod tests {
     #[test]
     fn repeated_heap_histories_have_identical_logical_and_physical_images() -> Result<()> {
         let mut recovered = seeded(&["f-0", "f-1", "f-2", "f-3"])?;
-        let mut image = recovered.database.as_ref().unwrap().image.clone();
-        let mut writer = crate::turso::wal::Writer::open(&image)?;
+        let mut writer = crate::turso::wal::Writer::resume(copy(&recovered)?)?;
         let mut parent = recovered.head.clone();
         for step in 0..40u32 {
             let n = step % 11;
@@ -616,37 +858,32 @@ pub(crate) mod tests {
                 edges: BTreeSet::new(),
                 length: n as u64,
             };
-            let request = Request {
-                flow: format!("f-{}", step % 4),
-                viewpoint: Viewpoint::zero().next(),
-                nodes: vec![Ok(node.clone()), Ok(node)],
-                proofs: BTreeMap::new(),
-            };
+            let flow = format!("f-{}", step % 4);
+            let stage = stage(&flow, Viewpoint::first().next());
+            let request = held(stage, vec![node.clone(), node]);
             let base = num_bigint::BigUint::from(step + 1);
             let (captured, outcome) = writer.prepare_heap(&base, parent.as_deref(), &request)?;
             assert!(outcome.errors.is_empty());
             assert_eq!(outcome.results.len(), 2);
             let (command, edit) = captured.unwrap();
-            let physical = edit.physical.ingest(&image, &base, parent.as_deref())?;
-            let logical = crate::turso::State::ingest_logical(&image, &edit.logical)?;
-            assert_eq!(logical.image, physical, "heap history step {step}");
+            let before = copy(&recovered)?;
+            let logical = crate::turso::State::ingest_logical(&before, &edit.logical)?;
             let bytes = event::encode_wal(vec![], edit)?;
             recovered.apply_entry((step + 2).into(), &bytes)?;
-            let before = crate::turso::State::from_image(image.clone())?;
-            recovered
-                .database
-                .as_ref()
-                .unwrap()
-                .verify_heap(&before, &command)?;
-            assert_eq!(recovered.database.as_ref().unwrap().image, physical);
+            let state = recovered.database.as_ref().unwrap();
+            state.verify_heap(&before, &command)?;
+            assert!(
+                logical.image()? == state.image()?,
+                "heap history step {step}"
+            );
             parent = Some(event::entry_digest(&bytes)?);
-            image = physical;
         }
         Ok(())
     }
     #[test]
     fn authenticated_edges_enforce_height_degree_and_child_limits() {
-        use base64::Engine;
+        use serde_json::{Value, json};
+        let edge = |auth: Value| json!({ "auth": auth });
         let auth = |h: u64, token: &[u8]| {
             serde_json::json!([
                 h,
@@ -658,30 +895,28 @@ pub(crate) mod tests {
             ])
         };
         let parse = |edges: serde_json::Value| {
-            Request::parse(serde_json::json!({"flow":"f","viewpoint":"0x0","nodes":[{"auth":auth(2,b"parent"),"length":1,"edges":edges}]}).to_string().as_bytes(),&Limits {max_degree:2,..Limits::default()}).unwrap()
+            Request::parse(serde_json::json!({"retainers":[[0,"stage",{"flow":"f","viewpoint":"0x1"}]],"nodes":[{"roots":[0],"auth":auth(2,b"parent"),"length":1,"edges":edges}]}).to_string().as_bytes(),&Limits {max_degree:2,..Limits::default()}).unwrap()
         };
-        let edges =
-            serde_json::json!([{"auth":auth(0,b"a")},{"auth":auth(1,b"b")},{"auth":auth(0,b"a")}]);
-        assert_eq!(parse(edges).nodes[0].as_ref().unwrap().edges.len(), 2);
+        let edges = serde_json::json!([
+            edge(auth(0, b"a")),
+            edge(auth(1, b"b")),
+            edge(auth(0, b"a"))
+        ]);
+        assert_eq!(parse(edges).nodes[0].as_ref().unwrap().node.edges.len(), 2);
         for (edges, code) in [
             (
-                serde_json::json!([{"auth":auth(0,b"a")},{"auth":auth(0,b"b")},{"auth":auth(0,b"c")}]),
+                json!([
+                    edge(auth(0, b"a")),
+                    edge(auth(0, b"b")),
+                    edge(auth(0, b"c"))
+                ]),
                 "degree_limit",
             ),
-            (serde_json::json!([{"auth":auth(2,b"a")}]), "invalid_height"),
-            (serde_json::json!([{"auth":auth(3,b"a")}]), "invalid_height"),
-            (
-                serde_json::json!([{"auth":auth(0,&[42;65])}]),
-                "token_limit",
-            ),
-            (
-                serde_json::json!([{"auth":[0,1,"0*"]}]),
-                "unsupported_version",
-            ),
-            (
-                serde_json::json!([{"auth":[0,0,"bad-secret"]}]),
-                "invalid_node",
-            ),
+            (json!([edge(auth(2, b"a"))]), "invalid_height"),
+            (json!([edge(auth(3, b"a"))]), "invalid_height"),
+            (json!([edge(auth(0, &[42; 65]))]), "token_limit"),
+            (json!([edge(json!([0, 1, "0*"]))]), "unsupported_version"),
+            (json!([edge(json!([0, 0, "bad-secret"]))]), "invalid_node"),
         ] {
             assert_eq!(parse(edges).nodes[0].as_ref().unwrap_err().code, code);
         }

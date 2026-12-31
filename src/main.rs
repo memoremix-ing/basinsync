@@ -9,12 +9,13 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
+    serve::ListenerExt,
 };
 use basinsync::{
     cleanup,
     details::CommitDetails,
     event::{self, Marker},
-    heap,
+    heap::{self, Position},
     lexidecimal::Viewpoint,
     observability as obs, timeline,
 };
@@ -28,7 +29,10 @@ use tracing::Instrument;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const PIPELINE_BATCHES: usize = 2;
 
+#[cfg(test)]
+mod fake_s3;
 mod server_pipeline;
+mod server_rsocket;
 
 struct App {
     queue: mpsc::Sender<Message>,
@@ -38,6 +42,7 @@ struct App {
     heap_limits: heap::Limits,
     heap_heads: Arc<Semaphore>,
     metrics: metrics_exporter_prometheus::PrometheusHandle,
+    rsocket: Arc<server_rsocket::Listener>,
 }
 
 type Shared = Arc<App>;
@@ -54,11 +59,31 @@ struct ApiError {
 enum Failure {
     Error(StatusCode, ApiError),
     Mismatch(ViewpointMismatch),
+    Covers(CoversTooLow),
+    Beyond(MilestoneTooHigh),
 }
 
 #[derive(Clone, Serialize)]
 struct ViewpointMismatch {
     next: Position,
+}
+
+/// Refuses a marker that covers less than the one before, which covers this much.
+#[derive(Clone, Serialize)]
+struct CoversTooLow {
+    #[serde(flatten)]
+    error: ApiError,
+    #[serde(serialize_with = "basinsync::json0::serialize_biguint")]
+    covers: num_bigint::BigUint,
+}
+
+/// Refuses a Milestone that is past what there is, which ends at this one.
+#[derive(Clone, Serialize)]
+struct MilestoneTooHigh {
+    #[serde(flatten)]
+    error: ApiError,
+    #[serde(serialize_with = "basinsync::json0::serialize_biguint")]
+    latest: num_bigint::BigUint,
 }
 
 impl Failure {
@@ -75,6 +100,12 @@ impl Failure {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
     }
 }
+/// An event could not be prepared.
+fn unprepared(error: &anyhow::Error) -> Failure {
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    Failure::new(status, "transaction_failed", format!("{error:#}"))
+}
+
 #[derive(Clone, Serialize)]
 struct TimelinePosition {
     #[serde(serialize_with = "basinsync::json0::serialize_biguint")]
@@ -121,6 +152,14 @@ impl IntoResponse for ApiFailure {
             Failure::Mismatch(body) => {
                 (StatusCode::CONFLICT, Json(ApiResponse { body, timelines })).into_response()
             }
+            Failure::Covers(body) => {
+                let status = StatusCode::UNPROCESSABLE_ENTITY;
+                (status, Json(ApiResponse { body, timelines })).into_response()
+            }
+            Failure::Beyond(body) => {
+                let status = StatusCode::UNPROCESSABLE_ENTITY;
+                (status, Json(ApiResponse { body, timelines })).into_response()
+            }
         }
     }
 }
@@ -151,6 +190,7 @@ impl App {
 
 struct Commit {
     proofs: heap::Proofs,
+    covers: num_bigint::BigUint,
     flow: String,
     marker: Marker,
     viewpoint: Viewpoint,
@@ -179,6 +219,7 @@ impl Commit {
         }
         let CommitDetails {
             context,
+            covers,
             flow,
             viewpoint,
             sha384,
@@ -203,9 +244,11 @@ impl Commit {
         }
         Ok(Self {
             proofs: Default::default(),
+            covers: covers.clone(),
             flow,
             marker: Marker {
                 context,
+                covers: covers.to_string(),
                 edges,
                 verified: Default::default(),
                 viewpoint: viewpoint.decimal(),
@@ -217,21 +260,17 @@ impl Commit {
     }
 }
 
-#[derive(Clone, Serialize)]
-struct Position {
-    #[serde(serialize_with = "basinsync::json0::serialize_viewpoint")]
-    viewpoint: Viewpoint,
-}
-
 #[derive(Serialize)]
 struct EpilogueStatus {
-    latest: Option<LatestMarker>,
+    latest: Option<ShownMarker>,
 }
 
 #[derive(Serialize)]
-struct LatestMarker {
+struct ShownMarker {
     #[serde(serialize_with = "basinsync::json0::serialize_viewpoint")]
     viewpoint: Viewpoint,
+    #[serde(serialize_with = "basinsync::json0::serialize_biguint")]
+    covers: num_bigint::BigUint,
     length: u64,
     #[serde(flatten)]
     access: Option<basinsync::range_get::Access>,
@@ -288,7 +327,7 @@ fn stopped() -> Failure {
     Failure::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "stopped",
-        "commit worker is stopping; outcome may be unknown",
+        "publication stopped; the outcome may be unknown",
     )
 }
 struct QueuedCommit {
@@ -312,6 +351,7 @@ impl QueuedCommit {
     }
 }
 enum Message {
+    Deltaflow(server_rsocket::Queued),
     BackupBarrier(oneshot::Sender<Result<()>>),
     Kernel(basinsync::kernel::Request),
     InspectCommit {
@@ -349,6 +389,7 @@ impl Message {
                     .reply
                     .send(Err(anyhow::anyhow!("publication stopped")));
             }
+            Self::Deltaflow(queued) => queued.reject(prefix),
             Self::Commit(c) => {
                 c.trace
                     .finish("failed", prefix.milestone(), !c.reply.is_closed());
@@ -377,18 +418,25 @@ impl Message {
         }
     }
 }
+/// The Basin's pipeline, backups, and archive.
 struct Worker {
     maintenance: mpsc::Sender<Message>,
-    cleanup: server_pipeline::CleanupConfig,
     bucket: Box<Bucket>,
-    state: timeline::Basin,
+    state: timeline::State,
+    settings: Settings,
+}
+
+/// What the Basin works with.
+#[derive(Clone)]
+struct Settings {
+    cleanup: server_pipeline::CleanupConfig,
     batch_max: usize,
     batch_wait: Duration,
     backup_interval: Duration,
     backup_on_shutdown: bool,
     backup_bytes: num_bigint::BigUint,
     backup_gets: num_bigint::BigUint,
-    analogue: basinsync::analogue::Config,
+    archive: basinsync::analogue::Config,
     status_probe_max_age: Duration,
 }
 
@@ -405,7 +453,7 @@ async fn epilogue_status(
         let Query(query) =
             query.map_err(|error| Failure::new(error.status(), "invalid_query", error))?;
         let flow = event::normalize_flow(&query.flow).map_err(Failure::bad)?;
-        basinsync::epilogue::check_flow_key(&flow, &Viewpoint::zero()).map_err(Failure::bad)?;
+        basinsync::epilogue::check_flow_key(&flow, &Viewpoint::first()).map_err(Failure::bad)?;
         tracing::Span::current().record("flow", &flow);
         let (reply, result) = oneshot::channel();
         app.queue
@@ -440,7 +488,7 @@ async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -
             .nodes
             .iter()
             .filter_map(|n| n.as_ref().ok())
-            .any(|n| !n.edges.is_empty())
+            .any(|n| !n.node.edges.is_empty())
         {
             let (reply, inspected) = oneshot::channel();
             app.queue
@@ -455,9 +503,12 @@ async fn heap_reserve(State(app): State<Shared>, body: axum::extract::Request) -
                 .verify_children(&app.bucket, app.heap_heads.clone())
                 .await;
         }
-        tracing::Span::current()
-            .record("flow", &request.flow)
-            .record("viewpoint", request.viewpoint.decimal());
+        // The first of its retainers stands for them all.
+        if let Some(retainer) = request.retainers.first() {
+            tracing::Span::current().record("flow", retainer.flow());
+            let heap::Retainer::Stage { viewpoint, .. } = retainer;
+            tracing::Span::current().record("viewpoint", viewpoint.decimal());
+        }
         let (reply, result) = oneshot::channel();
         app.queue
             .send(Message::Reserve(QueuedReservation {
@@ -509,9 +560,154 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+/// The most requests to publish at once, and how long to wait for them.
+fn batching() -> Result<(usize, Duration)> {
+    let batch_max = env::var("BASINSYNC_BATCH_MAX")
+        .unwrap_or_else(|_| "256".into())
+        .parse()?;
+    let batch_wait: u64 = env::var("BASINSYNC_BATCH_WAIT_MS")
+        .unwrap_or_else(|_| "2".into())
+        .parse()?;
+    anyhow::ensure!(
+        (1..=256).contains(&batch_max) && batch_wait <= 1000,
+        "invalid batch limits"
+    );
+    Ok((batch_max, Duration::from_millis(batch_wait)))
+}
+
+/// The HTTP API, and what the server says of itself.
+fn router(app: Shared) -> Router {
+    let api = Router::new()
+        .route("/epilogue", put(commit))
+        .route("/epilogue/status", get(epilogue_status))
+        .route("/userspace/heap/reserve", post(heap_reserve))
+        .route(server_rsocket::PATH, get(server_rsocket::upgrade))
+        .fallback(|State(app): State<Shared>| async move {
+            app.failure(Failure::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "route not found",
+            ))
+        })
+        .method_not_allowed_fallback(|State(app): State<Shared>| async move {
+            app.failure(Failure::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "method not allowed",
+            ))
+        });
+    Router::new()
+        .nest("/api/v0", api)
+        .route(
+            "/metrics",
+            get(|State(app): State<Shared>| async move {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )],
+                    app.metrics.render(),
+                )
+            }),
+        )
+        .layer(axum::middleware::from_fn(obs::http))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(app)
+}
+
+/// What a server runs, once its environment is read.
+struct Plan {
+    recovery: basinsync::recovery::Config,
+    heap_limits: heap::Limits,
+    settings: Settings,
+    /// Those whose pages may open WebSockets.
+    origins: Arc<[String]>,
+    metrics: metrics_exporter_prometheus::PrometheusHandle,
+}
+
+struct Running {
+    app: Shared,
+    router: Router,
+    basin: tokio::task::JoinHandle<Result<()>>,
+    basin_stop: watch::Sender<bool>,
+    /// Says that the Basin failed.
+    failure: watch::Receiver<bool>,
+}
+
+impl Running {
+    async fn failed(&self) {
+        let _ = self.failure.clone().wait_for(|failed| *failed).await;
+    }
+    /// Take no more requests, and finish those taken.
+    async fn drain(self) -> Result<()> {
+        self.app.admission.close();
+        self.app.rsocket.drain().await;
+        self.basin_stop.send_replace(true);
+        self.basin.await.context("Basin supervisor panicked")?
+    }
+}
+
+/// Recover the Basin, and take requests.
+async fn start(bucket: Box<Bucket>, plan: Plan) -> Result<Running> {
+    let state = obs::measured(
+        "recovery",
+        "basin",
+        timeline::recover_with(&bucket, plan.recovery),
+    )
+    .await
+    .context("recover Basin Timeline")?;
+    let next = &state.milestone + 1u8;
+    timeline::key(&next)?;
+    tracing::info!(next_milestone = %next, "Basin recovered");
+    let capacity = (plan.settings.batch_max * PIPELINE_BATCHES).max(32);
+    let (queue, receiver) = mpsc::channel(capacity);
+    let (publishing, published) = watch::channel(state.prefix());
+    let app = Arc::new(App {
+        rsocket: Arc::new(server_rsocket::Listener::new(
+            queue.clone(),
+            published.clone(),
+            plan.origins,
+            capacity,
+        )),
+        queue: queue.clone(),
+        admission: Arc::new(Semaphore::new(capacity)),
+        published,
+        bucket: bucket.clone(),
+        heap_limits: plan.heap_limits,
+        heap_heads: Arc::new(Semaphore::new(8)),
+        metrics: plan.metrics,
+    });
+    let worker = Worker {
+        maintenance: queue,
+        bucket,
+        state,
+        settings: plan.settings,
+    };
+    let (basin_stop, basin_stopped) = watch::channel(false);
+    let (failing, failure) = watch::channel(false);
+    let basin = tokio::spawn(async move {
+        let job = tokio::spawn(worker.run(receiver, publishing, basin_stopped));
+        let result = job.await.context("Basin panicked").and_then(|r| r);
+        if let Err(error) = &result {
+            tracing::error!(error = format!("{error:#}"), "Basin stopped");
+            failing.send_replace(true);
+        }
+        result
+    });
+    Ok(Running {
+        router: router(app.clone()),
+        app,
+        basin,
+        basin_stop,
+        failure,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let metrics = obs::init()?;
+    // This need not finish before the server starts.
+    tokio::task::spawn_blocking(basinsync::scratch::sweep);
     s3::set_retries(0);
     basinsync::object_read::set_read_retry_limit(
         env::var("BASINSYNC_READ_RETRY_LIMIT")
@@ -536,17 +732,6 @@ async fn main() -> Result<()> {
     let bucket = Bucket::new(&required("S3_BUCKET")?, region, credentials)?
         .with_path_style()
         .with_request_timeout(Duration::from_secs(10))?;
-    let state = obs::measured(
-        "recovery",
-        "basin",
-        timeline::recover_with(&bucket, basinsync::recovery::Config::from_env()?),
-    )
-    .await
-    .context("recover Basin Timeline")?;
-    let (published, published_rx) = watch::channel(state.prefix());
-    let next = &state.milestone + 1u8;
-    timeline::key(&next)?;
-    let (fatal_tx, mut fatal_rx) = watch::channel(false);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_timeout = Duration::from_millis(
         env::var("BASINSYNC_SHUTDOWN_TIMEOUT_MS")
@@ -557,18 +742,7 @@ async fn main() -> Result<()> {
         !shutdown_timeout.is_zero(),
         "shutdown timeout must be positive"
     );
-    let batch_max: usize = env::var("BASINSYNC_BATCH_MAX")
-        .unwrap_or_else(|_| "32".into())
-        .parse()?;
-    let batch_wait: u64 = env::var("BASINSYNC_BATCH_WAIT_MS")
-        .unwrap_or_else(|_| "2".into())
-        .parse()?;
-    anyhow::ensure!(
-        (1..=256).contains(&batch_max) && batch_wait <= 1000,
-        "invalid batch limits"
-    );
-    let capacity = (batch_max * PIPELINE_BATCHES).max(32);
-    let (queue, receiver) = mpsc::channel(capacity);
+    let (batch_max, batch_wait) = batching()?;
     let heap_limits = heap::Limits {
         max_degree: env::var("BASINSYNC_NODE_MAX_DEGREE")
             .unwrap_or_else(|_| "128".into())
@@ -580,7 +754,6 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "64".into())
             .parse()?,
     };
-    let signing_bucket = bucket.clone();
     let cleanup = server_pipeline::CleanupConfig {
         marking: env::var("BASINSYNC_MARK_BATCH_SIZE")
             .unwrap_or_else(|_| "256".into())
@@ -611,8 +784,8 @@ async fn main() -> Result<()> {
             && (1..=32).contains(&cleanup.concurrency),
         "invalid cleanup limits"
     );
-    let worker = Worker {
-        analogue: basinsync::analogue::Config {
+    let settings = Settings {
+        archive: basinsync::analogue::Config {
             target_bytes: env::var("BASINSYNC_BULK_TARGET_BYTES")
                 .unwrap_or_else(|_| (5 * 1024 * 1024).to_string())
                 .parse()?,
@@ -622,12 +795,9 @@ async fn main() -> Result<()> {
                     .parse()?,
             ),
         },
-        maintenance: queue.clone(),
         cleanup,
-        bucket,
-        state,
         batch_max,
-        batch_wait: Duration::from_millis(batch_wait),
+        batch_wait,
         backup_on_shutdown: env::var("BASINSYNC_BACKUP_ON_SHUTDOWN")
             .unwrap_or_else(|_| "false".into())
             .parse()
@@ -652,70 +822,32 @@ async fn main() -> Result<()> {
         ),
     };
     anyhow::ensure!(
-        worker.analogue.target_bytes > 0,
+        settings.archive.target_bytes > 0,
         "BulkOrder byte target must be positive"
     );
-    let job = tokio::spawn(worker.run(receiver, published, shutdown_rx.clone()));
-    let supervisor = tokio::spawn(async move {
-        let result = job.await.context("commit worker panicked").and_then(|r| r);
-        if let Err(error) = &result {
-            tracing::error!(%error, "commit worker stopped");
-            fatal_tx.send_replace(true);
-        }
-        result
-    });
-    let app = Arc::new(App {
-        queue,
-        admission: Arc::new(Semaphore::new(capacity)),
-        published: published_rx,
-        bucket: signing_bucket,
+    let origins = env::var("BASINSYNC_WEBSOCKET_ORIGINS").unwrap_or_default();
+    let origins = origins.split(',').map(|origin| origin.trim().to_owned());
+    let plan = Plan {
+        recovery: basinsync::recovery::Config::from_env()?,
         heap_limits,
-        heap_heads: Arc::new(Semaphore::new(8)),
+        settings,
+        origins: origins.filter(|origin| !origin.is_empty()).collect(),
         metrics,
-    });
-    let api = Router::new()
-        .route("/epilogue", put(commit))
-        .route("/epilogue/status", get(epilogue_status))
-        .route("/userspace/heap/reserve", post(heap_reserve))
-        .fallback(|State(app): State<Shared>| async move {
-            app.failure(Failure::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "route not found",
-            ))
-        })
-        .method_not_allowed_fallback(|State(app): State<Shared>| async move {
-            app.failure(Failure::new(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "method not allowed",
-            ))
-        });
-    let telemetry_upkeep = tokio::spawn(obs::upkeep(app.metrics.clone(), shutdown_rx.clone()));
-    let admission = app.admission.clone();
-    let router = Router::new()
-        .nest("/api/v0", api)
-        .route(
-            "/metrics",
-            get(|State(app): State<Shared>| async move {
-                (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "text/plain; version=0.0.4; charset=utf-8",
-                    )],
-                    app.metrics.render(),
-                )
-            }),
-        )
-        .layer(axum::middleware::from_fn(obs::http))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(app);
+    };
+    let running = start(bucket, plan).await?;
+    let telemetry_upkeep = tokio::spawn(obs::upkeep(
+        running.app.metrics.clone(),
+        shutdown_rx.clone(),
+    ));
     let address: SocketAddr = env::var("BASINSYNC_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:3000".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
-    tracing::info!(address = %listener.local_addr()?, next_milestone = %next, "ready");
-    let server = axum::serve(listener, router)
+    tracing::info!(address = %listener.local_addr()?, "ready");
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
+    let server = axum::serve(listener, running.router.clone())
         .with_graceful_shutdown(async move {
             let mut shutdown_rx = shutdown_rx;
             let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
@@ -724,23 +856,21 @@ async fn main() -> Result<()> {
     tokio::pin!(server);
     let served = tokio::select! {
         result = &mut server => Some(result),
-        _ = fatal_rx.changed() => None,
+        () = running.failed() => None,
         signal = shutdown_signal() => { signal.context("listen for shutdown signal")?; None },
     };
-    admission.close();
-    shutdown_tx.send_replace(true);
-    // Bound failure shutdown even if a client holds an unfinished request open.
-    let timeout = if *fatal_rx.borrow() {
-        Duration::from_secs(5)
-    } else {
-        shutdown_timeout
+    let timeout = match *running.failure.borrow() {
+        // Bound failure shutdown even if a client holds an unfinished request open.
+        true => Duration::from_secs(5),
+        false => shutdown_timeout,
     };
+    shutdown_tx.send_replace(true);
     tokio::time::timeout(timeout, async {
+        let worker = running.drain().await;
         let served = match served {
             Some(result) => result,
             None => server.await,
         };
-        let worker = supervisor.await.context("worker supervisor panicked")?;
         telemetry_upkeep
             .await
             .context("telemetry upkeep panicked")?;
@@ -748,8 +878,8 @@ async fn main() -> Result<()> {
         worker
     })
     .await
-    .context("shutdown drain timed out; in-flight outcomes require recovery")??;
-    Ok(())
+    .context("shutdown drain timed out; in-flight outcomes require recovery")
+    .and_then(|drained| drained)
 }
 
 #[cfg(test)]
@@ -759,15 +889,16 @@ mod tests {
     #[test]
     fn responses_use_json0_bigints_and_escape_literal_strings() {
         let viewpoint = Viewpoint::parse("340282366920938463463374607431768211456").unwrap();
-        let prefix = timeline::Basin {
+        let prefix = timeline::State {
             milestone: "340282366920938463463374607431768211457".parse().unwrap(),
             ..Default::default()
         }
         .prefix();
         let status = observed(
             Ok(EpilogueStatus {
-                latest: Some(LatestMarker {
+                latest: Some(ShownMarker {
                     viewpoint,
+                    covers: 0u8.into(),
                     length: 0,
                     access: None,
                 }),
@@ -779,7 +910,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             serde_json::json!({
-                "latest": {"viewpoint": "0x100000000000000000000000000000000", "length": 0},
+                "latest": {"viewpoint": "0x100000000000000000000000000000000", "covers": "0x0", "length": 0},
                 "timelines": {"basin": {"milestone": "0x100000000000000000000000000000001"}},
             })
         );

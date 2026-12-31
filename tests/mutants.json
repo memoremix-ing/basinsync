@@ -1,13 +1,58 @@
 [
   {
-    "name": "missing Flow reservations bypass the HTTP rejection",
-    "edits": [["src/server_pipeline.rs", "if expected == Viewpoint::zero() {", "if false {"]],
-    "scenarios": ["integration", "shallow heap reservations, partial errors"]
+    "name": "only the last of a batch's commits to a Flow ends its staging area",
+    "edits": [["src/turso.rs", "        cleanup::end_staging(conn, flow, &marker.viewpoint, &now)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests"]
   },
   {
-    "name": "heap planner allows reservations before the first commit",
-    "edits": [["src/turso/heap.rs", "self.check_reservation(&request.flow, &request.viewpoint)?;", ""]],
-    "cargo": ["test", "--locked", "--lib", "heap::tests::heap_frames_reconstruct_without_tokens_and_reject_false_commands"]
+    "name": "repeated reservations are never recorded",
+    "edits": [["src/turso/heap.rs", "date(&reserved)? - date(&area.heartbeat)? > QUIET", "false"]],
+    "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
+  },
+  {
+    "name": "repeated reservations are always recorded",
+    "edits": [["src/turso/heap.rs", "date(&reserved)? - date(&area.heartbeat)? > QUIET", "true"]],
+    "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
+  },
+  {
+    "name": "reservations that accept nothing count as activity",
+    "edits": [["src/turso/heap.rs", "            if let Some(error) = error {\n                outcome.errors", "            if let Some(error) = error {\n                changed = true;\n                outcome.errors"]],
+    "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
+  },
+  {
+    "name": "a staging area forgets when it was opened",
+    "edits": [["src/turso/heap.rs", "DO UPDATE SET heartbeat=excluded.heartbeat", "DO UPDATE SET opened=excluded.opened,heartbeat=excluded.heartbeat"]],
+    "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
+  },
+  {
+    "name": "a reservation does not create its Flow",
+    "edits": [["src/turso/heap.rs", "\"INSERT INTO flows(id,viewpoint) VALUES(?1,'0') ON CONFLICT(id) DO NOTHING\"", "\"DELETE FROM flows WHERE id=?1 AND viewpoint='none'\""]],
+    "scenarios": ["integration", "a reservation creates its Flow"]
+  },
+  {
+    "name": "a Flow without a CommitMarker has one at Viewpoint zero",
+    "edits": [["src/turso.rs", "Ok((!viewpoint.is_none()).then_some(viewpoint))", "Ok(Some(viewpoint))"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_reservation_creates_its_flow"]
+  },
+  {
+    "name": "a first commit replaces the revision that a reservation gave its Flow",
+    "edits": [["src/turso.rs", "INSERT INTO flows (id, viewpoint) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET viewpoint = excluded.viewpoint\"", "INSERT INTO flows (id, viewpoint) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET viewpoint = excluded.viewpoint, revision = excluded.revision\""]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_reservation_creates_its_flow"]
+  },
+  {
+    "name": "reservations are planned at any Viewpoint",
+    "edits": [["src/turso/heap.rs", "let mismatch = *viewpoint != next;", "let mismatch = false;"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_reservation_creates_its_flow"]
+  },
+  {
+    "name": "deltaflow: a Flow without a CommitMarker takes no events",
+    "edits": [["src/deltaflow.rs", "crc32c FROM flow_tails WHERE flow = ?1\"", "crc32c FROM flow_tails WHERE flow = ?1 AND flow IN (SELECT id FROM flows WHERE viewpoint <> '0')\""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_account_for_other_servers"]
+  },
+  {
+    "name": "backups start at Viewpoint zero",
+    "edits": [["src/kernel.rs", "INSERT INTO kernel_state VALUES(1,'1','0')", "INSERT INTO kernel_state VALUES(1,'0','0')"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::kernel_reservations_commits_and_both_change_feeds_recover"]
   },
   {
     "name": "sequence writes drop their conditional headers",
@@ -155,7 +200,445 @@
   },
   {
     "name": "rsocket: unfinished requests have no common limit",
-    "edits": [["rsocket/src/connection.rs", "if !asked && self.unfinished()", "if false && self.unfinished()"]],
+    "edits": [["rsocket/src/connection.rs", "if self.unfinished() > self.limits.max_unfinished {", "if false {"]],
     "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::a_peer_can_hold_only_so_much_open"]
+  },
+  {
+    "name": "deltaflow: a request appends to the Flows that match",
+    "edits": [["src/deltaflow.rs", "(self.deltas.iter().any(differs))", "(self.deltas.iter().all(differs))"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "deltaflow: only Milestones are compared",
+    "edits": [["src/deltaflow.rs", "row.at != delta.at\n", "row.at.milestone != delta.at.milestone\n"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "deltaflow: a batch's deltaflows do not follow each other",
+    "edits": [["src/batch.rs", "if let Some(row) = self.rows.get(flow) {", "if let Some(row) = self.rows.get(flow).filter(|_| false) {"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "deltaflow: leases are not compared with how strong their Flow is",
+    "edits": [["src/deltaflow.rs", "\n                || (delta.leases.as_ref()).is_some_and(|leases| row.strength > leases.min)", ""]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "deltaflow: a delta may leave its Flow weaker",
+    "edits": [["src/deltaflow.rs", " || row.strength > delta.strength", ""]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "deltaflow: deltas leave a Flow no stronger",
+    "edits": [["src/deltaflow.rs", "            self.strength = strength.to_vec();\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "deltaflow: a commit makes no Flow for what follows it in an event",
+    "edits": [["src/batch.rs", "self.places.contains_key(flow).then(Row::default)", "self.places.contains_key(\"\").then(Row::default)"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "deltaflow: replay trusts an edit's positions",
+    "edits": [["src/batch.rs", "found.as_ref() == Some(row),", "found.as_ref() == Some(row) || true,"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::replay_checks_edits_against_their_commands"]
+  },
+  {
+    "name": "deltaflow: events need no update id",
+    "edits": [["src/deltaflow.rs", "update.as_ref().is_none_or(|update| !update.is_empty()),", "true,"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::requests_that_break_a_rule_are_malformed"]
+  },
+  {
+    "name": "deltaflow: replies carry no conflicting positions",
+    "edits": [["src/server_pipeline.rs", "Verdict::Conflict(latest) => Outcome::Conflict(latest)", "Verdict::Conflict(_) => Outcome::Conflict(Default::default())"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::pipelined_requests_are_answered_in_order"]
+  },
+  {
+    "name": "deltaflow: null feeds trust a batch still awaiting its response",
+    "edits": [["src/server_pipeline.rs", "let mut fresh = self.settled()? || !batch.iter().any(deltaflow);", "let mut fresh = !batch.is_empty() || batch.iter().any(deltaflow);"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_account_for_other_servers"]
+  },
+  {
+    "name": "deltaflow: a missing Flow is never looked up again",
+    "edits": [["src/server_pipeline.rs", "if draft.commands().is_empty() && !fresh {", "let missing = |d: &Decided| matches!(d, Decided::Deltaflow(Outcome::Failure(..)));\n                if draft.commands().is_empty() && !fresh && !decided.iter().any(missing) {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_account_for_other_servers"]
+  },
+  {
+    "name": "deltaflow: unpublished requests succeed",
+    "edits": [["src/server_pipeline.rs", "let outcome = if published {\n        outcome\n", "let outcome = if published || true {\n        outcome\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::a_server_that_loses_a_race_stops"]
+  },
+  {
+    "name": "deltaflow: idle channels outlive a stop",
+    "edits": [["src/server_rsocket.rs", "() = stopped_by(&mut stop), if open => input = None,", "() = stopped_by(&mut stop), if open && false => input = None,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::a_server_told_to_stop_finishes_what_it_took"]
+  },
+  {
+    "name": "orders: commitkernel does not wait for BulkOrders",
+    "edits": [["src/backup.rs", "archive::archive(bucket, snapshot, queue, orders.config.target_bytes, wanted).await?;", "drop(archive::archive(bucket, snapshot, queue, orders.config.target_bytes, wanted));"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "orders: BulkOrders are uploaded before their plan is published",
+    "edits": [["src/archive.rs", "        publish(queue, plan(&ready)).await?;\n        upload(bucket, queue, ready).await?;", "        let planned = publish(queue, plan(&ready));\n        let (planned, uploaded) = tokio::join!(planned, upload(bucket, queue, ready));\n        planned.and(uploaded)?;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "orders: a later backup forgets planned BulkOrders",
+    "edits": [["src/archive.rs", "while !flows.is_empty() || !basin.is_empty() {", "while flows.len() + basin.len() > CHANGES {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_wait_for_every_bulk_order"]
+  },
+  {
+    "name": "orders: a backup is accepted while a BulkOrder is missing",
+    "edits": [["src/timeline.rs", "crate::flow_orders::unfinished(conn)?.is_empty(),", "true,"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "orders: a BulkOrder may start at another coordinate",
+    "edits": [["src/flow_orders.rs", "self.start() == end(conn, flow)?\n", "self.start().milestone == end(conn, flow)?.milestone\n"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "orders: BulkOrders may pass a Flow's last event",
+    "edits": [["src/flow_orders.rs", "self.end().milestone <= row.at.milestone,", "row.at.milestone >= BigUint::ZERO,"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "orders: an existing BulkOrder's events are not checked",
+    "edits": [["src/analogue.rs", "            && md5::compute(&existing.as_slice()[..footer.start]).0 == sealed.md5\n", "            && footer.start == sealed.footer.start\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_never_accept_another_bulk_order_as_their_own"]
+  },
+  {
+    "name": "orders: the index keeps other ETags",
+    "edits": [["src/archive.rs", "Ok((self.flow, self.sealed.index.lowest, etag))", "Ok((self.flow, self.sealed.index.lowest, format!(\"other {etag}\")))"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "orders: BulkOrders carry no update id",
+    "edits": [["src/analogue.rs", "let update = sealed.update.as_deref().map(lexidecimal::hex);", "let update = sealed.update.as_deref().map(|_| String::new());"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "orders: a manifest's runs may leave out events",
+    "edits": [["src/analogue.rs", "index.describes_all(),\n", "index.describes_all() || true,\n"]],
+    "cargo": ["test", "--locked", "--lib", "analogue::tests::shared_manifest_vectors"]
+  },
+  {
+    "name": "orders: strengths may share less than they could",
+    "edits": [["src/analogue.rs", "strength.len() <= MAX_STRENGTH && in_common(&strength, last) == shared,", "strength.len() <= MAX_STRENGTH,"]],
+    "cargo": ["test", "--locked", "--lib", "analogue::tests::shared_manifest_vectors"]
+  },
+  {
+    "name": "deltaflow: a conflict's positions are not the Flow's",
+    "edits": [["src/deltaflow.rs", "(flow.clone(), Latest { at, strength })", "(flow.clone(), Latest { at: Position { update: vec![], ..at }, strength })"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::resending_a_request_settles_a_lost_reply"]
+  },
+  {
+    "name": "deltaflow: a server told to stop leaves its channels open",
+    "edits": [["src/main.rs", "        self.app.rsocket.drain().await;\n", ""]],
+    "cargo": ["test", "--locked", "--test", "binary", "the_binary_stops_with_clients_connected"]
+  },
+  {
+    "name": "deltaflow: a channel busy when told to stop never hears of it",
+    "edits": [["src/server_rsocket.rs", "let open = input.is_some();", "let open = !*stop.borrow();"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::a_busy_server_told_to_stop_ends_every_channel"]
+  },
+  {
+    "name": "rsocket: whole requests may exceed the payload limit",
+    "edits": [["rsocket/src/connection.rs", "            if content.size() > self.limits.max_payload {\n                return self.overrun(id);\n            }\n            self.ask", "            self.ask"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::payloads_beyond_the_limit_end_only_their_stream"]
+  },
+  {
+    "name": "rsocket: whole payloads may exceed the payload limit",
+    "edits": [["rsocket/src/connection.rs", "                if content.size() > self.limits.max_payload {\n                    return self.overrun(id);\n                }\n                return self.deliver", "                return self.deliver"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::payloads_beyond_the_limit_end_only_their_stream"]
+  },
+  {
+    "name": "rsocket: unfinished payloads of open streams are not counted",
+    "edits": [["rsocket/src/connection.rs", "            .values()\n            .filter_map(|s| s.partial.as_ref())", "            .values()\n            .filter(|s| !s.asked)\n            .filter_map(|s| s.partial.as_ref())"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--lib", "connection::tests::a_peer_can_hold_only_so_much_open"]
+  },
+  {
+    "name": "rsocket: a full server goes on reading",
+    "edits": [["rsocket/src/memory.rs", "held.wait_for(|held| *held < self.limit)", "held.wait_for(|_| true)"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "a_full_server_stops_reading"]
+  },
+  {
+    "name": "rsocket: long messages need no turn",
+    "edits": [["rsocket/src/memory.rs", "if input.turn.is_some() || input.unfinished < SMALL {", "if true || input.turn.is_some() {"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "long_messages_take_turns"]
+  },
+  {
+    "name": "rsocket: a turn needs no room",
+    "edits": [["rsocket/src/memory.rs", "                memory.room().await;\n                turn", "                turn"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "a_turn_waits_for_room"]
+  },
+  {
+    "name": "rsocket: a peer whose turn has not come is taken for silent",
+    "edits": [["rsocket/src/memory.rs", "self.input().waiting ||", "self.input().waiting && false ||"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "long_messages_take_turns"]
+  },
+  {
+    "name": "deltaflow: any page may connect",
+    "edits": [["src/server_rsocket.rs", "if !listener.admits(&request) {", "if !listener.admits(&request) && false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::unlisted_pages_are_refused"]
+  },
+  {
+    "name": "deltaflow: oversized requests are decided",
+    "edits": [["src/server_rsocket.rs", "        max_payload: MAX_BODY,", "        max_payload: 2 * MAX_BODY,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::oversized_requests_change_nothing"]
+  },
+  {
+    "name": "deltaflow: requests wait for the client to take replies",
+    "edits": [
+      ["src/server_rsocket.rs", "payload = receive => match payload {", "payload = receive, if !untaken => match payload {"],
+      ["src/server_rsocket.rs", "let open = input.is_some();", "let open = input.is_some();\n            let untaken = matches!(unanswered.front(), Some(Pending::Settled(..)));"]
+    ],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::untaken_replies_do_not_hold_requests"]
+  },
+  {
+    "name": "orders: events in use change with the next checkpoint",
+    "edits": [["src/turso.rs", "        self.native.checkpoint()?;\n        self.store.seal();\n        Ok(())\n", "        self.native.checkpoint()?;\n        Ok(())\n"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "files: pages install over a later version",
+    "edits": [["src/turso/cow.rs", "(generation == self.generation).then(|| self.store.clone())", "Some(self.store.clone()).filter(|_| generation < u64::MAX)"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cow::branch_tests::installs_on_any_version_leave_the_others"]
+  },
+  {
+    "name": "files: a refused install stays in the version before it",
+    "edits": [["src/turso/cow.rs", "        store.seal();\n        written?;\n", "        written?;\n        store.seal();\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cow::branch_tests::installs_on_any_version_leave_the_others"]
+  },
+  {
+    "name": "files: a new leader copies its databases",
+    "edits": [["src/turso/wal.rs", "match view.latest() {", "match view.latest().filter(|_| false) {"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::tests::a_follower_that_leads_goes_on_in_its_files"]
+  },
+  {
+    "name": "files: the engine syncs its logs",
+    "edits": [["src/turso/cow.rs", "Ok(Arc::new(Sidecar(inner)))", "Ok(inner)"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cow::branch_tests::the_engine_syncs_no_file"]
+  },
+  {
+    "name": "rsocket: payloads are made without credit",
+    "edits": [["rsocket/src/socket.rs", "let ready = self.credit.acquire().await;", "let ready = Ok::<_, tokio::sync::AcquireError>(());"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "rsocket: a client that takes nothing keeps its connection",
+    "edits": [["rsocket/src/memory.rs", "ready!(stalled.as_mut().poll(cx));", "let _ = stalled.as_mut().poll(cx);\n        if patience > Duration::ZERO {\n            return Poll::Pending;\n        }"]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "rsocket: a slow client loses its connection",
+    "edits": [["rsocket/src/memory.rs", "            self.stalled = None;\n", ""]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "rsocket: only the number of waiting frames is bounded",
+    "edits": [["rsocket/src/socket.rs", " && self.connection.bytes_waiting() < BYTES_WAITING", ""]],
+    "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "untaken_payloads_end_a_connection"]
+  },
+  {
+    "name": "recent: an event that is rolled back stays with the recent ones",
+    "edits": [["src/timeline.rs", "                self.state.recent.undo(&prefix.coordinate)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::failed_events_leave_nothing_to_read"]
+  },
+  {
+    "name": "recent: an event refused by replay stays with the recent ones",
+    "edits": [["src/timeline.rs", "            self.recent.undo(&self.coordinate)?;\n", "            self.recent.undo(&(&self.coordinate + bytes.len()))?;\n"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::group_tests::failed_events_leave_nothing_to_read"]
+  },
+  {
+    "name": "recent: a backup forgets events after it",
+    "edits": [["src/feeds.rs", "self.0.retain(|file| file.end > *coordinate);", "self.0.retain(|file| file.end < *coordinate && file.count == 0);"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "recent: what a backup covers is never forgotten",
+    "edits": [["src/timeline.rs", "            self.recent.covered(&coordinate);\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "recent: a feed ends with the first file that has any of it",
+    "edits": [["src/feeds.rs", "            if !wanted {\n                break;", "            if !wanted || last != *after {\n                break;"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "orders: a Flow's row may leave out events' strengths",
+    "edits": [["src/flow_orders.rs", "\n                && manifest.describes_all()", ""]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "orders: a BulkOrder's row may have another update id",
+    "edits": [["src/flow_orders.rs", "(self.end().milestone < row.at.milestone || self.update == row.at.update)", "(self.end().milestone <= row.at.milestone)"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
+  },
+  {
+    "name": "orders: a BulkOrder may end within a delta",
+    "edits": [["src/flow_orders.rs", "                if ends\n                    && (full || !more)", "                if (full || !more)"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "deltaflow: events forget how strong their Flow was",
+    "edits": [["src/feeds.rs", "strength: strengths.get(flow).cloned().unwrap_or_default(),", "strength: vec![],"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "orders: a long tail waits for a backup",
+    "edits": [["src/flow_orders.rs", "if row.coordinate >= end(&conn, &flow)?.coordinate + target {", "if row.coordinate >= end(&conn, &flow)?.coordinate + target && false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::events_reach_bulk_orders_between_backups"]
+  },
+  {
+    "name": "orders: the Basin's last events wait for a backup",
+    "edits": [["src/archive.rs", "Ok(large || now.duration_since(*since) >= self.config.max_age)", "Ok(large && *since <= now)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::the_analogue_needs_no_event_from_s3"]
+  },
+  {
+    "name": "orders: a backup may leave the Basin's last events out of its BulkOrders",
+    "edits": [["src/backup.rs", "        basin: orders.basin(),\n", "        basin: false,\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "orders: the indexes' own events call for more BulkOrders",
+    "edits": [["src/archive.rs", "if snapshot.activity <= last {", "if *snapshot.prefix.milestone() <= last {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::the_analogue_needs_no_event_from_s3"]
+  },
+  {
+    "name": "orders: a restart leaves BulkOrders unfinished between backups",
+    "edits": [["src/archive.rs", "            since: None,\n            unfinished: true,", "            since: None,\n            unfinished: false,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::restarts_finish_bulk_orders_between_backups"]
+  },
+  {
+    "name": "recent: a later request's events are looked for in the first's",
+    "edits": [["src/feeds.rs", "start + event.start..start + event.start + event.bytes.len()", "event.start..start.min(0) + event.start + event.bytes.len()"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "spool: an event that failed stays after the next",
+    "edits": [["src/spool.rs", "            spool.end.clone_from(coordinate);\n            spool.segments", "            spool.segments"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "spool: a slow reader loses what is covered",
+    "edits": [["src/spool.rs", "earlier.filter(|segment| segment.start < *later.start())", "earlier.filter(|_| false)"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "spool: a backup closes the file after it",
+    "edits": [["src/spool.rs", "count.count().min(self.segments.len())", "(count.count() + 1).min(self.segments.len())"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "spool: an upload leaves out what a chunk had no room for",
+    "edits": [["src/spool.rs", "                    if from == piece.length {", "                    if from > 0 {"]],
+    "cargo": ["test", "--locked", "--lib", "spool::tests::versions_keep_their_events"]
+  },
+  {
+    "name": "orders: uploads have no Content-MD5",
+    "edits": [["src/range_get.rs", "    headers.insert(\"content-md5\", md5.parse()?);\n", "    let _ = md5;\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_archive_events_before_they_commit"]
+  },
+  {
+    "name": "orders: a backup reads events from S3",
+    "edits": [["src/backup.rs", "        let (spool, start) = (snapshot.spool.clone(), coordinate.clone());", "        let next = crate::timeline::key(&(&milestone + 1u8))?;\n        bucket.get_object(&next).await?;\n        let (spool, start) = (snapshot.spool.clone(), coordinate.clone());"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_wait_for_every_bulk_order"]
+  },
+  {
+    "name": "heap: another retainer of a reserved node is not recorded",
+    "edits": [["src/turso/heap.rs", "                changed |= !self.heap_edge(&node.id, &key)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
+  },
+  {
+    "name": "heap: a node keeps only its last mention's retainers",
+    "edits": [["src/turso/heap.rs", "            allocation.retainers.extend(retainers);\n", "            allocation.retainers = retainers;\n"]],
+    "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
+  },
+  {
+    "name": "heap: a node is held although a retainer it names is invalid",
+    "edits": [["src/turso/heap.rs", "*root >= request.retainers.len() || outcome.retainers.contains_key(root)", "*root >= request.retainers.len()"]],
+    "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
+  },
+  {
+    "name": "covers: a later marker may cover less",
+    "edits": [["src/batch.rs", "if *covers < place.covers {", "if *covers < place.covers && false {"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "covers: a marker must cover more than the one before",
+    "edits": [["src/batch.rs", "if *covers < place.covers {", "if *covers <= place.covers && place.covers > BigUint::ZERO {"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "covers: a batch forgets what its earlier markers cover",
+    "edits": [["src/batch.rs", ".insert(flow.clone(), Place { viewpoint, covers });", ".insert(flow.clone(), Place { viewpoint, covers: covers * 0u8 });"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "covers: a refusal does not say what the marker before covers",
+    "edits": [["src/batch.rs", "            let covers = place.covers;\n", "            let covers = place.covers * 0u8;\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_pipeline::tests::a_marker_covers_what_its_flow_has"]
+  },
+  {
+    "name": "covers: a marker may cover events that are not there",
+    "edits": [["src/batch.rs", "(*covers > latest).then_some", "(*covers > latest && false).then_some"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_pipeline::tests::a_marker_covers_what_its_flow_has"]
+  },
+  {
+    "name": "covers: a commit does not see the deltaflows before it in a batch",
+    "edits": [["src/batch.rs", "let latest = (self.tail(flow, before)?)", "let latest = (before.tail(flow)?)"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "covers: the limit is the metadata's",
+    "edits": [["src/event.rs", "MAX_COVERS_BITS: u64 = 2048;", "MAX_COVERS_BITS: u64 = 4096;"]],
+    "cargo": ["test", "--locked", "--lib", "covers_is_a_milestone_or_zero"]
+  },
+  {
+    "name": "covers: replication takes a marker that covers something else",
+    "edits": [["src/epilogue.rs", "covers.is_some_and(|(_, covers)| covers.trim() == marker.covers)", "covers.is_some()"]],
+    "cargo": ["test", "--locked", "--lib", "replication_verifies_what_is_there"]
+  },
+  {
+    "name": "a sweep deletes the scratch directories of live servers",
+    "edits": [["src/scratch.rs", "Err(TryLockError::WouldBlock) => false", "Err(TryLockError::WouldBlock) => true"]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::a_sweep_deletes_only_what_nobody_uses"]
+  },
+  {
+    "name": "scratch directories are never locked",
+    "edits": [["src/scratch.rs", "        lock.lock().context(\"lock a scratch directory\")?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::a_sweep_deletes_only_what_nobody_uses"]
+  },
+  {
+    "name": "a sweep deletes what is not a database's in the scratch folder",
+    "edits": [["src/scratch.rs", "if !ours || !entry", "if !entry"]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::a_sweep_deletes_only_what_nobody_uses"]
+  },
+  {
+    "name": "a sweep may see a scratch directory before it is locked",
+    "edits": [["src/scratch.rs", "        making.lock_shared().context(\"lock the scratch folder\")?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "scratch::tests::sweeps_spare_directories_that_are_being_made"]
+  },
+  {
+    "name": "a server that starts sweeps nothing",
+    "edits": [["src/main.rs", "    tokio::task::spawn_blocking(basinsync::scratch::sweep);\n", ""]],
+    "scenarios": ["integration", "servers share a scratch folder"]
+  },
+  {
+    "name": "the recovery cache's files have names",
+    "edits": [["src/scratch.rs", "Some(folder) => tempfile::tempfile_in(folder)?", "Some(folder) => tempfile::NamedTempFile::new_in(folder)?.keep()?.0"]],
+    "cargo": ["test", "--locked", "--lib", "recovery_cache::tests::unavailable_cache"]
+  },
+  {
+    "name": "leases: a delta may rely on another Flow's",
+    "edits": [["src/deltaflow.rs", "                leases.index(0)?.get_str()? == flow,\n", "                !flow.is_empty(),\n"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::leases_name_their_flow_and_one_strength_or_two"]
+  },
+  {
+    "name": "leases: the same strength is written twice",
+    "edits": [["src/deltaflow.rs", "Some(&self.min).filter(|min| **min != self.max)", "Some(&self.min)"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::leases_name_their_flow_and_one_strength_or_two"]
   }
 ]

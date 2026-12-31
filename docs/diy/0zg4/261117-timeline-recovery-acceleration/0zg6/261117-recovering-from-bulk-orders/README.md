@@ -3,7 +3,6 @@ prerequisites:
   - 0zg4/261117-timeline-recovery-acceleration/0zg5/261117-creating-bulk-orders
 ---
 
-[basin]: <../../../../../glossary/basin.md>
 [basin-backup]: <../../../../../basin-backup.md>
 [benchmark]: <benchmark/benchmark.md>
 [bidirectional]: <benchmark/bidirectional.md>
@@ -13,12 +12,12 @@ prerequisites:
 [commit-marker]: <../../../../../glossary/commit-marker.md>
 [conditional-read]: <../../../../../glossary/conditional-read.md>
 [delta-event]: <../../../../../glossary/delta-event.md>
-[jet]: <../../../../../glossary/jet.md>
 [margin]: <../../../../../glossary/margin.md>
 [milestone]: <../../../../../glossary/milestone.md>
 [object-keys]: <../../../../../object-keys.md>
 [sha384]: <../../../../../glossary/sha384.md>
 [timeline]: <../../../../../glossary/timeline.md>
+[turso-state]: <../../../../../turso-state.md>
 
 # Recovering from BulkOrders
 
@@ -44,9 +43,6 @@ cursor; advertised candidate endpoints never do. A failed or invalid order falls
 back to the *Timeline*[~][timeline]. Discovery must not hold up direct progress.
 Use *conditional reads*[~][conditional-read].
 
-Keep `bulk-parallel` for *Basins*[~][basin]; plan to use `bidirectional`
-for *Jets*[~][jet] when introduced.
-
 `BASINSYNC_RECOVERY_MODE` defaults to `bulk-parallel`; alternatives are `sequential`,
 `parallel`, `bulk`, `range`, `hedged`, `range-parallel`, `range-prefetch`, and `bidirectional`. Every mode recovers the same images; they differ
 only in requests and speed. The alternatives exist for bake-offs: a server needs
@@ -62,8 +58,8 @@ orders using their advertised endpoints, while still ingesting strictly in order
 `BASINSYNC_RECOVERY_BULK_CONCURRENCY` defaults to two; completed future orders
 retain their slots. `BASINSYNC_RECOVERY_BULK_BUFFER_BYTES` defaults to 32 MiB,
 covering buffered archive payloads plus in-flight reservations using listed object
-sizes, including for Range reads. Individual fallback responses, transient buffers,
-and database memory are separate. Oversized orders fall back to individual reads.
+sizes, including for Range reads. Individual fallback responses and transient buffers
+are separate; the databases are *on disk*[~][turso-state]. Oversized orders fall back to individual reads.
 
 `range-prefetch` separates footer probes from data downloads: cache/probe up to
 `BASINSYNC_RECOVERY_MANIFEST_CONCURRENCY` manifests (default eight, each fetched tail capped
@@ -89,9 +85,9 @@ holes forward even if archive reads remain pending.
 `BASINSYNC_RECOVERY_DISK_BYTES` defaults to 256 MiB (zero disables caching);
 `BASINSYNC_RECOVERY_DISK_SEGMENT_BYTES` defaults to 8 MiB. An oversized event
 gets a dedicated segment if it fits the total budget. `BASINSYNC_RECOVERY_DISK_DIRECTORY`
-optionally selects the temporary-file parent. Two queued writes and one active
-write have separate per-response memory limits. The directory is disposable
-after restart. See the *bidirectional measurements*[~][bidirectional].
+optionally selects where to keep it, in place of `BASINSYNC_SCRATCH_DIR`. Its files have
+no names, so none outlives the server. Two queued writes and one active
+write have separate per-response memory limits. See the *bidirectional measurements*[~][bidirectional].
 
 Compare exact recovered database images across all strategies, including overlapping
 and contained intervals, paginated listings, snapshot suffixes, corruption,

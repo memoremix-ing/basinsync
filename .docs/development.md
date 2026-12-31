@@ -1,4 +1,6 @@
+[basin]: <../docs/glossary/basin.md>
 [development]: <../docs/development.md>
+[flow]: <../docs/glossary/flow.md>
 [rsocket]: <../docs/glossary/rsocket.md>
 [turso]: <../docs/glossary/turso.md>
 
@@ -24,7 +26,7 @@ both read them. Dependencies build optimized in the dev profile. Set
 
 `specs/` holds the protocols' Quint specs; change a protocol there before the
 server. The checks need the Quint CLI (`quint`, 0.33) on `PATH`: `specs/check.py`
-checks types, invariants, witnesses, and mutants (about twelve minutes). Four
+checks types, invariants, witnesses, and mutants (about thirteen minutes). Four
 drivers replay the specs' traces against this server, comparing state after
 every step:
 
@@ -46,6 +48,27 @@ until the trace's step releases them. A `*_server.qnt` module pins the choices
 the server makes deterministically. `BASINSYNC_MBT_TRACES` (default 40)
 deepens these runs and `QUINT_SEED` reproduces one; the pipeline's take about
 a second a trace.
+
+Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each
+against those before it, for the leader and for replay. `src/archive.rs` plans and uploads
+the BulkOrders of both `src/flow_orders.rs` and `src/kernel/orders.rs`, from the events that
+`src/spool.rs` keeps in files beside the databases of `src/turso.rs`, which `src/feeds.rs`
+indexes by *Flow*[~][flow] in `recent.turso`.
+`src/server_rsocket.rs` serves clients' channels, and `src/server_rsocket/tests.rs` runs
+servers and their clients end to end over the same in-process S3. No driver replays
+`specs/deltaflow.qnt` yet.
+
+`examples/deltaflow-benchmark.rs` measures deltaflow against that S3 with added latency:
+
+```sh
+cargo build --release --bin basinsync --example deltaflow-benchmark
+BASINSYNC_SERVER=target/release/basinsync \
+  target/release/examples/deltaflow-benchmark latency_ms=30,clients=1,depth=64
+```
+
+`drain=1` times a backup of everything once the clients stop, and `restart=1` times recovery;
+every run shows the server's peak memory.
+Servers keep their files in `.local/scratch` under the directory it is started in.
 
 ## The `rsocket/` crate
 

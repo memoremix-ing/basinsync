@@ -63,7 +63,7 @@ CREATE TABLE kernel_state (
   next_viewpoint TEXT NOT NULL,
   activity TEXT NOT NULL
 );
-INSERT INTO kernel_state VALUES (1, '0', '0');
+INSERT INTO kernel_state VALUES (1, '1', '0');
 CREATE TABLE kernel_commits (
   viewpoint TEXT PRIMARY KEY NOT NULL,
   upstream TEXT NOT NULL,
@@ -122,7 +122,7 @@ Journal both database changes and the command through the *Basin Timeline*[~][ba
 
 Publish the acknowledged root in the *Epilogue*[~][epilogue]; repair interrupted
 publication using `kernel_commits` to locate the published command on restart. The *backup root*[~][basin-backup]
-identifies both images and prefix `M`. Restore that pair and replay from `M + 1`,
+identifies both images and prefix `M`. Stream that pair into files and replay from `M + 1`,
 including its own reservations and `commitkernel`. Backup bookkeeping never
 advances `activity`, so it alone never triggers another backup.
 

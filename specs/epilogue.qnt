@@ -15,8 +15,8 @@
 module epilogue {
   pure val SERVERS = Set("s1", "s2")
   pure val BODIES = Set("x", "y")
-  pure val VIEWPOINTS = 0.to(2)
-  pure val END = 3
+  pure val VIEWPOINTS = 1.to(3)
+  pure val END = 4
 
   type Entry = { kind: str, body: str }
   type Write = { phase: str, vp: int, body: str }
@@ -39,12 +39,12 @@ module epilogue {
 
   pure def published(e: Entry): bool = e.kind == "data" or e.kind == "tombstone"
   pure def tailOf(b: int -> Entry): int =
-    VIEWPOINTS.fold(0, (a, v) => if (published(b.get(v)) and v + 1 > a) v + 1 else a)
+    VIEWPOINTS.fold(1, (a, v) => if (published(b.get(v)) and v + 1 > a) v + 1 else a)
 
   action init = all {
     bucket' = VIEWPOINTS.mapBy(_ => ABSENT),
     up' = SERVERS.mapBy(_ => true),
-    expected' = SERVERS.mapBy(_ => 0),
+    expected' = SERVERS.mapBy(_ => 1),
     reply' = { server: "", status: 0, viewpoint: 0 },
     write' = SERVERS.mapBy(_ => NONE),
     acks' = Set(),
@@ -121,7 +121,7 @@ module epilogue {
       up' = up.set(s, true), expected' = expected.set(s, t),
       recovered' = recovered.union(VIEWPOINTS.filter(v => bucket.get(v).kind == "data")
         .map(v => { vp: v, body: bucket.get(v).body })),
-      events' = if (t > 0) events.union(Set("recovered")) else events,
+      events' = if (t > 1) events.union(Set("recovered")) else events,
       write' = write, bucket' = bucket, reply' = reply, acks' = acks,
     }
   }
@@ -188,16 +188,16 @@ module epilogue {
   val witness_twoWriters = not(acks.exists(a => acks.exists(b => a.server != b.server)))
   val witness_full = tailOf(bucket) < END
 
-  // Two servers race for Viewpoint 0: the first create wins, the second stops.
+  // Two servers race for Viewpoint 1: the first create wins, the second stops.
   run raceTest = init
-    .then(submit("s1", 0, "x", true)).then(submit("s2", 0, "y", true))
+    .then(submit("s1", 1, "x", true)).then(submit("s2", 1, "y", true))
     .then(putNew("s1")).then(putNew("s2"))
-    .expect(safety and not(up.get("s2")) and reply.status == 503 and bucket.get(0).body == "x")
+    .expect(safety and not(up.get("s2")) and reply.status == 503 and bucket.get(1).body == "x")
   // The loser restarts at the winner's tail and commits after it.
   run recoverTest = init
-    .then(submit("s1", 0, "x", true)).then(submit("s2", 0, "y", true))
+    .then(submit("s1", 1, "x", true)).then(submit("s2", 1, "y", true))
     .then(putNew("s1")).then(putNew("s2")).then(restart("s2"))
-    .expect(expected.get("s2") == 1)
-    .then(submit("s2", 1, "y", true)).then(putNew("s2"))
-    .expect(safety and reply.status == 201 and tailOf(bucket) == 2)
+    .expect(expected.get("s2") == 2)
+    .then(submit("s2", 2, "y", true)).then(putNew("s2"))
+    .expect(safety and reply.status == 201 and tailOf(bucket) == 3)
 }

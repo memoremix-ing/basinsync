@@ -6,6 +6,7 @@
 [conditional-write]: <glossary/conditional-write.md>
 [context]: <glossary/context.md>
 [delta-event]: <glossary/delta-event.md>
+[deltaflow-protocol]: <deltaflow-protocol.md>
 [diy/0zg2/261023-turso-reservoir-vfs]: <diy/0zg2/261023-turso-reservoir-vfs/README.md>
 [envbuf]: <glossary/envbuf.md>
 [epilogue-protocol]: <epilogue-protocol.md>
@@ -54,13 +55,14 @@ Commitflow tuples begin with `Symbol.species`, using the
 *FlexBuffers*[~][flexbuffers] extension encoding, and carry a `markers` map
 keyed by *Flow*[~][flow] id.
 Each entry contains decimal `viewpoint`, hexadecimal *SHA-384*[~][sha384] in
-`sha384`, binary `blob`, *context*[~][context] as `Record<string, string>`, and required `edges` (`[]` for an empty graph) containing derived child *node*[~][node] ids.
+`sha384`, binary `blob`, *context*[~][context] as `Record<string, string>`, required `edges` (`[]` for an empty graph) containing derived child *node*[~][node] ids, and `covers`, the decimal *Milestone*[~][milestone] of the *Flow*[~][flow] that it *covers*[~][epilogue-protocol], or `0`.
 Write one commitflow tuple per accepted commit, with a single-entry `markers`
 map; readers accept any grouping that keeps each *Flow's*[~][flow]
 *Viewpoints*[~][viewpoint] in order. *Conditional creation*[~][conditional-write] of a
 *DeltaEvent*[~][delta-event] at the next *Milestone*[~][milestone]
 arbitrates competing writers. Concatenate zero or more *EnvBuf-wrapped*[~][envbuf]
-commitflow or `sts/0/databasin/commitkernel` tuples, one `sts/0/databasin/ingestturso` tuple, then a
+commitflow, *deltaflow*[~][deltaflow-protocol], or `sts/0/databasin/commitkernel`
+tuples, one `sts/0/databasin/ingestturso` tuple, then a
 *range manifest*[~][range-manifest]. Wrap that command feed in one nested
 *EnvBuf*[~][envbuf] (`100`). Each tuple is its own
 *FlexBuffers*[~][flexbuffers] document. The ingestion command's
@@ -91,7 +93,7 @@ Shared definitions such as `command` and `decimal`, and TypeScript ones such as
 `Command` and `Decimal`, are in the *message schemas*[~][message-schemas].
 
 At most two batches sit between preparation and publication. A batch
-takes the oldest admitted requests in admission order, resubmissions included as
+takes the oldest admitted commits and deltaflows in admission order, resubmissions included as
 new requests, and closes at `BASINSYNC_BATCH_MAX` requests, 8 MiB of request data, or the
 `BASINSYNC_BATCH_WAIT_MS` window, and its requests share one
 *DeltaEvent*[~][delta-event]; admission holds two more full

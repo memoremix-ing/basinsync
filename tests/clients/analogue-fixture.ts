@@ -11,7 +11,9 @@ import {editsAt,coordinateLength,trimMargins,entryDigest,type WalEdit} from "./e
 import {ingestWal} from "./wal";
 import {encode as lex} from "./lexidecimal";
 import {encode as flexEncode} from "./flexbuffer";
-import {sha384} from "./client";
+import {commit,parseResponse,sha384,type CommitResponse} from "./client";
+import {fromKey as orderFromKey} from "./bulkorder";
+import {committedKeys} from "./listing";
 import {append as crcAppend,hex as crcHex} from "./crc32c";
 import { objectKeys } from "./object-keys";
 
@@ -26,7 +28,7 @@ export async function eventually<T>(call:()=>Promise<T>,accept:(value:T)=>boolea
   while(Date.now()<end){try{const value=await call();if(accept(value))return value;}catch(e){error=e;}await Bun.sleep(10);}
   throw new Error(`deadline exceeded: ${error??"condition not met"}`);
 }
-async function freePort(){const server=createServer();await new Promise<void>((yes,no)=>{server.once("error",no);server.listen(0,"127.0.0.1",yes);});const address=server.address();assert(address&&typeof address!=="string");await new Promise<void>(yes=>server.close(()=>yes()));return address.port;}
+export async function freePort(){const server=createServer();await new Promise<void>((yes,no)=>{server.once("error",no);server.listen(0,"127.0.0.1",yes);});const address=server.address();assert(address&&typeof address!=="string");await new Promise<void>(yes=>server.close(()=>yes()));return address.port;}
 
 export async function fixture(label="analogue"){
   const root=resolve(import.meta.dir,"../..");mkdirSync(`${root}/.local`,{recursive:true});
@@ -69,10 +71,21 @@ export async function fixture(label="analogue"){
     }
     assert.deepEqual(Object.keys(databases).sort(),["default.turso","kernel.turso"]);
     const graph={version:editsAt(events.at(-1)!).turso["default.turso"].version,milestone:String(events.length),coordinate:String(coordinate),crc32c:crcHex(crc32c),parent:entryDigest(events.at(-1)!),databases};
-    const blob=new Uint8Array(flexEncode(graph)),Key=`${objectKeys.basinEpilogue}${lex(-1n)}`;
+    const blob=new Uint8Array(flexEncode(graph)),Key=`${objectKeys.basinEpilogue}${lex(~1n)}`;
     await s3.send(new PutObjectCommand({Bucket,Key,Body:wrap(blob,0),Metadata:{milestone:graph.milestone,coordinate:graph.coordinate,crc32c:graph.crc32c,"event-sha384":graph.parent,sha384:sha384(blob),"turso-version":graph.version}}));
     return s3.send(new HeadObjectCommand({Bucket,Key}));
   }
+  /** Commit a marker and return its event's Milestone. */
+  async function committed(url:string,flow:string,blob:Uint8Array,viewpoint:bigint){const response=await commit(url,flow,blob,viewpoint);assert.equal(response.status,201);return (await parseResponse<CommitResponse>(response)).timelines.basin.milestone;}
+  /** The Basin's BulkOrders in order, once they have this event. Only a backup leaves gaps. */
+  async function archived(Bucket:string,through:bigint,gaps=false){
+    const read=async()=>(await committedKeys(s3,Bucket,objectKeys.analogue)).map(Key=>({...orderFromKey(Key),Key})).sort((a,b)=>a.lowest<b.lowest?-1:1);
+    // Uploads finish in any order, but no two may ever overlap.
+    const follow=(orders:Awaited<ReturnType<typeof read>>,after:(lowest:bigint,next:bigint)=>boolean)=>orders.every((order,i)=>after(order.lowest,orders[i-1]?.highest??1n));
+    const orders=await eventually(read,orders=>(orders.at(-1)?.highest??0n)>through&&(gaps||follow(orders,(lowest,next)=>lowest===next)));
+    assert(follow(orders,(lowest,next)=>lowest>=next),"no event has two");
+    return orders;
+  }
   async function close(){for(const child of children.reverse()){if(child.exitCode===null){child.kill("SIGKILL");await child.exited;}}for(const relay of relays)await relay.stop(true);s3.destroy();}
-  return {root,artifacts,endpoint,s3,env,bucket,server,stop,relay,binary,recover,generate,seed,checkpoint,close,provider};
+  return {root,artifacts,endpoint,s3,env,bucket,server,stop,relay,binary,recover,generate,seed,checkpoint,committed,archived,close,provider};
 }

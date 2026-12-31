@@ -52,7 +52,7 @@ try{
   for(let round=0;round<(Bun.env.RECOVERY_BENCH_SKIP_FOREGROUND?0:3);round++)for(const target of [0,5242880,524288].slice(round).concat([0,5242880,524288].slice(0,round))){
     const bucket=await f.bucket(),app=await f.server(bucket,{BASINSYNC_BATCH_MAX:"32",BASINSYNC_BATCH_WAIT_MS:"2",BASINSYNC_BULK_MAX_AGE_MS:target?"30000":"0",BASINSYNC_BULK_TARGET_BYTES:String(target||5242880)},proxy,true);
     reset();const latencies:number[]=[],started=performance.now();
-    await Promise.all(Array.from({length:4},async(_,lane)=>{for(let n=0;n<32;n++){const start=performance.now(),response=await commit(app.url,`lane-${lane}`,new Uint8Array(65536).fill(n),BigInt(n));assert.equal(response.status,201);await response.arrayBuffer();latencies.push(performance.now()-start);}}));
+    await Promise.all(Array.from({length:4},async(_,lane)=>{for(let n=0;n<32;n++){const start=performance.now(),response=await commit(app.url,`lane-${lane}`,new Uint8Array(65536).fill(n),BigInt(n+1));assert.equal(response.status,201);await response.arrayBuffer();latencies.push(performance.now()-start);}}));
     const elapsed=performance.now()-started;foreground.push({round,target,requests_per_second:128/(elapsed/1000),p50_ms:percentile(latencies,.5),p95_ms:percentile(latencies,.95),timeline_gets:requests["GET timeline"]??0,bulk_puts:requests["PUT analogue"]??0,peak_requests:peak});
     await f.stop(app.process);await eventually(async()=>active,n=>n===0);
   }

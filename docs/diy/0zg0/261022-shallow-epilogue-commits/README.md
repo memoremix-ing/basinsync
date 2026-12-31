@@ -25,11 +25,11 @@ at an *Epilogue*[~][epilogue] key is an *invalid entry*[~][object-keys], and a
 *tombstone*[~][tombstone] is the two bytes `0xdead`.
 
 1. Build a Rust server that recovers its next *viewpoint*[~][viewpoint] from the
-   bucket's lowest *Epilogue*[~][epilogue] key, starting at zero when empty.
+   bucket's lowest *Epilogue*[~][epilogue] key, starting at one when empty.
 2. Accept `PUT /api/v0/epilogue`: a raw `blob` part and *JSON0*[~][json0]
-   `details` containing a bigint *viewpoint*[~][viewpoint] and byte-array
+   `details` containing a bigint *viewpoint*[~][viewpoint] and `covers`, and byte-array
    *SHA-384*[~][sha384], plus optional `context: Record<string, string>`.
-   Attach *context*[~][context] as `x-amz-meta-ctx-` metadata on the stored
+   Attach *context*[~][context] and `covers` as metadata on the stored
    *marker*[~][commit-marker]. Reject a wrong *viewpoint*[~][viewpoint] or
    *digest*[~][sha384]; otherwise *conditionally create*[~][conditional-write]
    its *marker*[~][commit-marker]. Write one *marker*[~][commit-marker] at a time;

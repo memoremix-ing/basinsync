@@ -329,7 +329,8 @@ fn sample_queue(
         Ok(())
     })
 }
-fn sample(snapshot: &crate::timeline::Snapshot) -> Result<()> {
+/// The Basin's own backlogs.
+fn sample_userspace(snapshot: &crate::timeline::Snapshot) -> Result<()> {
     let user = snapshot.view.connect()?;
     sample_queue(
         &user,
@@ -354,18 +355,22 @@ fn sample(snapshot: &crate::timeline::Snapshot) -> Result<()> {
         "userspace",
         "promotion",
         "SELECT count(*),min(marked) FROM userspace_nodes WHERE promoted='' AND marked>'' AND freed=''",
-    )?;
+    )
+}
+fn sample(snapshot: &crate::timeline::Snapshot) -> Result<()> {
+    sample_userspace(snapshot)?;
+    let space = "kernelspace";
     if let Some(view) = &snapshot.kernel_view {
         let kernel = view.connect()?;
         sample_queue(
             &kernel,
-            "kernelspace",
+            space,
             "marking",
             "SELECT count(*),min(prioritized) FROM marking_tasks",
         )?;
         sample_queue(
             &kernel,
-            "kernelspace",
+            space,
             "promotion",
             "SELECT count(*),min(marked) FROM kernelspace_nodes WHERE promoted='' AND marked>'' AND freed=''",
         )?;
@@ -382,14 +387,12 @@ pub async fn sample_loop(
 ) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    for (space, queue) in [
-        ("userspace", "sweeping"),
-        ("userspace", "marking"),
-        ("userspace", "freed"),
-        ("userspace", "promotion"),
-        ("kernelspace", "marking"),
-        ("kernelspace", "promotion"),
-    ] {
+    let kernel = ["marking", "promotion"].map(|queue| ("kernelspace", queue));
+    let user = ["sweeping", "marking", "freed", "promotion"];
+    for (space, queue) in kernel
+        .into_iter()
+        .chain(user.map(|queue| ("userspace", queue)))
+    {
         gauge!("basinsync_background_pending","space"=>space,"queue"=>queue).set(0.);
         gauge!("basinsync_background_oldest_age_seconds","space"=>space,"queue"=>queue).set(0.);
     }

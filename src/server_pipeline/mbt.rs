@@ -21,15 +21,15 @@
 //!
 //! `BASINSYNC_MBT_TRACES` (default 40) deepens a run; `QUINT_SEED` reproduces one.
 use super::*;
-#[path = "../fake_s3.rs"]
-mod fake_s3;
+use crate::fake_s3::{Fake, Held, Kind, Store};
 use anyhow::ensure;
-use basinsync::epilogue::BASIN_PREFIX;
-use fake_s3::{Fake, Held, Kind, Store};
 use progress::Phase;
 use quint_connect::{Driver, Result, State as SpecState, Step, switch};
 use serde::Deserialize;
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 const SERVERS: [&str; 2] = ["s1", "s2"];
 
@@ -37,10 +37,10 @@ const SERVERS: [&str; 2] = ["s1", "s2"];
 static PASSES: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>> =
     std::sync::LazyLock::new(Default::default);
 const REQUESTS: [(&str, &str, u8); 4] = [
-    ("r1", "f1", 0),
-    ("r2", "f1", 1),
-    ("r3", "f2", 0),
-    ("r4", "f1", 0),
+    ("r1", "f1", 1),
+    ("r2", "f1", 2),
+    ("r3", "f2", 1),
+    ("r4", "f1", 1),
 ];
 
 /// A live server process.
@@ -219,6 +219,10 @@ fn answer(reply: ApiReply<Position>) -> Result<Answer> {
             milestone: 0,
         },
         Err(ApiFailure {
+            failure: Failure::Covers(_) | Failure::Beyond(_),
+            ..
+        }) => anyhow::bail!("the model covers nothing"),
+        Err(ApiFailure {
             failure: Failure::Error(status, _),
             ..
         }) => Answer {
@@ -237,8 +241,11 @@ fn is_put(held: &Held) -> bool {
 }
 
 fn on_timeline(held: &Held) -> bool {
-    held.key.starts_with(timeline::PREFIX)
+    held.key.starts_with(TIMELINE)
 }
+
+const TIMELINE: &str = "kernelspace/basin/timeline/";
+const EPILOGUE: &str = "kernelspace/basin/epilogue/";
 
 /// What a Timeline event is to the spec.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,7 +269,10 @@ fn classify(bytes: &[u8]) -> Result<(Class, BTreeSet<Commit>, Option<String>)> {
         anyhow::bail!("legacy event");
     };
     let mut commits = BTreeSet::new();
-    for command in commands {
+    for (_, command) in commands {
+        let event::Command::Commit(command) = command else {
+            anyhow::bail!("no deltas are sent here");
+        };
         for (flow, marker) in command.markers {
             commits.insert(Commit {
                 req: String::from_utf8(marker.blob)?,
@@ -308,8 +318,9 @@ impl Layout {
             events: BTreeMap::new(),
             digests: BTreeMap::new(),
         };
-        for (key, object) in store.objects.range(timeline::PREFIX.to_owned()..) {
-            if !key.starts_with(timeline::PREFIX) {
+        let prefix = TIMELINE;
+        for (key, object) in store.objects.range(prefix.to_owned()..) {
+            if !key.starts_with(prefix) {
                 break;
             }
             let milestone = u64::try_from(&timeline::from_key(key)?)?;
@@ -366,7 +377,7 @@ impl PipelineDriver {
             .enable_all()
             .build()
             .unwrap();
-        let (fake, gates) = Fake::start(&runtime, &[timeline::PREFIX, BASIN_PREFIX], &SERVERS);
+        let (fake, gates) = Fake::start(&runtime, &[TIMELINE, EPILOGUE], &SERVERS);
         let servers = gates
             .into_iter()
             .map(|(s, (name, gate))| {
@@ -478,30 +489,32 @@ impl PipelineDriver {
         let (queue, receiver) = mpsc::channel(32);
         let worker = Worker {
             maintenance: queue.clone(),
-            cleanup: CleanupConfig {
-                interval: Duration::ZERO,
-                tasks: 16,
-                edges: 256,
-                nodes: 32,
-                concurrency: 4,
-                // Promotion off: a zero batch fails each cycle before any I/O.
-                marking: 0,
-            },
             bucket: Box::new(server.bucket.clone()),
             state,
-            batch_max: 2,
-            batch_wait: Duration::ZERO,
-            // Any interval runs the worker; passes start only at `backup`.
-            backup_interval: Duration::from_secs(1),
-            backup_on_shutdown: false,
-            backup_bytes: 0u8.into(),
-            backup_gets: 0u8.into(),
-            analogue: basinsync::analogue::Config {
-                target_bytes: 1 << 20,
-                max_age: Duration::ZERO,
+            settings: Settings {
+                cleanup: CleanupConfig {
+                    interval: Duration::ZERO,
+                    tasks: 16,
+                    edges: 256,
+                    nodes: 32,
+                    concurrency: 4,
+                    // Promotion off: a zero batch fails each cycle before any I/O.
+                    marking: 0,
+                },
+                batch_max: 2,
+                batch_wait: Duration::ZERO,
+                // Any interval runs the worker; passes start only at `backup`.
+                backup_interval: Duration::from_secs(1),
+                backup_on_shutdown: false,
+                backup_bytes: 0u8.into(),
+                backup_gets: 0u8.into(),
+                archive: basinsync::analogue::Config {
+                    target_bytes: 1 << 20,
+                    max_age: Duration::ZERO,
+                },
+                // Every status request probes, so `backup` catches up first.
+                status_probe_max_age: Duration::ZERO,
             },
-            // Every status request probes, so `backup` catches up first.
-            status_probe_max_age: Duration::ZERO,
         };
         let worker = runtime.spawn(worker.run(receiver, published, shutdown_rx));
         server.process = Some(Process {
@@ -531,7 +544,7 @@ impl PipelineDriver {
                 }
             }
             while let Ok(held) = server.gate.try_recv() {
-                let basin = held.key.starts_with(BASIN_PREFIX);
+                let basin = held.key.starts_with(EPILOGUE);
                 if halted {
                     held.fail(false);
                     continue;
@@ -647,8 +660,10 @@ impl PipelineDriver {
             trace: obs::Submission::new("commit"),
             request: crate::Commit {
                 proofs: Default::default(),
+                covers: Default::default(),
                 flow: flow.into(),
                 marker: Marker {
+                    covers: "0".into(),
                     context: Default::default(),
                     edges: Default::default(),
                     verified: Default::default(),
@@ -818,8 +833,9 @@ impl SpecState<PipelineDriver> for TimelineState {
             timeline.insert(layout.spec(m), event);
         }
         let mut anchors = BTreeSet::new();
-        for (key, object) in store.objects.range(BASIN_PREFIX.to_owned()..) {
-            if !key.starts_with(BASIN_PREFIX) {
+        let prefix = EPILOGUE;
+        for (key, object) in store.objects.range(prefix.to_owned()..) {
+            if !key.starts_with(prefix) {
                 break;
             }
             let covered = object

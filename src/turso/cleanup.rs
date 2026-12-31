@@ -1,16 +1,55 @@
 use super::*;
 use crate::cleanup::{Command, Task};
 
-pub(super) fn enqueue_sweeping(
+/// What was staged for a Viewpoint is over once that is committed.
+pub(super) fn end_staging(
     conn: &Arc<Connection>,
     flow: &str,
-    viewpoint: &Viewpoint,
+    viewpoint: &str,
+    now: &str,
 ) -> Result<()> {
     execute(
         conn,
-        "INSERT INTO sweeping_tasks(flow,viewpoint) VALUES(?1,?2) ON CONFLICT(flow,viewpoint) DO NOTHING",
-        &[flow, &viewpoint.decimal()],
+        "DELETE FROM staging_areas WHERE flow=?1 AND viewpoint=?2",
+        &[flow, viewpoint],
+    )?;
+    execute(
+        conn,
+        "INSERT INTO sweeping_tasks(flow,viewpoint,prioritized) VALUES(?1,?2,?3) ON CONFLICT(flow,viewpoint) DO NOTHING",
+        &[flow, viewpoint, now],
     )
+}
+/// Delete edges, given as nodes and retainers, and free the nodes that have no other.
+pub(super) fn release(
+    conn: &Arc<Connection>,
+    edges: &[(String, String)],
+    freed_at: &str,
+) -> Result<()> {
+    for (node, retainer) in edges {
+        execute(
+            conn,
+            "DELETE FROM userspace_edges WHERE node=?1 AND retainer=?2",
+            &[node, retainer],
+        )?;
+        execute(
+            conn,
+            "UPDATE userspace_nodes SET freed=?2 WHERE id=?1 AND freed='' AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE node=?1)",
+            &[node, freed_at],
+        )?;
+    }
+    Ok(())
+}
+/// Up to `limit` edges from a retainer, as nodes and retainers.
+pub(super) fn held(
+    conn: &Arc<Connection>,
+    retainer: &str,
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let sql =
+        format!("SELECT node FROM userspace_edges WHERE retainer=?1 ORDER BY node LIMIT {limit}");
+    let nodes = strings(conn, &sql, &[retainer])?;
+    let edges = nodes.into_iter().map(|node| (node, retainer.to_owned()));
+    Ok(edges.collect())
 }
 pub(super) fn execute(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Result<()> {
     let mut q = conn.prepare(sql)?;
@@ -40,12 +79,7 @@ pub(super) fn strings(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Res
 }
 impl State {
     pub fn sweeping_task(&self, task: &Task) -> Result<bool> {
-        Ok(!strings(
-            &self.native.conn,
-            "SELECT viewpoint FROM sweeping_tasks WHERE flow=?1 AND viewpoint=?2",
-            &[&task.flow, &task.viewpoint],
-        )?
-        .is_empty())
+        sweeping_task(&self.native.conn, task)
     }
     pub(crate) fn plan_cleanup(&self, mut command: Command) -> Result<Option<Command>> {
         command.validate()?;
@@ -101,39 +135,22 @@ impl State {
                 continue;
             }
             let owner = crate::heap::retainer(&task.flow, &Viewpoint::parse(&task.viewpoint)?);
-            let nodes = strings(
-                conn,
-                &format!(
-                    "SELECT node FROM userspace_edges WHERE retainer=?1 ORDER BY node LIMIT {budget}"
-                ),
-                &[&owner],
-            )?;
-            execute(
-                conn,
-                "DELETE FROM sweeping_tasks WHERE flow=?1 AND viewpoint=?2",
-                &[&task.flow, &task.viewpoint],
-            )?;
-            budget -= nodes.len();
-            for node in nodes {
+            let edges = held(conn, &owner, budget)?;
+            budget -= edges.len();
+            release(conn, &edges, &command.freed_at)?;
+            let place = [task.flow.as_str(), &task.viewpoint];
+            if held(conn, &owner, 1)?.is_empty() {
                 execute(
                     conn,
-                    "DELETE FROM userspace_edges WHERE node=?1 AND retainer=?2",
-                    &[&node, &owner],
+                    "DELETE FROM sweeping_tasks WHERE flow=?1 AND viewpoint=?2",
+                    &place,
                 )?;
+            } else {
                 execute(
                     conn,
-                    "UPDATE userspace_nodes SET freed=?2 WHERE id=?1 AND freed='' AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE node=?1)",
-                    &[&node, &command.freed_at],
+                    "UPDATE sweeping_tasks SET prioritized=?3 WHERE flow=?1 AND viewpoint=?2",
+                    &[place[0], place[1], &command.freed_at],
                 )?;
-            }
-            if !strings(
-                conn,
-                "SELECT node FROM userspace_edges WHERE retainer=?1 LIMIT 1",
-                &[&owner],
-            )?
-            .is_empty()
-            {
-                enqueue_sweeping(conn, &task.flow, &Viewpoint::parse(&task.viewpoint)?)?;
             }
         }
         for parent in &command.detaching {
@@ -147,26 +164,9 @@ impl State {
             }) {
                 continue;
             }
-            let nodes = strings(
-                conn,
-                &format!(
-                    "SELECT node FROM userspace_edges WHERE retainer=?1 ORDER BY node LIMIT {budget}"
-                ),
-                &[&parent.id],
-            )?;
-            budget -= nodes.len();
-            for node in nodes {
-                execute(
-                    conn,
-                    "DELETE FROM userspace_edges WHERE node=?1 AND retainer=?2",
-                    &[&node, &parent.id],
-                )?;
-                execute(
-                    conn,
-                    "UPDATE userspace_nodes SET freed=?2 WHERE id=?1 AND freed='' AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE node=?1)",
-                    &[&node, &command.freed_at],
-                )?;
-            }
+            let edges = held(conn, &parent.id, budget)?;
+            budget -= edges.len();
+            release(conn, &edges, &command.freed_at)?;
         }
         for node in &command.erased {
             execute(
@@ -184,6 +184,18 @@ impl State {
         Ok(())
     }
     #[cfg(test)]
+    fn edges(&self) -> Result<std::collections::BTreeSet<(String, String)>> {
+        let sql = "SELECT node,retainer FROM userspace_edges";
+        let mut query = self.native.conn.prepare(sql)?;
+        let mut edges = std::collections::BTreeSet::new();
+        query.run_with_row_callback(|row| {
+            edges.insert((row.get(0)?, row.get(1)?));
+            Ok(())
+        })?;
+        Ok(edges)
+    }
+    /// That a cleanup did only what it may, and what it did to nodes is right.
+    #[cfg(test)]
     pub(crate) fn verify_cleanup(&self, before: Option<&State>, command: &Command) -> Result<()> {
         command.validate()?;
         let before = before.ok_or_else(|| anyhow::anyhow!("cleanup requires prior state"))?;
@@ -191,78 +203,44 @@ impl State {
             self.flows()? == before.flows()?,
             "cleanup advanced Flow state"
         );
-        for node in &command.erased {
-            let old = before
-                .heap_node(&node.id)?
-                .ok_or_else(|| anyhow::anyhow!("erasure of missing node"))?;
-            ensure!(
-                old.revision == node.revision && old.freed == node.freed && !old.freed.is_empty(),
-                "erasure revision mismatch"
-            );
-            ensure!(self.heap_node(&node.id)?.is_none(), "erased row survived");
-        }
-        let mut budget = command.edge_limit;
-        let mut affected = std::collections::BTreeSet::new();
+        let (old, new) = (before.edges()?, self.edges()?);
+        ensure!(new.is_subset(&old), "cleanup added an edge");
+        let gone: Vec<_> = old.difference(&new).collect();
+        ensure!(gone.len() <= command.edge_limit, "too many edges released");
+        let mut staged = vec![];
         for task in &command.tasks {
             ensure!(before.sweeping_task(task)?, "missing sweeping task");
-            if budget == 0 {
-                break;
-            }
             let owner = crate::heap::retainer(&task.flow, &Viewpoint::parse(&task.viewpoint)?);
-            let nodes = strings(
-                &before.native.conn,
-                &format!(
-                    "SELECT node FROM userspace_edges WHERE retainer=?1 ORDER BY node LIMIT {budget}"
-                ),
-                &[&owner],
-            )?;
-            budget -= nodes.len();
-            for node in nodes {
-                ensure!(!self.heap_edge(&node, &owner)?, "swept edge survived");
-                affected.insert(node);
-            }
-            let remaining = !strings(
-                &self.native.conn,
-                "SELECT node FROM userspace_edges WHERE retainer=?1 LIMIT 1",
-                &[&owner],
-            )?
-            .is_empty();
             ensure!(
-                self.sweeping_task(task)? == remaining,
-                "sweeping task disagrees with remaining edges"
+                self.sweeping_task(task)? || !new.iter().any(|edge| edge.1 == owner),
+                "sweeping task ended before its edges"
             );
+            staged.push(owner);
         }
-        for parent in &command.detaching {
-            if budget == 0 {
-                break;
-            }
-            let old = before
-                .heap_node(&parent.id)?
-                .ok_or_else(|| anyhow::anyhow!("missing detaching parent"))?;
+        let mut affected = std::collections::BTreeSet::new();
+        for (node, retainer) in gone {
             ensure!(
-                old.revision == parent.revision
-                    && old.freed == parent.freed
-                    && !old.freed.is_empty(),
-                "detaching revision mismatch"
+                staged.contains(retainer)
+                    || command
+                        .detaching
+                        .iter()
+                        .any(|parent| parent.id == *retainer),
+                "cleanup released {retainer}"
             );
-            let nodes = strings(
-                &before.native.conn,
-                &format!(
-                    "SELECT node FROM userspace_edges WHERE retainer=?1 ORDER BY node LIMIT {budget}"
-                ),
-                &[&parent.id],
-            )?;
-            budget -= nodes.len();
-            for node in nodes {
-                ensure!(
-                    !self.heap_edge(&node, &parent.id)?,
-                    "detached edge survived"
-                );
-                affected.insert(node);
-            }
+            affected.insert(node.clone());
+        }
+        for node in command.erased.iter().chain(&command.detaching) {
+            let old = before.heap_node(&node.id)?;
             ensure!(
-                self.heap_node(&parent.id)?.as_ref() == Some(&old),
-                "detachment changed parent row"
+                old.as_ref().is_some_and(|old| {
+                    old.revision == node.revision && old.freed == node.freed
+                }) && !node.freed.is_empty(),
+                "cleanup of another allocation"
+            );
+            let kept = command.detaching.contains(node);
+            ensure!(
+                self.heap_node(&node.id)? == old.filter(|_| kept),
+                "wrong row"
             );
         }
         for id in affected {
@@ -270,13 +248,7 @@ impl State {
                 .heap_node(&id)?
                 .ok_or_else(|| anyhow::anyhow!("swept edge has no node"))?;
             ensure!(expected.freed.is_empty(), "retained node already freed");
-            if strings(
-                &self.native.conn,
-                "SELECT node FROM userspace_edges WHERE node=?1 LIMIT 1",
-                &[&id],
-            )?
-            .is_empty()
-            {
+            if !new.iter().any(|edge| edge.0 == id) {
                 expected.freed = command.freed_at.clone();
             }
             ensure!(
@@ -294,28 +266,21 @@ mod tests {
     use crate::{cleanup, event, heap, timeline};
 
     fn reserve(flow: &str, nodes: &[u8]) -> heap::Request {
-        heap::Request {
-            flow: flow.into(),
-            viewpoint: Viewpoint::zero().next(),
-            proofs: BTreeMap::new(),
-            nodes: nodes
-                .iter()
-                .map(|n| {
-                    Ok(heap::Node {
-                        context: Default::default(),
-                        id: heap::node_id(0, 0, &[*n]),
-                        length: 1,
-                        edges: Default::default(),
-                    })
-                })
-                .collect(),
-        }
+        let nodes = nodes.iter().map(|n| heap::Node {
+            context: Default::default(),
+            id: heap::node_id(0, 0, &[*n]),
+            length: 1,
+            edges: Default::default(),
+        });
+        let stage = heap::tests::stage(flow, Viewpoint::first().next());
+        heap::tests::held(stage, nodes.collect())
     }
     fn commit(flow: &str, viewpoint: &str) -> event::FlowCommand {
         event::FlowCommand {
             markers: BTreeMap::from([(
                 flow.into(),
                 event::Marker {
+                    covers: "0".into(),
                     context: Default::default(),
                     edges: Default::default(),
                     verified: Default::default(),
@@ -341,35 +306,34 @@ mod tests {
             viewpoint: viewpoint.into(),
         }
     }
-    fn apply(state: &mut timeline::Basin, prepared: timeline::Prepared) -> Result<()> {
+    fn apply(state: &mut timeline::State, prepared: timeline::Prepared) -> Result<()> {
         let event::Entry::Wal { edit, .. } = event::decode_entry(prepared.bytes())? else {
             unreachable!()
         };
         let base = state
             .database
             .as_ref()
-            .map(|s| s.image.clone())
-            .or_else(|| edit.logical.base.as_ref().map(|b| b.0.clone()))
-            .unwrap();
-        let logical = State::ingest_logical(&base, &edit.logical)?;
+            .map(State::image)
+            .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
+        let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
         state.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
-        assert_eq!(state.database.as_ref().unwrap().image, logical.image);
+        assert_eq!(state.database.as_ref().unwrap().image()?, logical.image()?);
         Ok(())
     }
     fn initialize(
         writer: &mut timeline::Stager,
-        replay: &mut timeline::Basin,
+        replay: &mut timeline::State,
         flows: &[&str],
     ) -> Result<()> {
-        let initial = writer.prepare(flows.iter().map(|f| commit(f, "0")).collect())?;
+        let initial = writer.prepare(flows.iter().map(|f| commit(f, "1")).collect())?;
         apply(replay, initial)?;
-        let tasks = flows.iter().map(|f| task(f, "0")).collect();
+        let tasks = flows.iter().map(|f| task(f, "1")).collect();
         apply(replay, writer.prepare_cleanup(sweep(tasks, 1))?.unwrap())
     }
     #[test]
     fn queued_sweeps_are_bounded_retain_shared_nodes_and_survive_replay() -> Result<()> {
-        let mut writer = timeline::Basin::default().into_stager();
-        let mut replay = timeline::Basin::default();
+        let mut writer = timeline::State::default().into_stager();
+        let mut replay = timeline::State::default();
         initialize(&mut writer, &mut replay, &["f", "g"])?;
         let request = reserve("f", &[1, 2, 3]);
         let (prepared, _) = writer.prepare_heap(&request)?;
@@ -377,7 +341,7 @@ mod tests {
         let (prepared, _) = writer.prepare_heap(&reserve("g", &[1]))?;
         apply(&mut replay, prepared.unwrap())?;
         let prepared =
-            writer.prepare(vec![commit("f", "1"), commit("f", "2"), commit("g", "1")])?;
+            writer.prepare(vec![commit("f", "2"), commit("f", "3"), commit("g", "2")])?;
         let snapshot = prepared.snapshot().unwrap();
         apply(&mut replay, prepared)?;
         let work = cleanup::scan(&snapshot, 16, 32)?;
@@ -390,12 +354,12 @@ mod tests {
         apply(
             &mut replay,
             writer
-                .prepare_cleanup(sweep(vec![task("f", "1")], 1))?
+                .prepare_cleanup(sweep(vec![task("f", "2")], 1))?
                 .unwrap(),
         )?;
         let db = replay.database.as_ref().unwrap();
-        assert!(db.sweeping_task(&task("f", "1"))?);
-        let id = &request.nodes[0].as_ref().unwrap().id;
+        assert!(db.sweeping_task(&task("f", "2"))?);
+        let id = &request.nodes[0].as_ref().unwrap().node.id;
         assert!(
             db.heap_node(id)?.unwrap().freed.is_empty(),
             "another Flow still retains the node"
@@ -403,7 +367,7 @@ mod tests {
         let mut last_snapshot = snapshot;
         for _ in 0..4 {
             if let Some(prepared) = writer.prepare_cleanup(sweep(
-                vec![task("f", "1"), task("f", "2"), task("g", "1")],
+                vec![task("f", "2"), task("f", "3"), task("g", "2")],
                 1,
             ))? {
                 last_snapshot = prepared.snapshot().unwrap();
@@ -426,7 +390,7 @@ mod tests {
             );
         }
         let mut retry = reserve("f", &[1]);
-        retry.viewpoint = Viewpoint::parse("3")?;
+        retry.retainers = vec![heap::tests::stage("f", Viewpoint::parse("4")?)];
         let (prepared, outcome) = writer.prepare_heap(&retry)?;
         assert!(prepared.is_none());
         assert_eq!(outcome.errors[&0].code, "node_freed");
@@ -456,18 +420,42 @@ mod tests {
         assert!(replay.database.as_ref().unwrap().heap_node(id)?.is_some());
         Ok(())
     }
+    /// Commits that share an event end what was staged for the first of them, and a
+    /// commit to one Flow ends nothing of another's.
+    #[test]
+    fn commits_leave_no_staging_area() -> Result<()> {
+        for commits in [&["2"][..], &["2", "3"]] {
+            let mut writer = timeline::State::default().into_stager();
+            let mut replay = timeline::State::default();
+            initialize(&mut writer, &mut replay, &["f", "g"])?;
+            for flow in ["f", "g"] {
+                let (prepared, _) = writer.prepare_heap(&reserve(flow, &[1]))?;
+                apply(&mut replay, prepared.unwrap())?;
+            }
+            let area = |replay: &timeline::State, flow| {
+                replay.database.as_ref().unwrap().staging_area(flow)
+            };
+            assert_eq!(area(&replay, "f")?.unwrap().viewpoint, "2");
+            let other = area(&replay, "g")?;
+            let commits = commits.iter().map(|vp| commit("f", vp)).collect();
+            apply(&mut replay, writer.prepare(commits)?)?;
+            assert_eq!(area(&replay, "f")?, None);
+            assert_eq!(area(&replay, "g")?, other);
+        }
+        Ok(())
+    }
     #[test]
     fn cleanup_frames_match_internal_operation_and_preserve_snapshot() -> Result<()> {
-        let mut writer = timeline::Basin::default().into_stager();
-        let mut replay = timeline::Basin::default();
+        let mut writer = timeline::State::default().into_stager();
+        let mut replay = timeline::State::default();
         initialize(&mut writer, &mut replay, &["f"])?;
         let (prepared, _) = writer.prepare_heap(&reserve("f", &[9]))?;
         apply(&mut replay, prepared.unwrap())?;
-        let prepared = writer.prepare(vec![commit("f", "1")])?;
+        let prepared = writer.prepare(vec![commit("f", "2")])?;
         let old_snapshot = prepared.snapshot().unwrap();
         apply(&mut replay, prepared)?;
-        let mut command = sweep(vec![task("f", "1")], 1);
-        let before = State::from_image(replay.database.as_ref().unwrap().image.clone())?;
+        let mut command = sweep(vec![task("f", "2")], 1);
+        let before = State::from_image(&replay.database.as_ref().unwrap().image()?)?;
         let prepared = writer.prepare_cleanup(command.clone())?.unwrap();
         apply(&mut replay, prepared)?;
         let after = replay.database.as_ref().unwrap();
@@ -475,7 +463,8 @@ mod tests {
         command.freed_at = "2000-01-01T00:00:00Z".into();
         assert!(after.verify_cleanup(Some(&before), &command).is_err());
         let old_work = cleanup::scan(&old_snapshot, 16, 32)?;
-        assert_eq!(old_work.tasks, vec![task("f", "1")]);
+        assert_eq!(old_work.tasks.len(), 1);
+        assert_eq!(old_work.tasks[0], task("f", "2"));
         assert!(
             old_work.freed.is_empty(),
             "background readers keep a stable pre-cleanup view"

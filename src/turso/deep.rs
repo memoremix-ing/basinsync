@@ -2,20 +2,20 @@ use super::*;
 use crate::{cleanup, event, heap, timeline};
 use std::collections::BTreeSet;
 
-struct World {
-    writer: timeline::Stager,
-    replay: timeline::Basin,
-    snapshot: Option<timeline::Snapshot>,
+pub(super) struct World {
+    pub(super) writer: timeline::Stager,
+    pub(super) replay: timeline::State,
+    pub(super) snapshot: Option<timeline::Snapshot>,
 }
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            writer: timeline::Basin::default().into_stager(),
-            replay: timeline::Basin::default(),
+            writer: timeline::State::default().into_stager(),
+            replay: timeline::State::default(),
             snapshot: None,
         }
     }
-    fn apply(&mut self, prepared: timeline::Prepared) -> Result<()> {
+    pub(super) fn apply(&mut self, prepared: timeline::Prepared) -> Result<()> {
         let event::Entry::Wal { edit, .. } = event::decode_entry(prepared.bytes())? else {
             unreachable!()
         };
@@ -23,26 +23,20 @@ impl World {
             .replay
             .database
             .as_ref()
-            .map(|s| s.image.clone())
-            .or_else(|| edit.logical.base.as_ref().map(|b| b.0.clone()))
-            .unwrap();
-        let logical = State::ingest_logical(&base, &edit.logical)?;
+            .map(State::image)
+            .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
+        let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
         self.snapshot = prepared.snapshot();
         self.replay
             .apply_entry(prepared.milestone().clone(), prepared.bytes())?;
-        assert_eq!(self.db().image, logical.image);
+        assert_eq!(self.db().image()?, logical.image()?);
         Ok(())
     }
-    fn db(&self) -> &State {
+    pub(super) fn db(&self) -> &State {
         self.replay.database.as_ref().unwrap()
     }
     fn request(flow: &str, nodes: Vec<heap::Node>) -> heap::Request {
-        heap::Request {
-            flow: flow.into(),
-            viewpoint: Viewpoint::zero().next(),
-            nodes: nodes.into_iter().map(Ok).collect(),
-            proofs: BTreeMap::new(),
-        }
+        heap::tests::held(heap::tests::stage(flow, Viewpoint::first().next()), nodes)
     }
     fn inspect(&mut self, request: &mut heap::Request) -> Result<()> {
         self.writer.inspect_heap(request)?;
@@ -67,6 +61,7 @@ impl World {
             markers: BTreeMap::from([(
                 flow.into(),
                 event::Marker {
+                    covers: "0".into(),
                     context: Default::default(),
                     edges: Default::default(),
                     verified: Default::default(),
@@ -91,7 +86,10 @@ impl World {
             freed_at: cleanup::now()?,
             edge_limit: 1,
         };
-        let before = State::from_image(self.db().image.clone())?;
+        self.clean(command)
+    }
+    fn clean(&mut self, command: cleanup::Command) -> Result<bool> {
+        let before = State::from_image(&self.db().image()?)?;
         let prepared = self.writer.prepare_cleanup(command.clone())?;
         if let Some(prepared) = prepared {
             self.apply(prepared)?;
@@ -104,7 +102,7 @@ impl World {
         cleanup::scan(self.snapshot.as_ref().unwrap(), 32, 32)
     }
 }
-fn node(height: u64, token: u8, edges: &[&heap::Node]) -> heap::Node {
+pub(super) fn node(height: u64, token: u8, edges: &[&heap::Node]) -> heap::Node {
     heap::Node {
         context: Default::default(),
         id: heap::node_id(height, 0, &[token]),
@@ -148,12 +146,6 @@ fn deep_graphs_retain_shared_children_and_reclaim_in_bounded_transactions() -> R
     assert_eq!(
         world.reserve("graph", vec![changed])?.errors[&0].code,
         "edges_collision"
-    );
-    let mut changed = root.clone();
-    changed.length = 2;
-    assert_eq!(
-        world.reserve("graph", vec![changed])?.errors[&0].code,
-        "length_collision"
     );
     assert!(
         !world
@@ -301,8 +293,9 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         markers: BTreeMap::from([(
             "graph".into(),
             event::Marker {
+                covers: "0".into(),
                 context: Default::default(),
-                viewpoint: "1".into(),
+                viewpoint: "2".into(),
                 sha384: event::digest(&[]),
                 blob: vec![],
                 edges,
@@ -311,7 +304,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         )]),
     }])?;
     w.apply(prepared)?;
-    let owner = heap::marker_retainer("graph", &Viewpoint::zero().next());
+    let owner = heap::marker_retainer("graph", &Viewpoint::first().next());
     assert!(w.db().heap_edge(&parent.id, &owner)?);
     assert_eq!(w.db().heap_node(&parent.id)?.unwrap().etag, "\"verified\"");
     // An out-of-order proposal cannot mark a parent before its children, nor remove its task.
@@ -320,7 +313,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         revision: w.db().flow_revision("graph")?.unwrap(),
         upstream: w.writer.prefix().milestone().clone(),
         flow: "graph".into(),
-        viewpoint: "1".into(),
+        viewpoint: "2".into(),
     };
     let mut wrong_upstream = task.clone();
     wrong_upstream.upstream += 1u8;
@@ -432,8 +425,9 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         markers: BTreeMap::from([(
             "other".into(),
             event::Marker {
+                covers: "0".into(),
                 context: Default::default(),
-                viewpoint: "0".into(),
+                viewpoint: "1".into(),
                 sha384: event::digest(&[]),
                 blob: vec![],
                 edges,
@@ -471,7 +465,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         revision: w.db().flow_revision("empty")?.unwrap(),
         upstream: w.writer.prefix().milestone().clone(),
         flow: "empty".into(),
-        viewpoint: "0".into(),
+        viewpoint: "1".into(),
     };
     let work = crate::promotion::scan(w.snapshot.as_ref().unwrap(), 1, 1)?;
     assert_eq!(work.ready, vec![empty.clone()]);

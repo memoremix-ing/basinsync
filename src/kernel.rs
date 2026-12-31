@@ -3,17 +3,27 @@ use crate::object_read::Retrying;
 use crate::{event, heap, lexidecimal::Viewpoint, timeline, turso};
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
+use s3::Bucket;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use turso_core::Connection;
 
+pub mod orders;
 pub mod promotion;
 pub(crate) mod roots;
 
 pub const ID: &str = "kernel.turso";
-pub const YOUNG: &str = "kernelspace/basin/heap/young/";
-pub const OLD: &str = "kernelspace/basin/heap/old/";
-pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK(id=1), milestone TEXT NOT NULL); INSERT INTO basin VALUES(1,'0'); CREATE TABLE kernel_state (id INTEGER PRIMARY KEY CHECK(id=1), next_viewpoint TEXT NOT NULL, activity TEXT NOT NULL); INSERT INTO kernel_state VALUES(1,'0','0'); CREATE TABLE kernelspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, etag TEXT NOT NULL DEFAULT '', promoted DATETIME NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}', sha384 TEXT NOT NULL); CREATE INDEX kernelspace_nodes_freed ON kernelspace_nodes(freed,id); CREATE INDEX kernelspace_nodes_promotion ON kernelspace_nodes(promoted,marked); CREATE TABLE kernelspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node,retainer), CHECK(retainer<node)); CREATE INDEX kernelspace_edges_retainer ON kernelspace_edges(retainer,node); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE kernel_commits (viewpoint TEXT PRIMARY KEY NOT NULL, upstream TEXT NOT NULL, covered TEXT NOT NULL, sha384 TEXT NOT NULL);";
+pub const HEAP: &str = "kernelspace/basin/heap/";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generation {
+    Young,
+    Old,
+}
+use Generation::{Old, Young};
+const TABLES: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK(id=1), milestone TEXT NOT NULL); INSERT INTO basin VALUES(1,'0'); CREATE TABLE kernel_state (id INTEGER PRIMARY KEY CHECK(id=1), next_viewpoint TEXT NOT NULL, activity TEXT NOT NULL); INSERT INTO kernel_state VALUES(1,'1','0'); CREATE TABLE kernelspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, etag TEXT NOT NULL DEFAULT '', promoted DATETIME NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}', sha384 TEXT NOT NULL); CREATE INDEX kernelspace_nodes_freed ON kernelspace_nodes(freed,id); CREATE INDEX kernelspace_nodes_promotion ON kernelspace_nodes(promoted,marked); CREATE TABLE kernelspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node,retainer), CHECK(retainer<node)); CREATE INDEX kernelspace_edges_retainer ON kernelspace_edges(retainer,node); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE kernel_commits (viewpoint TEXT PRIMARY KEY NOT NULL, upstream TEXT NOT NULL, covered TEXT NOT NULL, sha384 TEXT NOT NULL);";
+pub fn schema() -> String {
+    format!("{TABLES} {}", orders::SCHEMA)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -33,13 +43,13 @@ impl Node {
             sha384,
         }
     }
-    pub fn key(&self, generation: &str) -> Result<String> {
+    pub fn key(&self, generation: Generation) -> Result<String> {
         self.validate()?;
-        ensure!(
-            generation == YOUNG || generation == OLD,
-            "invalid KernelSpace generation"
-        );
-        Ok(format!("{generation}{}/{}", self.id, self.revision))
+        let generation = match generation {
+            Young => "young",
+            Old => "old",
+        };
+        Ok(format!("{HEAP}{generation}/{}/{}", self.id, self.revision))
     }
     pub fn validate(&self) -> Result<()> {
         heap::Node {
@@ -124,10 +134,8 @@ impl Graph {
         for node in self.databases.values() {
             node.validate()?;
         }
-        ensure!(
-            self.databases[turso::ID].id != self.databases[ID].id,
-            "duplicate backup node"
-        );
+        let ids: std::collections::BTreeSet<_> = self.databases.values().map(|n| &n.id).collect();
+        ensure!(ids.len() == self.databases.len(), "duplicate backup node");
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -218,6 +226,8 @@ impl From<Commit> for CommitWire {
 pub enum Operation {
     Reserve(Graph),
     Promote(promotion::Change),
+    /// Change the indexes of BulkOrders.
+    Orders(crate::archive::Change),
     Commit {
         command: Commit,
         etags: BTreeMap<String, String>,
@@ -257,13 +267,14 @@ fn retainer(kind: &str, viewpoint: &Viewpoint) -> String {
         viewpoint.lexidecimal()
     )
 }
-fn advancing(conn: &std::sync::Arc<Connection>, graph: &Graph) -> Result<()> {
-    let mut previous = None;
+/// What the latest backup covers.
+pub(crate) fn covered(conn: &std::sync::Arc<Connection>) -> Result<Option<BigUint>> {
+    let mut covered = None;
     turso::rows(
         conn,
         "SELECT covered FROM kernel_commits ORDER BY viewpoint DESC LIMIT 1",
         |row| {
-            previous = Some(
+            covered = Some(
                 crate::lexidecimal::decode(&row.get::<String>(0)?)?
                     .to_biguint()
                     .context("negative backup prefix")?,
@@ -271,7 +282,10 @@ fn advancing(conn: &std::sync::Arc<Connection>, graph: &Graph) -> Result<()> {
             Ok(())
         },
     )?;
-    if let Some(previous) = previous {
+    Ok(covered)
+}
+fn advancing(conn: &std::sync::Arc<Connection>, graph: &Graph) -> Result<()> {
+    if let Some(previous) = covered(conn)? {
         ensure!(
             graph.milestone.parse::<BigUint>()? > previous,
             "backup prefix must advance"
@@ -329,6 +343,7 @@ pub(crate) fn commit(
     ensure!(next(conn)? == viewpoint, "Kernel Viewpoint mismatch");
     command.graph.validate()?;
     advancing(conn, &command.graph)?;
+    orders::settled(conn, &command.graph.milestone.parse()?)?;
     for node in command.graph.databases.values() {
         let mut matched = false;
         turso::rows(
@@ -375,7 +390,8 @@ pub(crate) fn commit(
         q(&index.sha384)
     ))?;
     conn.execute(format!(
-        "INSERT INTO marking_tasks(flow,viewpoint,upstream) VALUES('basin',{},{})",
+        "INSERT INTO marking_tasks(flow,viewpoint,upstream) VALUES({},{},{})",
+        q("basin"),
         q(&viewpoint.lexidecimal()),
         q(&crate::promotion::upstream_key(upstream))
     ))?;
@@ -402,18 +418,18 @@ pub(crate) fn committed(view: &std::sync::Arc<turso::cow::View>) -> Result<Vec<r
 /// Read the immutable revision outside the writer; the transaction rechecks its
 /// descriptor. Young counts only with the reserved length and checksum, but any
 /// object in the old generation is present, whatever young holds.
-pub async fn verify(bucket: &s3::Bucket, graph: &Graph) -> Result<BTreeMap<String, String>> {
+pub async fn verify(bucket: &Bucket, graph: &Graph) -> Result<BTreeMap<String, String>> {
     graph.validate()?;
     let mut etags = BTreeMap::new();
     for node in graph.databases.values() {
         let mut found = None;
         let mut failure = "kernel node is not uploaded";
-        for generation in [YOUNG, OLD] {
+        for generation in [Young, Old] {
             let (head, status) = crate::object_read::if_present(bucket)?
                 .head_retrying(node.key(generation)?)
                 .await?;
             match status {
-                200 if generation == YOUNG
+                200 if generation == Young
                     && (head.content_length != Some(i64::try_from(node.length)?)
                         || head.metadata.as_ref().and_then(|m| m.get("sha384"))
                             != Some(&node.sha384)) =>
@@ -444,26 +460,23 @@ impl std::fmt::Display for CorruptImage {
 }
 impl std::error::Error for CorruptImage {}
 
-/// The image whose bytes the root names, from whichever generation holds it.
+/// The database whose bytes the root names, from whichever generation holds it.
 /// The server reclaims objects by this state, so other bytes are never used.
-pub async fn image(bucket: &s3::Bucket, node: &Node) -> Result<Vec<u8>> {
+pub async fn restore(bucket: &Bucket, name: &str, node: &Node) -> Result<turso::State> {
     let mut corrupt = false;
     // Old first, then young, then old again: promotion DELETEs the young object
     // only after its COPY lands, so a reader that missed both can find the old.
-    for generation in [OLD, YOUNG, OLD] {
-        let response = crate::object_read::if_present(bucket)?
-            .get_retrying(node.key(generation)?)
-            .await?;
-        match response.status_code() {
-            200 => {
-                let bytes = response.as_slice();
-                if event::digest(bytes) == node.sha384 {
-                    return Ok(bytes.to_vec());
-                }
-                corrupt = true;
+    for generation in [Old, Young, Old] {
+        let file = turso::cow::Incoming::new(name)?;
+        let key = node.key(generation)?;
+        match crate::object_read::download(bucket, &key, &file.path).await? {
+            (200, digest) if digest == node.sha384 => {
+                let open = move || turso::State::latest_in(&file.store()?);
+                return tokio::task::spawn_blocking(open).await?;
             }
-            404 | 412 => {}
-            status => anyhow::bail!("kernel node GET returned HTTP {status}"),
+            (200, _) => corrupt = true,
+            (404 | 412, _) => {}
+            (status, _) => anyhow::bail!("kernel node GET returned HTTP {status}"),
         }
     }
     if corrupt {
@@ -473,11 +486,12 @@ pub async fn image(bucket: &s3::Bucket, node: &Node) -> Result<Vec<u8>> {
 }
 
 pub async fn upload(
-    bucket: &s3::Bucket,
+    bucket: &Bucket,
     node: &Node,
-    path: &std::path::Path,
+    mut file: &std::fs::File,
     mut headers: axum::http::HeaderMap,
 ) -> Result<()> {
+    std::io::Seek::rewind(&mut file)?;
     headers.insert(
         axum::http::header::CONTENT_LENGTH,
         node.length.to_string().parse()?,
@@ -486,11 +500,11 @@ pub async fn upload(
         .iter()
         .map(|(k, v)| Ok((k.to_string(), v.to_str()?.to_string())))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let access = crate::range_get::signed_request(bucket, &node.key(YOUNG)?, "PUT", signed).await?;
+    let access = crate::range_get::signed_request(bucket, &node.key(Young)?, "PUT", signed).await?;
     let mut request = bucket
         .http_client()
         .put(&access.url)
-        .body(tokio::fs::File::open(path).await?);
+        .body(tokio::fs::File::from_std(file.try_clone()?));
     for (key, value) in access.headers {
         request = request.header(key, value);
     }
@@ -563,7 +577,7 @@ mod tests {
             graph.encode()?,
             "the layouts must differ to test anything"
         );
-        let command = Commit::from_blob("0".into(), blob.clone())?;
+        let command = Commit::from_blob("1".into(), blob.clone())?;
         assert_eq!(command.graph, graph);
 
         // A round trip through the wire form keeps the bytes and their digest.
@@ -588,7 +602,7 @@ mod tests {
         let wire = |sha384: String, extra: bool| {
             let mut builder = flexbuffers::Builder::default();
             let mut map = builder.start_map();
-            map.push("viewpoint", "0");
+            map.push("viewpoint", "1");
             map.push("sha384", sha384.as_str());
             map.push("blob", flexbuffers::Blob(&blob[..]));
             if extra {

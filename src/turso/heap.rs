@@ -1,5 +1,8 @@
 use super::*;
-use crate::heap::{Allocation, Child, Command, NodeError, Outcome, Request, Reserved, retainer};
+use crate::heap::{
+    Allocation, Child, Command, NodeError, Outcome, Position, Refusal, Request, Reserved, Retainer,
+    invalid_root,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapNode {
@@ -12,6 +15,23 @@ pub struct HeapNode {
     pub promoted: String,
     pub marked: String,
     pub promoted_valid: bool,
+}
+
+/// How long a repeated reservation may go unrecorded.
+const QUIET: time::Duration = time::Duration::HOUR;
+
+/// What is reserved for a Flow's next Viewpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingArea {
+    pub viewpoint: String,
+    pub opened: String,
+    /// When its latest reservation was published.
+    pub heartbeat: String,
+}
+
+fn date(text: &str) -> Result<time::OffsetDateTime> {
+    let format = &time::format_description::well_known::Rfc3339;
+    Ok(time::OffsetDateTime::parse(text, format)?)
 }
 
 impl State {
@@ -94,6 +114,7 @@ impl State {
     }
     pub(crate) fn inspect_heap(&self, request: &mut Request) -> Result<()> {
         for parent in request.nodes.iter().filter_map(|n| n.as_ref().ok()) {
+            let parent = &parent.node;
             if self.heap_node(&parent.id)?.is_some() {
                 continue;
             }
@@ -160,35 +181,64 @@ impl State {
         }
         Ok(None)
     }
-    fn check_reservation(&self, flow: &str, viewpoint: &Viewpoint) -> Result<()> {
-        let Some(latest) = self.latest(flow)? else {
-            anyhow::bail!("heap reservation requires an existing Flow");
-        };
-        ensure!(
-            *viewpoint == latest.next(),
-            "heap reservation Viewpoint mismatch"
-        );
-        Ok(())
+    /// What is staged for the Flow's next Viewpoint, if anything is.
+    pub fn staging_area(&self, flow: &str) -> Result<Option<StagingArea>> {
+        let mut query = (self.native.conn)
+            .prepare("SELECT viewpoint,opened,heartbeat FROM staging_areas WHERE flow=?1")?;
+        let first = NonZeroUsize::new(1).unwrap();
+        query.bind_at(first, Value::build_text(flow.to_owned()))?;
+        let mut area = None;
+        query.run_with_row_callback(|row| {
+            area = Some(StagingArea {
+                viewpoint: row.get(0)?,
+                opened: row.get(1)?,
+                heartbeat: row.get(2)?,
+            });
+            Ok(())
+        })?;
+        Ok(area)
+    }
+    fn refuse_retainer(&self, retainer: &Retainer) -> Result<Option<Refusal>> {
+        Ok(match retainer {
+            Retainer::Stage { flow, viewpoint } => {
+                let latest = self.latest(flow)?;
+                let next = latest.map_or_else(Viewpoint::first, |v| v.next());
+                let mismatch = *viewpoint != next;
+                mismatch.then_some(Refusal::Viewpoint {
+                    next: Position { viewpoint: next },
+                })
+            }
+        })
     }
 
-    pub(super) fn plan_heap(&self, request: &Request) -> Result<(Option<Command>, Outcome)> {
-        self.check_reservation(&request.flow, &request.viewpoint)?;
+    pub(crate) fn plan_heap(&self, request: &Request) -> Result<(Option<Command>, Outcome)> {
         let reserved = crate::cleanup::now()?;
         let mut outcome = Outcome::default();
         let mut planned = BTreeMap::<String, (HeapNode, std::collections::BTreeSet<String>)>::new();
         let mut nodes = BTreeMap::<String, Allocation>::new();
         let mut children = BTreeMap::new();
+        let mut stages = BTreeMap::new();
+        for (index, retainer) in request.retainers.iter().enumerate() {
+            if let Some(refusal) = self.refuse_retainer(retainer)? {
+                outcome.retainers.insert(index, refusal.into());
+            }
+        }
         // A repeat of a durable reservation changes nothing and publishes no event.
-        let owner = retainer(&request.flow, &request.viewpoint);
         let mut changed = false;
         for (index, node) in request.nodes.iter().enumerate() {
-            let node = match node {
-                Ok(node) => node,
+            let (node, roots) = match node {
+                Ok(rooted) => (&rooted.node, &rooted.roots),
                 Err(error) => {
                     outcome.errors.insert(index, error.clone());
                     continue;
                 }
             };
+            if roots.iter().any(|root| {
+                *root >= request.retainers.len() || outcome.retainers.contains_key(root)
+            }) {
+                outcome.errors.insert(index, invalid_root());
+                continue;
+            }
             let current = if let Some(current) = planned.get(&node.id) {
                 Some(current.clone())
             } else if let Some(row) = self.heap_node(&node.id)? {
@@ -263,12 +313,15 @@ impl State {
                 outcome.errors.insert(index, error);
                 continue;
             }
-            let staged = match &current {
-                Some(_) if planned.contains_key(&node.id) => true,
-                Some(_) => self.heap_edge(&node.id, &owner)?,
-                None => false,
-            };
-            changed |= !staged || !verified.is_empty();
+            changed |= current.is_none() || !verified.is_empty();
+            let mut retainers = std::collections::BTreeSet::new();
+            for retainer in roots.iter().map(|root| &request.retainers[*root]) {
+                let key = retainer.key();
+                changed |= !self.heap_edge(&node.id, &key)?;
+                retainers.insert(key);
+                let Retainer::Stage { flow, viewpoint } = retainer;
+                stages.insert(flow.clone(), viewpoint.clone());
+            }
             let current = current.map(|(row, _)| row).unwrap_or_else(|| HeapNode {
                 context: node.context.clone(),
                 revision: uuid::Uuid::new_v4().to_string(),
@@ -291,18 +344,24 @@ impl State {
                     preview: !current.promoted_valid,
                 },
             );
-            nodes.insert(
-                node.id.clone(),
-                Allocation {
-                    context: current.context.clone(),
-                    id: node.id.clone(),
-                    length: node.length,
-                    revision: current.revision.clone(),
-                    edges: node.edges.clone(),
-                },
-            );
+            let allocation = nodes.entry(node.id.clone()).or_insert_with(|| Allocation {
+                context: current.context.clone(),
+                id: node.id.clone(),
+                length: node.length,
+                retainers: Default::default(),
+                revision: current.revision.clone(),
+                edges: node.edges.clone(),
+            });
+            allocation.retainers.extend(retainers);
             planned.insert(node.id.clone(), (current, node.edges.clone()));
             children.extend(verified);
+        }
+        // Except that one now and then shows that a client is still at work.
+        for flow in stages.keys() {
+            changed |= match self.staging_area(flow)? {
+                Some(area) => date(&reserved)? - date(&area.heartbeat)? > QUIET,
+                None => true,
+            };
         }
         for result in outcome.results.values_mut() {
             if children.contains_key(&result.id) {
@@ -310,8 +369,7 @@ impl State {
             }
         }
         let command = changed.then(|| Command {
-            flow: request.flow.clone(),
-            viewpoint: request.viewpoint.decimal(),
+            stages,
             reserved,
             nodes: nodes.into_values().collect(),
             children,
@@ -323,7 +381,18 @@ impl State {
         let conn = &self.native.conn;
         conn.set_portable_logical_changes_enabled(true);
         conn.execute("BEGIN CONCURRENT")?;
-        let owner = retainer(&command.flow, &Viewpoint::parse(&command.viewpoint)?);
+        for (flow, viewpoint) in &command.stages {
+            cleanup::execute(
+                conn,
+                "INSERT INTO flows(id,viewpoint) VALUES(?1,'0') ON CONFLICT(id) DO NOTHING",
+                &[flow],
+            )?;
+            cleanup::execute(
+                conn,
+                "INSERT INTO staging_areas(flow,viewpoint,opened,heartbeat) VALUES(?1,?2,?3,?3) ON CONFLICT(flow) DO UPDATE SET heartbeat=excluded.heartbeat",
+                &[flow, &viewpoint.decimal(), &command.reserved],
+            )?;
+        }
         for (id, child) in &command.children {
             let row = self
                 .heap_node(id)?
@@ -372,27 +441,14 @@ impl State {
                 insert.bind_at(NonZeroUsize::new(i + 1).unwrap(), value)?;
             }
             insert.run_ignore_rows()?;
-            let mut edge=conn.prepare("INSERT INTO userspace_edges(node,retainer) VALUES(?1,?2) ON CONFLICT(node,retainer) DO NOTHING")?;
-            edge.bind_at(
-                NonZeroUsize::new(1).unwrap(),
-                Value::build_text(node.id.clone()),
-            )?;
-            edge.bind_at(
-                NonZeroUsize::new(2).unwrap(),
-                Value::build_text(owner.clone()),
-            )?;
-            edge.run_ignore_rows()?;
-            for child in &node.edges {
-                let mut edge = conn.prepare("INSERT INTO userspace_edges(node,retainer) VALUES(?1,?2) ON CONFLICT(node,retainer) DO NOTHING")?;
-                edge.bind_at(
-                    NonZeroUsize::new(1).unwrap(),
-                    Value::build_text(child.clone()),
+            let held = node.retainers.iter().map(|retainer| (&node.id, retainer));
+            let children = node.edges.iter().map(|child| (child, &node.id));
+            for (node, retainer) in held.chain(children) {
+                cleanup::execute(
+                    conn,
+                    "INSERT INTO userspace_edges(node,retainer) VALUES(?1,?2) ON CONFLICT(node,retainer) DO NOTHING",
+                    &[node, retainer],
                 )?;
-                edge.bind_at(
-                    NonZeroUsize::new(2).unwrap(),
-                    Value::build_text(node.id.clone()),
-                )?;
-                edge.run_ignore_rows()?;
             }
         }
         let mut cursor = conn.prepare("UPDATE basin SET milestone=?1 WHERE id=1")?;
@@ -407,13 +463,22 @@ impl State {
     }
     #[cfg(test)]
     pub(crate) fn verify_heap(&self, before: &State, command: &Command) -> Result<()> {
-        let viewpoint = command.validate()?;
-        before.check_reservation(&command.flow, &viewpoint)?;
-        ensure!(
-            self.latest(&command.flow)? == before.latest(&command.flow)?,
-            "heap reservation advanced Flow cursor"
-        );
-        let owner = retainer(&command.flow, &viewpoint);
+        command.validate()?;
+        for (flow, viewpoint) in &command.stages {
+            let next = (before.latest(flow)?).map_or_else(Viewpoint::first, |v| v.next());
+            ensure!(*viewpoint == next, "heap reservation Viewpoint mismatch");
+            ensure!(
+                self.latest(flow)? == before.latest(flow)?,
+                "heap reservation advanced Flow cursor"
+            );
+            let area = self.staging_area(flow)?;
+            ensure!(
+                area.is_some_and(
+                    |a| a.viewpoint == viewpoint.decimal() && a.heartbeat == command.reserved
+                ),
+                "heap reservation left no activity"
+            );
+        }
         for node in &command.nodes {
             let previous = before.heap_node(&node.id)?;
             let mut expected = previous.unwrap_or_else(|| HeapNode {
@@ -445,10 +510,12 @@ impl State {
                 self.heap_node(&node.id)?.as_ref() == Some(&expected),
                 "recovered heap node mismatch"
             );
-            ensure!(
-                self.heap_edge(&node.id, &owner)?,
-                "missing recovered staging edge"
-            );
+            for retainer in &node.retainers {
+                ensure!(
+                    self.heap_edge(&node.id, retainer)?,
+                    "missing recovered retainer edge"
+                );
+            }
         }
         Ok(())
     }
@@ -459,41 +526,47 @@ mod tests {
     use super::*;
     #[test]
     fn reservation_context_is_immutable_before_upload_and_after_recovery() -> Result<()> {
-        let state = crate::heap::tests::seeded(&["first", "other"])?
-            .database
-            .unwrap();
+        let seeded = crate::heap::tests::seeded(&["first", "other"])?;
+        let (native, store) = seeded.database.unwrap().branch(None)?;
+        let state = State { native, view: None };
         let mut first = request("first", b"immutable-context-token", 4);
-        first.nodes[0].as_mut().unwrap().context =
+        first.nodes[0].as_mut().unwrap().node.context =
             crate::heap::canonical_context(&BTreeMap::from([
                 ("Kind".into(), "0x-literal".into()),
                 ("owner".into(), "alice".into()),
             ]))?;
-        let matching = first.nodes[0].as_ref().unwrap().clone();
+        let matching = first.nodes[0].as_ref().unwrap().node.clone();
         let mut changed = matching.clone();
         changed.context.insert("owner".into(), "bob".into());
-        first
-            .nodes
-            .extend([Ok(changed.clone()), Ok(matching.clone())]);
+        let rooted = |node: &crate::heap::Node| {
+            Ok(crate::heap::Rooted {
+                roots: [0].into(),
+                node: node.clone(),
+            })
+        };
+        first.nodes.extend([rooted(&changed), rooted(&matching)]);
         let (command, result) = state.plan_heap(&first)?;
         assert_eq!(result.results.keys().copied().collect::<Vec<_>>(), [0, 2]);
         assert_eq!(result.errors[&1].code, "context_collision");
         let command = command.unwrap();
         state.transact_heap("2", &command)?;
         state.native.checkpoint()?;
+        store.seal();
         let mut mismatch = request("other", b"immutable-context-token", 4);
-        mismatch.nodes = vec![Ok(changed)];
-        for candidate in [&state, &State::from_image(state.native.image()?)?] {
+        mismatch.nodes = vec![rooted(&changed)];
+        let reopened = State::latest_in(&store)?;
+        for candidate in [&state, &reopened] {
             let (mutation, result) = candidate.plan_heap(&mismatch)?;
             assert!(mutation.is_none() && result.results.is_empty());
             assert_eq!(result.errors[&0].code, "context_collision");
-            assert!(!candidate.heap_edge(&matching.id, &retainer("other", &mismatch.viewpoint))?);
+            assert!(!candidate.heap_edge(&matching.id, &mismatch.retainers[0].key())?);
             assert_eq!(
                 candidate.heap_node(&matching.id)?.unwrap().context,
                 matching.context
             );
-            mismatch.nodes = vec![Ok(matching.clone())];
+            mismatch.nodes = vec![rooted(&matching)];
             assert!(candidate.plan_heap(&mismatch)?.1.errors.is_empty());
-            mismatch.nodes[0].as_mut().unwrap().context.clear();
+            mismatch.nodes[0].as_mut().unwrap().node.context.clear();
             assert_eq!(
                 candidate.plan_heap(&mismatch)?.1.errors[&0].code,
                 "context_collision"
@@ -501,6 +574,7 @@ mod tests {
             mismatch.nodes[0]
                 .as_mut()
                 .unwrap()
+                .node
                 .context
                 .insert("owner".into(), "bob".into());
         }
@@ -508,18 +582,56 @@ mod tests {
     }
     fn request(flow: &str, token: &[u8], length: u64) -> Request {
         use base64::Engine;
-        Request::parse(serde_json::json!({"flow":flow,"viewpoint":"0x1","nodes":[{"auth":[0,0,format!("0*{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token))],"length":length,"edges":[]}]}).to_string().as_bytes(),&crate::heap::Limits::default()).unwrap()
+        Request::parse(serde_json::json!({"retainers":[[0,"stage",{"flow":flow,"viewpoint":"0x2"}]],"nodes":[{"roots":[0],"auth":[0,0,format!("0*{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token))],"length":length,"edges":[]}]}).to_string().as_bytes(),&crate::heap::Limits::default()).unwrap()
+    }
+    /// Any reservation shows that a client is at work, but one that changes nothing is
+    /// recorded only when none has been for an hour.
+    #[test]
+    fn repeats_are_recorded_hourly() -> Result<()> {
+        let state = crate::heap::tests::seeded(&["f"])?;
+        let state = state.database.unwrap().writable()?;
+        let ago = |minutes| {
+            let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+            at.format(&time::format_description::well_known::Rfc3339)
+        };
+        let idle = |minutes| -> Result<()> {
+            let sql = "UPDATE staging_areas SET opened=?1,heartbeat=?1";
+            cleanup::execute(&state.native.conn, sql, &[&ago(minutes)?])
+        };
+        let staged = request("f", b"node", 4);
+        state.transact_heap("2", &state.plan_heap(&staged)?.0.unwrap())?;
+        idle(59)?;
+        assert!(state.plan_heap(&staged)?.0.is_none());
+        idle(61)?;
+        let mut refused = request("f", b"node", 4);
+        let node = &mut refused.nodes[0].as_mut().unwrap().node;
+        node.context.insert("owner".into(), "bob".into());
+        assert!(state.plan_heap(&refused)?.0.is_none());
+        let before = state.staging_area("f")?.unwrap();
+        let repeat = state.plan_heap(&staged)?.0.unwrap();
+        state.transact_heap("3", &repeat)?;
+        let after = state.staging_area("f")?.unwrap();
+        assert_eq!(
+            (after.opened, after.heartbeat),
+            (before.opened, repeat.reserved)
+        );
+        assert!(state.plan_heap(&staged)?.0.is_none());
+        // One that adds a node is recorded with it, however recent the last.
+        idle(1)?;
+        let more = state.plan_heap(&request("f", b"another", 4))?.0.unwrap();
+        state.transact_heap("4", &more)?;
+        assert_eq!(state.staging_area("f")?.unwrap().heartbeat, more.reserved);
+        Ok(())
     }
     #[test]
     fn collision_flags_retainer_uniqueness_and_edge_ordering() -> Result<()> {
-        let state = crate::heap::tests::seeded(&["f-snow", "f-rain", "g"])?
-            .database
-            .unwrap();
+        let state = crate::heap::tests::seeded(&["f-snow", "f-rain", "g"])?;
+        let state = state.database.unwrap().writable()?;
         let request = request("f-snow", b"node-access-token", 4);
         let (command, outcome) = state.plan_heap(&request)?;
         assert!(outcome.results[&0].write && outcome.results[&0].preview);
         state.transact_heap("2", &command.unwrap())?;
-        let id = &request.nodes[0].as_ref().unwrap().id;
+        let id = &request.nodes[0].as_ref().unwrap().node.id;
         let original = state.heap_node(id)?.unwrap();
         // A repeat changes nothing, so it plans no transaction; another Flow adds its staging edge.
         assert!(state.plan_heap(&request)?.0.is_none());
@@ -529,8 +641,8 @@ mod tests {
         state.transact_heap("3", &command.unwrap())?;
         assert_eq!(state.heap_node(id)?.unwrap(), original);
         assert!(state.plan_heap(&elsewhere)?.0.is_none());
-        let wrong = super::tests::request("g", b"node-access-token", 5);
-        let (command, outcome) = state.plan_heap(&wrong)?;
+        let longer = super::tests::request("g", b"node-access-token", 5);
+        let (command, outcome) = state.plan_heap(&longer)?;
         assert!(command.is_none());
         assert_eq!(outcome.errors[&0].code, "length_collision");
         state.native.conn.execute(format!(
