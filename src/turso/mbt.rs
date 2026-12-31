@@ -9,7 +9,8 @@
 //!
 //! `BASINSYNC_MBT_TRACES` (default 40) deepens a run; `QUINT_SEED` reproduces one.
 use super::*;
-use crate::{cleanup, event, heap, promotion, timeline};
+use crate::{cleanup, compaction, event, heap, promotion, timeline};
+use anyhow::Context;
 use quint_connect::{Driver, Result, State as SpecState, Step, switch};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -53,6 +54,8 @@ struct HeapState {
     sweeping: BTreeSet<i64>,
     marking: BTreeSet<i64>,
     signs: BTreeSet<i64>,
+    oldest: i64,
+    kept: i64,
 }
 
 struct HeapDriver {
@@ -247,6 +250,7 @@ impl HeapDriver {
             id: self.id(name),
             revision: row.revision,
             freed: row.freed,
+            promoted: !row.promoted.is_empty(),
         })
     }
     fn sweep(&mut self, vp: i64) -> Result {
@@ -274,6 +278,75 @@ impl HeapDriver {
         let mut command = Self::cleanup_command()?;
         command.erased.push(freed);
         self.cleanup(command)
+    }
+
+    fn compaction(&mut self, step: compaction::Step) -> Result {
+        let prepared = self.writer.prepare_compaction(&compaction::Command {
+            flow: FLOW.into(),
+            step,
+            at: cleanup::now()?,
+            edge_limit: 1,
+        })?;
+        ensure!(prepared.is_some(), "a step without effect");
+        self.apply(prepared)
+    }
+    /// How far compaction has come, and the first marker that is left.
+    fn compacted(&self) -> Result<(compaction::Progress, i64)> {
+        let Some(db) = self.db() else {
+            return Ok((Default::default(), 1));
+        };
+        let conn = &db.native.conn;
+        let all = compaction::Erasure {
+            viewpoint: Viewpoint::default(),
+            until: self.next_viewpoint()?,
+            span: compaction::Span {
+                after: 0u8.into(),
+                through: 0u8.into(),
+            },
+        };
+        let left = super::compaction::markers(conn, FLOW, &all, 1)?;
+        let kept = left.first().map_or(Ok(1), |kept| kept.decimal().parse())?;
+        Ok((super::compaction::progress(conn, FLOW)?, kept))
+    }
+    fn compact(&mut self, vp: i64) -> Result {
+        let viewpoint = Viewpoint::parse(&vp.to_string())?;
+        self.compaction(compaction::Step::Ask {
+            viewpoint: viewpoint.clone(),
+            recheck: cleanup::now()?,
+        })?;
+        self.compaction(compaction::Step::Begin {
+            viewpoint,
+            floor: vec![],
+            kept: vec![],
+            recheck: cleanup::now()?,
+        })?;
+        self.finish()
+    }
+    /// Release what the first marker holds, a node at a time.
+    fn forget(&mut self) -> Result {
+        let (_, kept) = self.compacted()?;
+        let through = Viewpoint::parse(&kept.to_string())?;
+        let erasures = self.erasures()?.into_iter();
+        let mut erasures = erasures.filter(|erasure| through < erasure.until);
+        let erasure = erasures.next().context("nothing is to be erased")?;
+        let erasure = erasure.viewpoint;
+        self.compaction(compaction::Step::Markers { erasure, through })?;
+        self.finish()
+    }
+    fn erasures(&self) -> Result<Vec<compaction::Erasure>> {
+        let db = self.db().context("no database")?;
+        super::compaction::erasures(&db.native.conn, FLOW)
+    }
+    /// End what has nothing left to erase.
+    fn finish(&mut self) -> Result {
+        for erasure in self.erasures()? {
+            let conn = &self.db().context("no database")?.native.conn;
+            if super::compaction::markers(conn, FLOW, &erasure, 1)?.is_empty() {
+                let (erasure, recheck) = (erasure.viewpoint, cleanup::now()?);
+                self.compaction(compaction::Step::Done { erasure, recheck })?;
+            }
+        }
+        Ok(())
     }
 
     fn promotion(&mut self, command: promotion::Command) -> Result {
@@ -374,6 +447,17 @@ impl Driver for HeapDriver {
                 self.signs.insert(vp);
             },
             completeTask(vp: i64) => self.complete(vp)?,
+            landOldErase(n: String, rev: i64) => {
+                // Only what the server knows to be there is deleted.
+                let freed = &self.erasing[&(n.clone(), rev)];
+                ensure!(freed.promoted, "no DELETE of an old object");
+                self.old.remove(&(n, rev));
+            },
+            serverCompact(vp: i64) => self.compact(vp)?,
+            unsign(vp: i64) => {
+                self.signs.remove(&vp);
+            },
+            serverForget => self.forget()?,
         })
     }
 }
@@ -435,6 +519,8 @@ impl SpecState<HeapDriver> for HeapState {
             sweeping: driver.tasks("sweeping_tasks")?,
             marking: driver.tasks("marking_tasks")?,
             signs: driver.signs.clone(),
+            oldest: driver.compacted()?.0.viewpoint.decimal().parse()?,
+            kept: driver.compacted()?.1,
         })
     }
 }

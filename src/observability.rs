@@ -349,6 +349,18 @@ fn sample_userspace(snapshot: &crate::timeline::Snapshot) -> Result<()> {
     sample_queue(
         &user,
         "userspace",
+        "compaction",
+        "SELECT count(*),min(prioritized) FROM compaction_tasks",
+    )?;
+    sample_queue(
+        &user,
+        "userspace",
+        "erasure",
+        "SELECT count(*),min(prioritized) FROM erasure_tasks",
+    )?;
+    sample_queue(
+        &user,
+        "userspace",
         "freed",
         "SELECT count(*),min(freed) FROM userspace_nodes WHERE freed>''",
     )?;
@@ -390,7 +402,14 @@ pub async fn sample_loop(
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let kernel = ["marking", "promotion"].map(|queue| ("kernelspace", queue));
-    let user = ["sweeping", "marking", "freed", "promotion"];
+    let user = [
+        "sweeping",
+        "marking",
+        "compaction",
+        "erasure",
+        "freed",
+        "promotion",
+    ];
     for (space, queue) in kernel
         .into_iter()
         .chain(user.map(|queue| ("userspace", queue)))

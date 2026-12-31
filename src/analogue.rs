@@ -217,6 +217,21 @@ impl Index {
         Ok(self.boundary(usize::try_from(lowest - &self.lowest)?)
             ..self.boundary(usize::try_from(highest - &self.lowest)?))
     }
+    /// That of a BulkOrder with only its events after `after` and through `through`.
+    pub fn part(&self, after: &BigUint, through: &BigUint) -> Result<Self> {
+        let lowest = after + 1u8;
+        let events = self.range(&lowest, &(through + 1u8))?;
+        let kept = usize::try_from(&lowest - &self.lowest)?
+            ..usize::try_from(through + 1u8 - &self.lowest)?;
+        let ends = self.ends[kept.clone()].iter();
+        Ok(Self {
+            coordinate: &self.coordinate + events.start,
+            lowest,
+            ends: ends.map(|end| end - events.start).collect(),
+            strengths: within(&self.strengths, &kept),
+            leases: within(&self.leases, &kept),
+        })
+    }
     /// Its message, a BulkManifest.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let query = Query {

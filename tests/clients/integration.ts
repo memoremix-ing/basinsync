@@ -421,7 +421,7 @@ try {
     const restored=await server(name);assert.equal((await fullStatus(restored.url,mixed)).latest?.viewpoint,1n);await stop(restored.process);
     console.log("put of success: portable Flow IDs normalize across APIs and recovery, reject unsafe characters, and fit direct object keys at 160 characters");
   });
-  assert.deepEqual(await epilogueStatus(writer.url,flowA),{latest:null});
+  assert.deepEqual(await epilogueStatus(writer.url,flowA),{latest:null,origin:null});
   await mismatch(await commit(writer.url,flowA,a,2n),1n);
   for (const kind of ["missing-details","missing-covers","null-covers","missing-leases","unnamed-leases","another-leases","duplicate-details","missing-flow","nul-flow","long-flow","missing-blob","duplicate-blob","unknown-part","legacy-part","unknown-details","decimal","number","negative","missing-viewpoint","missing-digest","missing-edges","hex-digest","array-digest","wrong-digest","short-digest","long-digest","malformed-json","duplicate-property","unescaped-flow","invalid-base64"]) {
     const data = form(flowA,a,1n);
@@ -486,12 +486,12 @@ try {
   }
   await accepted(writer.url,flowA,a,1n);
   await mismatch(await commit(writer.url,flowA,bytes("replacement"),1n),2n);
-  assert.deepEqual(await epilogueStatus(observer.url,flowA),{latest:{viewpoint:1n}},"running observer replays Timeline");
-  assert.deepEqual(await epilogueStatus(observer.url,flowB),{latest:null});
+  assert.deepEqual(await epilogueStatus(observer.url,flowA),{latest:{viewpoint:1n},origin:null},"running observer replays Timeline");
+  assert.deepEqual(await epilogueStatus(observer.url,flowB),{latest:null,origin:null});
   await accepted(writer.url,flowB,new Uint8Array([0,255,128]),1n);
   await accepted(observer.url,flowB,new Uint8Array(),2n);
   await accepted(writer.url,flowA,bytes("independent Flow"),2n);
-  assert.deepEqual(await epilogueStatus(writer.url,flowB),{latest:{viewpoint:2n}});
+  assert.deepEqual(await epilogueStatus(writer.url,flowB),{latest:{viewpoint:2n},origin:null});
 
   const flows = ["red","blue","0","constructor"];
   const count = Number(process.env.STRESS_COMMITS ?? 1025);
@@ -546,7 +546,7 @@ try {
   const startup=trace.slice(start);
   assert.equal(startup.filter(r=>r.method==="GET"&&r.url.searchParams.get("prefix")===objectKeys.timeline).length,1);
   assert.equal(startup.filter(r=>r.method==="GET"&&r.url.pathname.includes(`/${objectKeys.timeline}`)).length,eventCount,"replay the entire Timeline");
-  for(const [flow,v] of replayed) assert.deepEqual(await epilogueStatus(writer.url,flow),{latest:{viewpoint:v}});
+  for(const [flow,v] of replayed) assert.deepEqual(await epilogueStatus(writer.url,flow),{latest:{viewpoint:v},origin:null});
   assert(trace.some(r=>r.url.searchParams.get("prefix")===objectKeys.basinEpilogue),"read the Basin recovery anchor before writing");
   await accepted(writer.url,flowA,bytes("after recovery"),3n);
   await stop(writer.process);await stop(observer.process);
@@ -638,7 +638,7 @@ try {
       await status(await statusRequest,503);
       assert.equal(await timeout(app.process.exited),1);assert.equal(puts,1,"queued batch never uploads after failure");
       const restored=await server(batchBucket);
-      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:4n}});
+      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:4n},origin:null});
       await status(await commit(restored.url,flow,a,5n),201);await stop(restored.process);
     }else{
       assert.equal((await statusRequest).status,200);
@@ -646,7 +646,7 @@ try {
       assert.deepEqual(entriesAt(await get(batchBucket,2n)).map(e=>e.marker.viewpoint),["5"]);
       modernRoot=stored;await stop(app.process);
       const restored=await server(batchBucket);
-      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:5n}});await stop(restored.process);
+      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:{viewpoint:5n},origin:null});await stop(restored.process);
     }
     await proxy.service.stop(true);
     });
@@ -686,13 +686,13 @@ try {
     }
     assert.equal(peak,1,"only one conditional publication may be active");
     if(fault==="none"){
-      assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:3n}});assert.equal(puts,3);
+      assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:3n},origin:null});assert.equal(puts,3);
       for(let n=1;n<=3;n++)assert.equal(markerAt(await get(pipelineBucket,BigInt(n)),flow).viewpoint,String(n));
       await stop(app.process);
     }else{
       await status(await latest,503);assert.equal(puts,1);assert.equal(await timeout(app.process.exited),1);
       const restored=await server(pipelineBucket);
-      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:fault==="after"?{viewpoint:1n}:null});
+      assert.deepEqual(await epilogueStatus(restored.url,flow),{latest:fault==="after"?{viewpoint:1n}:null,origin:null});
       await status(await commit(restored.url,flow,a,fault==="after"?2n:1n),201);await stop(restored.process);
     }
     await proxy.service.stop(true);
@@ -715,7 +715,7 @@ try {
     await Bun.sleep(30);assert.equal(conflictDone,false);assert.equal(statusDone,false);
     second.resolve();await status(await next,fail?503:201);
     if(fail){await status(await conflict,503);await status(await latest,503);assert.equal(await timeout(app.process.exited),1);}
-    else{await mismatch(await conflict,3n);assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:2n}});await stop(app.process);}
+    else{await mismatch(await conflict,3n);assert.deepEqual(positions(parse(await (await latest).text())),{latest:{viewpoint:2n},origin:null});await stop(app.process);}
     assert.equal(puts,2,"mismatch-only work must not create an event");await proxy.service.stop(true);
     });
   }
@@ -745,7 +745,7 @@ try {
     const sockets=await Promise.all(Array.from({length:64},()=>new Promise<ReturnType<typeof createConnection>>((yes,no)=>{
       const socket=createConnection({host:"127.0.0.1",port},()=>{socket.write(`PUT /api/v0/epilogue HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 1024\r\n\r\n`);yes(socket)});socket.once("error",no);
     })));
-    try{await Bun.sleep(30);assert.deepEqual(await timeout(epilogueStatus(app.url,"idle"),3000),{latest:null})}finally{for(const socket of sockets)socket.destroy()}
+    try{await Bun.sleep(30);assert.deepEqual(await timeout(epilogueStatus(app.url,"idle"),3000),{latest:null,origin:null})}finally{for(const socket of sockets)socket.destroy()}
     await status(await commit(app.url,"idle",a,1n),201);await stop(app.process);
   });
   // Dropping an HTTP caller after admission does not cancel its owned batch.
@@ -756,7 +756,7 @@ try {
     const abort=new AbortController();
     const [request]=await admit(app,()=>fetch(`${app.url}/api/v0/epilogue`,{method:"PUT",body:form("disconnected",a,1n),signal:abort.signal}));
     await timeout(entered.promise);abort.abort();await assert.rejects(request);gate.resolve();
-    assert.deepEqual(await epilogueStatus(app.url,"disconnected"),{latest:{viewpoint:1n}});
+    assert.deepEqual(await epilogueStatus(app.url,"disconnected"),{latest:{viewpoint:1n},origin:null});
     await status(await commit(app.url,"disconnected",a,2n),201);await stop(app.process);await proxy.service.stop(true);
   });
   for(const fault of ["version","format","parent","bootstrap","wal","logical","command-order"]){
@@ -789,8 +789,8 @@ try {
   const validEvent = encodeEvent(markers, legacyEditsAt(capturedBytes));
   await seed(fixture,1n,validEvent);
   const restored=await server(fixture);
-  assert.deepEqual(await epilogueStatus(restored.url,flowA),{latest:{viewpoint:1n}});
-  assert.deepEqual(await epilogueStatus(restored.url,flowB),{latest:{viewpoint:1n}});
+  assert.deepEqual(await epilogueStatus(restored.url,flowA),{latest:{viewpoint:1n},origin:null});
+  assert.deepEqual(await epilogueStatus(restored.url,flowB),{latest:{viewpoint:1n},origin:null});
   await status(await commit(restored.url,flowA,a,1n<<128n),409);
   await status(await commit(restored.url,flowA,a,2n),201);
   await stop(restored.process);
@@ -840,7 +840,7 @@ try {
   await status(await commit(failed.url,"f",a,1n),503);
   assert.equal(await timeout(failed.process.exited),1);assert.equal(puts,1);
   const recovered=await server(uncertain);
-  assert.deepEqual(await epilogueStatus(recovered.url,"f"),{latest:{viewpoint:1n}});
+  assert.deepEqual(await epilogueStatus(recovered.url,"f"),{latest:{viewpoint:1n},origin:null});
   await status(await commit(recovered.url,"f",a,2n),201);
   await stop(recovered.process);
   });
@@ -944,7 +944,7 @@ try {
       }else assert.equal(lists.length,0,"an absent successor avoids all LIST operations");
       return payload(state);
     }
-    assert.deepEqual(await checkedStatus("absent"),{latest:null});
+    assert.deepEqual(await checkedStatus("absent"),{latest:null,origin:null});
     const writer=await server(b);
     await status(await commit(writer.url,"known",a,1n),201);
     assert.deepEqual(await latestBlob((await checkedStatus("known",true)).latest!),a);
@@ -953,7 +953,7 @@ try {
     const pending=(await checkedStatus("known",true)).latest!;
     assert.equal(pending.viewpoint,2n);assert(pending.headers?.Range);
     assert.deepEqual(await latestBlob(pending),bytes("next"));
-    assert.deepEqual(await checkedStatus("empty"),{latest:{viewpoint:1n,covers:0n,length:0}});
+    assert.deepEqual(await checkedStatus("empty"),{latest:{viewpoint:1n,covers:0n,length:0},origin:null});
     // Leave this observer behind a newer snapshot, then evict the events it covers.
     await status(await commit(writer.url,"known",bytes("third"),3n),201);
     await status(await commit(writer.url,"known",bytes("fourth"),4n),201);
@@ -972,7 +972,7 @@ try {
     await status(await commit(suffixWriter.url,"known",bytes("suffix"),5n),201);
     const suffix=(await checkedStatus("known",true)).latest!;
     assert.equal(suffix.viewpoint,5n);assert.deepEqual(await latestBlob(suffix),bytes("suffix"));
-    assert.deepEqual(await checkedStatus("absent"),{latest:null});
+    assert.deepEqual(await checkedStatus("absent"),{latest:null,origin:null});
     await stop(suffixWriter.process);await stop(observer.process);
   });
   // Probe freshness is Basin-wide; status cache hits never extend the window.
@@ -984,19 +984,19 @@ try {
     function probes(){return reads.filter(r=>r.method==="HEAD"&&r.url.pathname.includes(`/${objectKeys.timeline}`));}
     reads.length=0;
     const initial=await fullStatus(observer.url,"external");
-    assert.equal(initial.timelines.basin.milestone,0n);assert.deepEqual(payload(initial),{latest:null});
+    assert.equal(initial.timelines.basin.milestone,0n);assert.deepEqual(payload(initial),{latest:null,origin:null});
     assert.equal(probes().length,1,"first status probes immediately");
     const written=await commit(writer.url,"external",a,1n);
     const receipt=parse<CommitResponse>(await written.clone().text());
     assert.equal(receipt.timelines.basin.milestone,1n);await status(written,201);
     reads.length=0;
     const stale=await fullStatus(observer.url,"external");
-    assert.deepEqual(payload(stale),{latest:null});
+    assert.deepEqual(payload(stale),{latest:null,origin:null});
     assert(stale.timelines.basin.milestone<receipt.timelines.basin.milestone,"a different instance exposes its older causal prefix");
-    assert.deepEqual(payload(await fullStatus(observer.url,"another-flow")),{latest:null});
+    assert.deepEqual(payload(await fullStatus(observer.url,"another-flow")),{latest:null,origin:null});
     assert.equal(reads.length,0,"all Flows reuse the recent Basin check");
     await Bun.sleep(1600);
-    assert.deepEqual(payload(await fullStatus(observer.url,"external")),{latest:null});
+    assert.deepEqual(payload(await fullStatus(observer.url,"external")),{latest:null,origin:null});
     assert.equal(reads.length,0,"cache hits do not probe");
     await Bun.sleep(1600);
     const refreshed=await fullStatus(observer.url,"external");
@@ -1081,7 +1081,7 @@ try {
     const refused=await reserved(await reserveHeap(app.url,flow,1n,input.slice(1,5)));
     assert.equal(refused.results,null);assert.equal(Object.keys(refused.errors!).length,4);
     assert.equal(refused.timelines.basin.milestone,0n,"a request that reserves nothing creates no Flow");
-    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null});
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null,origin:null});
     await createFlows(app.url,flow);
     const response=await reserved(await reserveHeap(app.url,flow,2n,input));
     assert.equal(response.timelines.basin.milestone,2n);
@@ -1171,15 +1171,15 @@ try {
     const response=await reserveHeap(app.url,flow,1n,[input]);await status(response.clone(),200);
     const result=parse<HeapResponse>(await response.text());assert.equal(result.timelines.basin.milestone,1n);
     const revision=(await materializedRevisions(b))[flow];assert(revision,"the Flow has its revision already");
-    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null});
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null,origin:null});
     await mismatch(await commit(app.url,flow,bytes("early"),2n),1n);
     await stop(app.process);
     app=await server(b);
-    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null},"a recovered Flow still has no CommitMarker");
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null,origin:null},"a recovered Flow still has no CommitMarker");
     const write=result.results![0].actions.write!;
     const put=await fetch(write.url,{method:"PUT",headers:write.headers,body:bytes("staged")});assert(put.ok,await put.text());
     await status(await commit(app.url,flow,bytes("first"),1n,undefined,[{auth:input.auth,length:input.length}]),201);
-    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:1n}});
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:1n},origin:null});
     assert.equal((await materializedRevisions(b))[flow],revision,"committing keeps the Flow's revision");
     await stop(app.process);
   });
@@ -1438,7 +1438,7 @@ try {
     const parentActions=(await reserve("stage",[parent])).results![0].actions;assert(parentActions.preview);
     const parentId=new URL(parentActions.preview.url).pathname.split(`/${objectKeys.userHeap}young/`)[1]!.split("/").slice(0,-1).join("/");
     const missing=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length}]);await status(missing.clone(),422);assert.equal(parse<ApiError>(await missing.text()).error,"child_missing");
-    assert.deepEqual(await epilogueStatus(app.url,"graph"),{latest:null});
+    assert.deepEqual(await epilogueStatus(app.url,"graph"),{latest:null,origin:null});
     const unknown=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:auth(0,"unknown"),length:1}]);await status(unknown.clone(),422);assert.equal(parse<ApiError>(await unknown.text()).error,"child_unknown");
     await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length},{auth:leaf.auth,length:leaf.length}]),422);
     await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[129,0,bytes("too-high")],length:1}]),422);
@@ -1537,7 +1537,7 @@ try {
     const next=(await eventually(()=>reserve("replacement"),r=>!!r.results)).results![0].actions;assert(next.write);assert.notEqual(new URL(next.write.url).pathname,target);
     r=await fetch(next.write.url,{method:"PUT",headers:next.write.headers,body:bytes("x")});assert(r.ok);gate.resolve();
     const rejected=await pending;await status(rejected.clone(),422);assert.equal(parse<ApiError>(await rejected.text()).error,"child_changed");
-    assert.deepEqual(await epilogueStatus(app.url,"marker"),{latest:null});
+    assert.deepEqual(await epilogueStatus(app.url,"marker"),{latest:null,origin:null});
     await status(await commit(app.url,"marker",bytes("retry"),1n,undefined,[{auth:node.auth,length:node.length}]),201);
     await stop(app.process);
   });
@@ -1601,7 +1601,7 @@ try {
     assert.deepEqual(objects.map(o=>o.Key),[await flowKey(b,flow,1n),await flowKey(b,flow,2n),await signKey(b,flow,1n),await signKey(b,flow,2n)].sort());
     app=await server(b,proxy.url,{BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     await Bun.sleep(50);assert.equal((await basinBackup(b))!.key,cp.key,"idle restart does not back up its own bookkeeping");
-    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:2n}});await stop(app.process);
+    assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:2n},origin:null});await stop(app.process);
   });
 
   await scenario("0zg3 shallow heap", "JSON0 context validation, Timeline metadata retention, ambiguous replication, revision-scoped keys, and snapshot-only Flow recovery", async () => {

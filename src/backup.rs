@@ -4,7 +4,7 @@ use crate::{
     archive::{self, Upkeep, Wanted},
     epilogue, event, kernel,
     lexidecimal::Viewpoint,
-    timeline::Snapshot,
+    timeline::{self, Snapshot},
     turso,
 };
 use anyhow::{Context, Result, ensure};
@@ -80,6 +80,29 @@ async fn replicate_flows(bucket: &Bucket, snapshot: &Snapshot) -> Result<()> {
         "backup prefix disagrees with Timeline"
     );
     Ok(())
+}
+
+/// Copy one marker from its event in the Basin.
+pub(crate) async fn replicate_marker(
+    bucket: &Bucket,
+    (flow, revision): (&str, &uuid::Uuid),
+    viewpoint: &Viewpoint,
+    location: &turso::Location,
+) -> Result<()> {
+    let key = timeline::key(&location.upstream)?;
+    let response = crate::object_read::if_present(bucket)?
+        .get_retrying(key)
+        .await?;
+    ensure!(
+        response.status_code() == 200,
+        "marker's Timeline GET returned HTTP {}",
+        response.status_code()
+    );
+    let viewpoint = viewpoint.decimal();
+    let markers = markers(response.as_slice())?.remove(flow);
+    let mut markers = markers.unwrap_or_default().into_iter();
+    let marker = markers.find(|marker| marker.viewpoint == viewpoint);
+    epilogue::replicate(bucket, flow, revision, &marker.context("no such marker")?).await
 }
 
 pub(crate) async fn internal(

@@ -43,6 +43,7 @@ pub(crate) fn settings() -> Settings {
             nodes: 32,
             concurrency: 4,
             marking: 16,
+            recheck: Duration::from_secs(3600),
         },
         batch_max: 4,
         batch_wait: Duration::from_millis(2),
@@ -166,9 +167,12 @@ pub(crate) fn id(n: u64) -> Vec<u8> {
 /// What every delta leaves its Flow at, and the only leases that it relies on.
 pub(crate) const STRENGTH: &[u8] = b"strength";
 fn leases() -> Leases {
+    only(STRENGTH)
+}
+fn only(lease: &[u8]) -> Leases {
     Leases {
-        min: STRENGTH.into(),
-        max: STRENGTH.into(),
+        min: lease.into(),
+        max: lease.into(),
     }
 }
 pub(crate) fn at(milestone: u64, last: u64) -> Position {
@@ -179,6 +183,10 @@ pub(crate) fn at(milestone: u64, last: u64) -> Position {
 }
 /// Per Flow, its Milestone, the number of its last event, and those to append.
 pub(crate) fn request(flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
+    request_at(STRENGTH, flows)
+}
+/// One whose deltas leave their Flows at some other strength.
+pub(crate) fn request_at(strength: &[u8], flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
     let appends = flows
         .iter()
         .map(|&(flow, milestone, last, events)| {
@@ -186,8 +194,8 @@ pub(crate) fn request(flows: &[(&str, u64, u64, &[u64])]) -> Vec<u8> {
                 at: at(milestone, last),
                 update: events.last().map(|&n| id(n)).unwrap_or_default(),
                 events: events.iter().map(|&n| event(n)).collect(),
-                strength: STRENGTH.into(),
-                leases: (!events.is_empty()).then(leases),
+                strength: strength.into(),
+                leases: (!events.is_empty()).then(|| only(strength)),
             };
             (flow.to_owned(), append)
         })

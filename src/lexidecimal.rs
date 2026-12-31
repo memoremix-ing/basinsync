@@ -140,6 +140,10 @@ impl Viewpoint {
         Ok(Self(value))
     }
 
+    pub fn from_lexidecimal(text: &str) -> Result<Self> {
+        let value = decode(text)?.to_biguint();
+        Ok(Self(value.context("negative viewpoint")?))
+    }
     pub fn lexidecimal(&self) -> String {
         encode(&BigInt::from(self.0.clone()))
     }
@@ -161,6 +165,14 @@ impl Viewpoint {
     }
     pub fn next(&self) -> Self {
         Self(&self.0 + 1u8)
+    }
+    /// The one before, if it is not zero.
+    pub fn before(&self) -> Self {
+        Self(&self.0 - 1u8)
+    }
+    /// One halfway to another that is not before it.
+    pub fn between(&self, last: &Self) -> Self {
+        Self((&self.0 + &last.0) / 2u8)
     }
 
     /// Its key in an Epilogue whose keys start with `prefix`.

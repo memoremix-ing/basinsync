@@ -19,7 +19,7 @@ use std::{collections::HashMap, sync::Mutex};
 use tokio::time::{Instant, timeout};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Reads open at once, on all connections.
 const READS: usize = 4096;
@@ -161,6 +161,8 @@ impl AsRef<[u8]> for Held {
 enum Step {
     Refused(basinsync::auth::Refusal),
     Unrecorded,
+    /// The Flow has let go of what comes next, through this Milestone.
+    Compacted(BigUint),
     /// The Flow has no more that is wanted.
     Nothing(Arc<Found>),
     Next(Arc<Found>, Room),
@@ -308,6 +310,12 @@ impl Read<'_> {
                     size = larger;
                     continue;
                 }
+                // It never stops being so.
+                Step::Compacted(through) => {
+                    let through = basinsync::deltaflow::positive(&through);
+                    let why = format!("the Flow is compacted through Milestone {through}");
+                    return self.fail(Code::Compacted, &why).await;
+                }
                 // Another server may have more to say, or something else.
                 _ if self.fresh.is_none() => match self.endpoint.door.caught_up().await {
                     Ok(milestone) => {
@@ -411,6 +419,7 @@ impl Read<'_> {
             let lasts = gate.lasts(&edition.auth, key.as_ref());
             let step = match edition.find(&request, &after, size)? {
                 Look::Unrecorded => Step::Unrecorded,
+                Look::Compacted(through) => Step::Compacted(through),
                 Look::Larger(size) => Step::Larger(size),
                 Look::Found(found) if found.part.is_none() => Step::Nothing(found),
                 Look::Found(found) => Step::Next(found, room),

@@ -1,9 +1,16 @@
+[branching-protocol]: <branching-protocol.md>
 [bulk-manifest]: <glossary/bulk-manifest.md>
+[bulk-order]: <glossary/bulk-order.md>
 [commit-marker]: <glossary/commit-marker.md>
+[compaction-protocol]: <compaction-protocol.md>
 [deltaflow-protocol]: <deltaflow-protocol.md>
 [epilogue-protocol]: <epilogue-protocol.md>
 [flow]: <glossary/flow.md>
+[flow-compaction]: <glossary/flow-compaction.md>
+[flow-lock]: <glossary/flow-lock.md>
+[flow-reads]: <flow-reads.md>
 [heap-protocol]: <heap-protocol.md>
+[kept-range]: <glossary/kept-range.md>
 [leasing-window]: <glossary/leasing-window.md>
 [milestone]: <glossary/milestone.md>
 [node]: <glossary/node.md>
@@ -15,8 +22,9 @@
 An event that a client *appends*[~][deltaflow-protocol] to a *Flow*[~][flow] may refer to
 *Heap nodes*[~][node] before any
 *CommitMarker*[~][commit-marker] does. A *leasing window*[~][leasing-window] retains
-them, however long a *marker*[~][commit-marker] that covers that event takes. No lease expires by the
-clock: the *Flow's*[~][flow] *strength*[~][strength] passes it.
+them until a *marker*[~][commit-marker] covers that event and those before it are
+*compacted*[~][flow-compaction] away. No lease expires by the clock: the
+*Flow's*[~][flow] *strength*[~][strength] passes it.
 
 ## Clients
 
@@ -53,25 +61,49 @@ the current *strength*[~][strength] again. A client whose lease was passed reser
 same *nodes*[~][node] with a stronger one, and uploads again those that are gone.
 
 A lease serves only events and *markers*[~][commit-marker] of its own *Flow*[~][flow], which
-`leases` names.
+`leases` names. A *branch*[~][branching-protocol] makes its own.
 
 The `min` lets the server refuse a lease that the *Flow*[~][flow] has passed: for a delta, by the
 *Flow's*[~][flow] *strength*[~][strength] now, and for a *marker*[~][commit-marker], by that
-after the event it covers. The `max` is for whatever keeps an event or a
-*marker*[~][commit-marker] for longer than what follows it: with the `min`, it bounds the leases
-to keep with that.
+after the event it covers. Both ends matter once a *branch*[~][branching-protocol] keeps the event
+or the *marker*[~][commit-marker] for longer than what follows it. They bound what is kept with
+it: a `max` that is too low may lose *nodes*[~][node] that the branch needs, and a range that is too
+wide keeps more than it does. Leases that no event relied on are kept
+too if they fall between those that some did, so reserve with *strengths*[~][strength] that rise
+with time.
 
 The server doesn't look into events or states. It can't tell when an event refers to a
 *node*[~][node] without a lease that it needed, or a *marker*[~][commit-marker] leaves out an edge or
-a lease. It accepts them, and once leases are released, the *node*[~][node] may go while they can
-still be read.
+a lease. It accepts them, and the *node*[~][node] may go while they can still be read.
+
+A lease that no event relied on otherwise goes with the rest. One as strong as its
+*Flow*[~][flow] stays until the *Flow*[~][flow] is stronger.
 
 ## Release
 
-Neither a commit nor its *sweeping task*[~][sweeping-task] releases a lease. So that whoever
-discards history can tell which it may, *BulkManifests*[~][bulk-manifest] record what each event left its *Flow*[~][flow] at
-and the `leases` that it relies on, and `marker_ranges` those of each
-*marker*[~][commit-marker]. Every event after one that a *marker*[~][commit-marker] covers, and that
-*marker*[~][commit-marker] itself, was accepted with a `min` no lower than the
-*strength*[~][strength] there, so once no one starts from before that *marker*[~][commit-marker], weaker
-leases can go. As `covers` never falls, neither does that *strength*[~][strength].
+Only *compacting*[~][compaction-protocol] a *Flow*[~][flow] releases its leases, never a
+commit or its *sweeping task*[~][sweeping-task]. The *Flow's*[~][flow] *floor* is its
+*strength*[~][strength] after the event that the *marker*[~][commit-marker] it was last compacted
+to covers, or as it was before if that covers no event, or none that the round before didn't. No
+weaker lease can be reserved.
+
+Release the leases below the floor, except in the *band* of each
+*range that is kept*[~][kept-range] for a branch: from the lowest `min` to the highest `max` in the
+`leases` of its *marker*[~][commit-marker] and its events, both inclusive. Do so only once a
+*read*[~][flow-reads] is refused every event that is to go, and no *marker*[~][commit-marker] that
+is to go is left. If a round keeps every range, that is when the next one, or the end of a
+*lock*[~][flow-lock], has something to erase.
+
+This is safe because the *marker*[~][commit-marker] compacted to, and every event and
+*marker*[~][commit-marker] after it, was accepted with a `min` no lower than the
+*strength*[~][strength] at the covered event; the band has every lease that a kept event or its
+*marker*[~][commit-marker] relies on; and *markers*[~][commit-marker] retain the rest of what
+their states need. So a
+reader can start from any *marker*[~][commit-marker] that is left, and every *node*[~][node]
+that this or a later event it can read refers to is still retained. As `covers` never
+falls, neither does the floor.
+
+Floors and bands follow from published *markers*[~][commit-marker] and events that they cover, which
+never change. So whoever compacts may learn them at any time after, and from any copy: here from
+`marker_ranges` and the *BulkManifests*[~][bulk-manifest] of the *Flow's*[~][flow]
+*BulkOrders*[~][bulk-order].

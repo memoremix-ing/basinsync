@@ -6,8 +6,11 @@ export type Timelines = { basin: { milestone: bigint } };
 export type ApiResponse<T> = T & { timelines: Timelines };
 export type CommitResponse = ApiResponse<Position>;
 export type LatestMarker = Position & { covers: bigint; length: number; url?: string; headers?: Record<string,string> };
+/** Where a branch came from, and which of the source's markers is kept for it, if it needs one. */
+export type Origin = { source: string; milestone: bigint; base: bigint | null };
 export type EpilogueStatus = ApiResponse<{
   latest: LatestMarker | null;
+  origin: Origin | null;
 }>;
 export type ViewpointMismatch = ApiResponse<{ next: Position }>;
 export type ApiError = ApiResponse<{ error: string; message: string; covers?: bigint; strength?: Uint8Array }>;
@@ -20,7 +23,7 @@ export const leases = (flow:string,min:Uint8Array,max=min):Leases => Buffer.comp
 export type Retainer = [version:0,kind:"stage",{flow:string;viewpoint:bigint}]|[version:0,kind:"lease",{flow:string;strength:Uint8Array}];
 /** `roots` has indices into the retainers of its reservation. A node that is there already may be named by its id alone. */
 export type Rooted = (HeapNode|Edge & {edges:null}) & {roots:number[]};
-export type RetainerError = {code:string;message:string;next?:Position};
+export type RetainerError = {code:string;message:string;next?:Position;strength?:Uint8Array};
 export type HeapResponse = ApiResponse<{
   retainers:Record<number,RetainerError>|null;
   errors:Record<number,{code:string;message:string}>|null;

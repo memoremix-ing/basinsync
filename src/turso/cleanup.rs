@@ -52,12 +52,17 @@ pub(super) fn held(
     Ok(edges.collect())
 }
 pub(super) fn execute(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Result<()> {
+    let values = values.iter().map(|value| (*value).to_owned());
+    execute_values(conn, sql, values.map(Value::build_text))
+}
+pub(super) fn execute_values(
+    conn: &Arc<Connection>,
+    sql: &str,
+    values: impl IntoIterator<Item = Value>,
+) -> Result<()> {
     let mut q = conn.prepare(sql)?;
-    for (i, value) in values.iter().enumerate() {
-        q.bind_at(
-            NonZeroUsize::new(i + 1).unwrap(),
-            Value::build_text((*value).to_owned()),
-        )?;
+    for (i, value) in values.into_iter().enumerate() {
+        q.bind_at(NonZeroUsize::new(i + 1).unwrap(), value)?;
     }
     q.run_ignore_rows()?;
     Ok(())
@@ -203,6 +208,12 @@ impl State {
             self.flows()? == before.flows()?,
             "cleanup advanced Flow state"
         );
+        for flow in before.flows()?.keys() {
+            ensure!(
+                self.floor(flow)? == before.floor(flow)?,
+                "cleanup changed a Flow's floor"
+            );
+        }
         let (old, new) = (before.edges()?, self.edges()?);
         ensure!(new.is_subset(&old), "cleanup added an edge");
         let gone: Vec<_> = old.difference(&new).collect();

@@ -79,12 +79,13 @@ pub async fn confirm_signs(
             running.spawn(
                 async move {
                     let result = async {
-                        let key = crate::epilogue::flow_promotion_key(
-                            &task.flow,
-                            &task.revision,
+                        crate::epilogue::confirm_flow_sign(
+                            &bucket,
+                            (&task.flow, &task.revision),
                             &Viewpoint::parse(&task.viewpoint)?,
-                        )?;
-                        crate::epilogue::confirm_promotion_sign(&bucket, &key, &task.upstream).await
+                            &task.upstream,
+                        )
+                        .await
                     }
                     .await;
                     match result {
@@ -319,14 +320,8 @@ pub async fn promote_one(bucket: &s3::Bucket, node: &Node) -> Result<()> {
             "heap promotion has no verified destination"
         );
     }
-    let response = bucket
-        .delete_object(heap::key(heap::YOUNG, &node.id, &node.revision))
-        .await?;
-    ensure!(
-        matches!(response.status_code(), 200..=299 | 404),
-        "young heap DELETE failed"
-    );
-    Ok(())
+    let young = heap::key(heap::YOUNG, &node.id, &node.revision);
+    crate::object_read::delete(bucket, &young).await
 }
 pub async fn promote(bucket: &s3::Bucket, nodes: Vec<Node>, concurrency: usize) -> Vec<Node> {
     let mut pending = nodes.into_iter();

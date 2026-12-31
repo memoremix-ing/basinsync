@@ -55,7 +55,7 @@ try{
       [400,"invalid_request","{"],[400,"invalid_request",{secret:"mine"}],[400,"invalid_request",{name:1}],[400,"invalid_request",{name:"0"}],
       [400,"invalid_request",{grants:[{relation:"writer"}]}],[400,"invalid_request",{disabled:null}],
       [422,"invalid_key",{name:""}],[422,"invalid_key",{expires:"soon"}],[422,"invalid_key",{grants:many(101)}],
-      [422,"invalid_key",{grants:[{relation:"owner",object:"flow:one"}]}],[422,"invalid_key",{grants:[{relation:"admin",object:"flow:one"}]}],
+      [422,"invalid_key",{grants:[{relation:"owner",object:"flow:one"}]}],
       [422,"invalid_key",{grants:[{relation:"writer",object:"flow:Upper"}]}],[422,"invalid_key",{grants:[...many(1),...many(1)]}],
     ];
     for(const [expected,error,fields] of cases)for(const [method,path] of [["PATCH",`/${id}`],["POST",""]]){
@@ -100,7 +100,7 @@ try{
     assert.deepEqual([await allowed(on("flow:a")),await allowed(on("flow:z","appender")),await allowed(on(EVERY,"admin"))],[true,true,false]);
     await assert.rejects(fga.write({deletes:tuples}),FgaApiValidationError);
     await fga.write({deletes:tuples},{conflict:{onMissingDeletes:ClientWriteRequestOnMissingDeletes.Ignore}});
-    for(const wrong of [on("flow:a","datashed"),on("flow:a","admin"),{...on("flow:a"),user:"key:0000000000000000"},{...on("flow:a"),user:EVERY},{user:EVERY,relation:"datashed",object:"flow:a"},on("other:a"),{...on("flow:e"),condition:{name:"c"}}])
+    for(const wrong of [on("flow:a","datashed"),on("flow:a","owner"),{...on("flow:a"),user:"key:0000000000000000"},{...on("flow:a"),user:EVERY},{user:EVERY,relation:"datashed",object:"flow:a"},on("other:a"),{...on("flow:e"),condition:{name:"c"}}])
       await assert.rejects(fga.write({writes:[wrong]}),FgaApiValidationError,JSON.stringify(wrong));
     await assert.rejects(client(ADMIN,"00000000000000000000000002").getStore(),FgaApiNotFoundError);
     await assert.rejects(client("bsk_unknown").getStore(),FgaApiAuthenticationError);

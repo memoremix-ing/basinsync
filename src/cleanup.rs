@@ -11,6 +11,8 @@ pub struct Freed {
     pub id: String,
     pub revision: String,
     pub freed: String,
+    /// Whether it has an object of the old generation.
+    pub promoted: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Command {
@@ -87,18 +89,19 @@ pub fn scan(snapshot: &crate::timeline::Snapshot, tasks: usize, nodes: usize) ->
             work.tasks.push(Task { flow: row.get(0)?, viewpoint: row.get(1)? }); Ok(())
         })?;
     conn.prepare(format!(
-        "SELECT id,revision,freed FROM userspace_nodes WHERE freed>'' AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE node=userspace_nodes.id) AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE retainer=userspace_nodes.id) ORDER BY freed,id LIMIT {nodes}"
+        "SELECT id,revision,freed,promoted FROM userspace_nodes WHERE freed>'' AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE node=userspace_nodes.id) AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE retainer=userspace_nodes.id) ORDER BY freed,id LIMIT {nodes}"
     ))?
     .run_with_row_callback(|row| {
         work.freed.push(Freed {
             id: row.get(0)?,
             revision: row.get(1)?,
             freed: row.get(2)?,
+            promoted: !row.get::<&str>(3)?.is_empty(),
         });
         Ok(())
     })?;
-    conn.prepare(format!("SELECT id,revision,freed FROM userspace_nodes WHERE freed>'' AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE node=userspace_nodes.id) AND EXISTS(SELECT 1 FROM userspace_edges WHERE retainer=userspace_nodes.id) ORDER BY freed,id LIMIT {nodes}"))?
-        .run_with_row_callback(|row| { work.detaching.push(Freed {id:row.get(0)?,revision:row.get(1)?,freed:row.get(2)?}); Ok(()) })?;
+    conn.prepare(format!("SELECT id,revision,freed,promoted FROM userspace_nodes WHERE freed>'' AND NOT EXISTS(SELECT 1 FROM userspace_edges WHERE node=userspace_nodes.id) AND EXISTS(SELECT 1 FROM userspace_edges WHERE retainer=userspace_nodes.id) ORDER BY freed,id LIMIT {nodes}"))?
+        .run_with_row_callback(|row| { work.detaching.push(Freed {id:row.get(0)?,revision:row.get(1)?,freed:row.get(2)?,promoted:!row.get::<&str>(3)?.is_empty()}); Ok(()) })?;
     conn.execute("COMMIT")?;
     Ok(work)
 }
@@ -117,28 +120,21 @@ pub async fn erase(bucket: &s3::Bucket, nodes: Vec<Freed>, concurrency: usize) -
             let bucket = bucket.clone();
             running.spawn(
                 async move {
-                    let key = crate::heap::key(crate::heap::YOUNG, &node.id, &node.revision);
-                    let timer = crate::observability::Timer::new("delete", "userspace");
-                    let response = bucket.delete_object(key).await;
-                    timer.finish(
-                        response
-                            .as_ref()
-                            .is_ok_and(|r| matches!(r.status_code(), 200..=299 | 404)),
-                    );
-                    match response {
-                        Ok(r) if matches!(r.status_code(), 200..=299 | 404) => Some(node),
-                        Ok(r) => {
-                            tracing::warn!(
-                                status = r.status_code(),
-                                "young heap deletion deferred"
-                            );
-                            None
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "young heap deletion deferred");
-                            None
+                    let mut generations = vec![crate::heap::YOUNG];
+                    if node.promoted {
+                        generations.push(crate::heap::OLD);
+                    }
+                    for generation in generations {
+                        let key = crate::heap::key(generation, &node.id, &node.revision);
+                        let deleted = crate::object_read::delete(&bucket, &key);
+                        let deleted =
+                            crate::observability::measured("delete", "userspace", deleted);
+                        if let Err(error) = deleted.await {
+                            tracing::warn!(%error, "heap deletion deferred");
+                            return None;
                         }
                     }
+                    Some(node)
                 }
                 .in_current_span(),
             );

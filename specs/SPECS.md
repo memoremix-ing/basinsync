@@ -8,7 +8,8 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   recovery, and compaction;
 - `timeline.qnt`: the Basin Timeline's pipeline, races, catch-up, anchors, and
   recovery;
-- `heap.qnt`: reservations, sweeping, reclamation, marking, promotion, and signs;
+- `heap.qnt`: reservations, sweeping, reclamation, marking, promotion, signs, and what a
+  compaction releases;
 - `heap_server.qnt` and `timeline_server.qnt`: the Heap and Timeline narrowed to
   the choices this server makes deterministically, for the `quint-connect`
   drivers that replay them against it (`../.docs/development.md` lists them);
@@ -28,6 +29,25 @@ and converged on 2026-12-10; change a protocol here before changing the server.
 - `reads.qnt`: reading a Flow from any server, following `../docs/flow-reads.md`:
   links and what a server's own disk has, with backups, grants that change, servers
   that are behind, and recovery. It has no driver or clean room yet;
+- `leases.qnt`: Heap nodes that a Flow's events rely on before any CommitMarker, and the
+  compaction that releases them, but for those that a kept range needs, following
+  `../docs/lease-protocol.md`. It takes the pipeline from `deltaflow.qnt` and reclamation
+  from `heap.qnt`, and has no driver or clean room yet;
+- `compaction.qnt`: compacting a Flow, following `../docs/compaction-protocol.md`: rounds,
+  the ranges that locks keep, erasure tasks that shorten BulkOrders on either side, DELETEs
+  and uploads that land late, tombstones, and servers that stop between any two steps. It
+  leaves leases to `leases.qnt` and freed nodes to `heap.qnt`, and has no driver or clean
+  room yet;
+- `branching.qnt`: branches of a Flow, and branches of those, following
+  `../docs/branching-protocol.md`: branch points with no marker after them yet, what each
+  branch can still read, its first marker, and compactions that keep what is locked until
+  it no longer is. It takes erasing a range as one step, and has no driver or clean room
+  yet;
+- `branch_leases.qnt`: what the states and events of branches, and of a branch of a branch,
+  refer to, following `../docs/branching-protocol.md` and `../docs/lease-protocol.md`: markers
+  that leave nodes to leases, nodes that events drop, first markers, and compactions of any of
+  the Flows. It has what clients must do and what the server refuses, takes a round as two
+  steps, and has no driver or clean room yet;
 - `orders.qnt`: that enough happens, where the others check that nothing wrong does. Once
   servers stop failing, every client event reaches a BulkOrder, and the servers then stop
   journaling too. It follows `../docs/basin-backup.md`;
@@ -45,11 +65,30 @@ reject their traces. Mutants marked `internal` show only in private state, and
 TLC checks each `temporal live_…` property, in every behaviour of its spec's model:
 up to 2 client events, two servers, and 2 failures in `orders`. `check.py` always runs it.
 
+`compaction` shows why a round first copies the marker that stays into the Epilogue: deleting
+BulkOrders before that leaves whoever has only the bucket nowhere to start.
+
+`branching` shows why a lock names a Milestone, not a marker: one committed after the branch
+was made may cover less than the branch starts from, and the range to keep is then its.
+
+`leases` shows why leases go only with the last of a Flow's erasure tasks: another task's
+events and markers can still be read, and may rely on any lease that no range keeps. It also shows why
+`covers` must not fall from one marker to the next: compacting to the earlier one would
+release what a reader of the later one still needs.
+
+`branch_leases` shows why a marker has to state the leases that it leaves nodes to: no kept event
+need rely on them, so a band of the events alone loses them. It also shows why a branch relies
+only on leases of its own. Its source's stronger ones go while the lock is held, and those that are
+kept go once it ends. The strength that a branch starts with only has the server refuse the
+source's deltas there; without it, nodes are still safe if clients do as they must.
+
 `quint verify` (Apalache) finds no violation of `safety` in any behaviour of up
 to 5 steps of `epilogue` and `timeline` and 6 of `heap` (for kit v2, `epilogue`
 takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
 minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes.
-`deltaflow` and `follower` have none in 3 steps; more were not tried of either.
+`deltaflow` and `follower` have none in 3 steps, `branching` and `leases` none in 5, and
+`compaction` none in 6; more were not tried of any. `branch_leases` has
+none in 3 from any of its start states, in up to 20 minutes, and 5 did not finish in 40.
 Deeper behaviour is only simulated.
 
 ## History

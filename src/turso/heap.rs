@@ -213,9 +213,11 @@ impl State {
                     next: Position { viewpoint: next },
                 })
             }
-            Retainer::Lease { flow, .. } => {
-                (self.flow_revision(flow)?.is_none()).then_some(Refusal::Missing {})
-            }
+            Retainer::Lease { flow, strength } => match floor(&self.native.conn, flow)? {
+                None => Some(Refusal::Missing {}),
+                Some(least) if *strength < least => Some(Refusal::Strength { strength: least }),
+                Some(_) => None,
+            },
         })
     }
 

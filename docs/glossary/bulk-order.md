@@ -1,6 +1,7 @@
 [analogue]: <analogue.md>
 [bulk-manifest]: <bulk-manifest.md>
 [byte-coordinate]: <byte-coordinate.md>
+[compaction-protocol]: <../compaction-protocol.md>
 [crc32c]: <crc32c.md>
 [delta-event]: <delta-event.md>
 [envbuf]: <envbuf.md>
@@ -22,4 +23,5 @@ outer footer and copy its complete *EnvBuf*[~][envbuf] unchanged, preserving all
 S3 metadata records cumulative *CRC32C*[~][crc32c] at the order's start and
 exclusive event end; footer bytes are excluded.
 A *Flow's*[~][flow] order also ends with a whole delta, and has the lowercase hexadecimal
-*update id*[~][update-id] of that one in `x-amz-meta-update-id`.
+*update id*[~][update-id] of that one in `x-amz-meta-update-id`, unless a
+*compaction*[~][compaction-protocol] shortened it at its end.

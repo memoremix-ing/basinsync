@@ -59,7 +59,7 @@ def check_live(path, properties):
 
 def mutate(source, mutant):
     """Apply a mutant's replacements; each must match exactly once."""
-    edits = [mutant[1:3]] + ([mutant[4:6]] if len(mutant) > 4 else [])
+    edits = [mutant[1:3], *zip(mutant[4::2], mutant[5::2])]
     for old, new in edits:
         if source.count(old) != 1:
             return None
@@ -69,7 +69,7 @@ def mutate(source, mutant):
 
 if __name__ == "__main__":
     mutants = json.loads((here / "mutants.json").read_text())
-    for name in args.specs or ["epilogue", "timeline", "heap", "rsocket", "deltaflow", "follower", "auth", "reads", "orders"]:
+    for name in args.specs or ["epilogue", "timeline", "heap", "rsocket", "deltaflow", "follower", "auth", "reads", "leases", "compaction", "branching", "branch_leases", "orders"]:
         path = here / f"{name}.qnt"
         source = path.read_text()
         report(quint("typecheck", path)[0] == "ok", f"{name} typechecks")

@@ -9,6 +9,7 @@
 [deltaflow-protocol]: <deltaflow-protocol.md>
 [envbuf]: <glossary/envbuf.md>
 [epilogue]: <glossary/epilogue.md>
+[epilogue-compaction]: <glossary/epilogue-compaction.md>
 [etag]: <glossary/etag.md>
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
@@ -118,7 +119,8 @@ the *markers*[~][commit-marker] after it, and serves the covered ones from their
 *conditional creation*[~][conditional-write]; preserve *context*[~][context] metadata, add
 `x-amz-meta-sha384` with the blob's hexadecimal *SHA-384*[~][sha384] and `x-amz-meta-covers`
 with the decimal *Milestone*[~][milestone] it *covers*[~][lease-protocol], and verify existing
-bytes, context, and `covers` on retry.
+bytes, context, and `covers` on retry. A *tombstone*[~][tombstone] there means that the
+*Flow*[~][flow] was *compacted*[~][epilogue-compaction] first: leave it.
 Competing backup workers adopt the winning *Viewpoint*[~][viewpoint] and retry at
 their next interval, keeping
 backed-up *Milestones*[~][milestone] increasing: `commitkernel` names the next

@@ -557,6 +557,26 @@
     "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "pushed metadata"]
   },
   {
+    "name": "compaction: BulkOrders without an erased event go",
+    "edits": [["src/compaction.rs", "if !flow_orders::has_erased(&conn, flow, order)? {", "if !flow_orders::has_erased(&conn, flow, order)? && false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_keeps_what_it_needs_until_its_first_marker"]
+  },
+  {
+    "name": "compaction: a quiet Flow is looked at again at once",
+    "edits": [["src/compaction.rs", "rows::recheck(&conn, flow)?.filter(|due| *due <= now)", "rows::recheck(&conn, flow)?.filter(|due| *due <= now || true)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_quiet_flow_is_looked_at_again"]
+  },
+  {
+    "name": "compaction: what no row has is taken for erased",
+    "edits": [["src/flow_orders.rs", "(&order.highest - 1u8).min(compacted(conn, flow)?.milestone);", "&order.highest - 1u8;"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "compaction: only what one LIST finds is deleted",
+    "edits": [["src/compaction.rs", "        let mut over = false;\n", "        let mut over = true;\n"]],
+    "cargo": ["test", "--locked", "--lib", "compaction::tests::only_what_has_events_to_go_is_deleted"]
+  },
+  {
     "name": "rsocket: a peer whose turn has not come is taken for silent",
     "edits": [["rsocket/src/memory.rs", "self.input().waiting ||", "self.input().waiting && false ||"]],
     "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "long_messages_take_turns"]
@@ -591,7 +611,7 @@
   },
   {
     "name": "auth: status needs no grant",
-    "edits": [["src/server_pipeline.rs", "                .map_err(Failure::from))\n        };\n        let (basin", "                .map_err(Failure::from)\n                .or(Ok::<_, Failure>(())))\n        };\n        let (basin"]],
+    "edits": [["src/server_pipeline.rs", "if let Err(refusal) = gate.decide(&basin.auth, key.as_ref(), needs) {", "if let (Err(refusal), true) = (gate.decide(&basin.auth, key.as_ref(), needs), false) {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
   },
   {
@@ -743,7 +763,7 @@
     "name": "auth: a status shows more than its grants cover",
     "edits": [
       ["src/server_pipeline.rs", "        let (basin, found) = self.look(false, look).await?;\n        let result", "        let (mut basin, found) = self.look(false, look).await?;\n        let result"],
-      ["src/server_pipeline.rs", "            Ok(_) => {\n                let latest", "            Ok(_) => {\n                self.stager = Some(basin.into_stager());\n                basin = self.refreshed(true).await?;\n                let latest"]
+      ["src/server_pipeline.rs", "            (Ok(()), None) => {\n                let latest", "            (Ok(()), None) => {\n                self.stager = Some(basin.into_stager());\n                basin = self.refreshed(true).await?;\n                let latest"]
     ],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::a_status_shows_nothing_newer_than_its_grants"]
   },
@@ -884,7 +904,7 @@
   },
   {
     "name": "reads: any Flow is taken to exist",
-    "edits": [["src/flow_reads.rs", "        let Some((revision, last)) = found.into_iter().next() else {\n            return Ok(Look::Unrecorded);\n        };", "        let nothing = (uuid::Uuid::nil(), Latest::default());\n        let (revision, last) = found.into_iter().next().unwrap_or(nothing);"]],
+    "edits": [["src/flow_reads.rs", "        let Some((revision, last, compacted)) = found.into_iter().next() else {\n            return Ok(Look::Unrecorded);\n        };", "        let nothing = (uuid::Uuid::nil(), Latest::default(), BigUint::ZERO);\n        let (revision, last, compacted) = found.into_iter().next().unwrap_or(nothing);"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
   },
   {
@@ -1121,6 +1141,16 @@
     "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "hears of it"]
   },
   {
+    "name": "leases: a lease as strong as its Flow is refused",
+    "edits": [["src/turso/heap.rs", "if *strength < least =>", "if *strength <= least =>"]],
+    "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
+  },
+  {
+    "name": "leases: any lease is strong enough",
+    "edits": [["src/turso/heap.rs", "if *strength < least =>", "if false =>"]],
+    "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
+  },
+  {
     "name": "heap: another retainer of a reserved node is not recorded",
     "edits": [["src/turso/heap.rs", "                changed |= !self.heap_edge(&node.id, &key)?;\n", ""]],
     "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
@@ -1182,7 +1212,7 @@
   },
   {
     "name": "covers: a commit does not see the deltaflows before it in a batch",
-    "edits": [["src/batch.rs", "let latest = tail.at.milestone;", "let latest = before.tail(flow)?.unwrap_or_default().at.milestone;"]],
+    "edits": [["src/batch.rs", "false => tail.at.milestone,", "false => before.tail(flow)?.unwrap_or_default().at.milestone,"]],
     "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
   },
   {
@@ -1256,6 +1286,216 @@
     "cargo": ["test", "--locked", "--lib", "recovery_cache::tests::unavailable_cache"]
   },
   {
+    "name": "compaction: a round begins before sweeps and marks are over",
+    "edits": [["src/turso/compaction.rs", "                && !unsettled(conn, flow, viewpoint)?\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: an erasure ends before its markers are gone",
+    "edits": [["src/turso/compaction.rs", "\n                    && markers(conn, flow, &erasure, 1)?.is_empty()", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: an erasure ends before its leases are gone",
+    "edits": [["src/turso/compaction.rs", "\n                    && releasable(conn, flow, 1)?.is_empty()", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: leases as strong as what stays go too",
+    "edits": [["src/heap.rs", "ranges.push(start..end);", "ranges.push(start..end + \"~\");"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: the marker that a round is for goes too",
+    "edits": [["src/turso/compaction.rs", "downstream<?3 ORDER BY", "downstream<=?3 ORDER BY"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: a round does not raise its Flow's strength",
+    "edits": [["src/turso/compaction.rs", "floor=max(floor,excluded.floor)", "floor=floor"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: a repeated request is recorded again",
+    "edits": [["src/turso/compaction.rs", "*wanted != progress.requested\n", "*wanted != progress.requested || *viewpoint == progress.requested\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: a request that is taken back stays due",
+    "edits": [["src/turso/compaction.rs", "                false => settle(conn, flow, recheck),", "                false => Ok(drop(recheck)),"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "compaction: a finished round puts off a later request",
+    "edits": [["src/turso/compaction.rs", "match round(conn, flow)? {\n                // The", "match round(conn, flow)?.filter(Viewpoint::is_none) {\n                // The"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_later_request_follows_a_round"]
+  },
+  {
+    "name": "compaction: a marker that is not in the Epilogue gets no tombstone",
+    "edits": [["src/epilogue.rs", "            (None, _) => conditional_headers(),\n", "            (None, _) => return Ok(()),\n"]],
+    "cargo": ["test", "--locked", "--lib", "compaction::tests::a_retired_marker_never_returns"]
+  },
+  {
+    "name": "compaction: a sign that comes late stays",
+    "edits": [["src/epilogue.rs", "        if retired {\n", "        if retired && upstream.bits() == 0 {\n"]],
+    "cargo": ["test", "--locked", "--lib", "compaction::tests::a_retired_marker_never_returns"]
+  },
+  {
+    "name": "compaction: a backup takes a tombstone for a conflict",
+    "edits": [["src/epilogue.rs", "if existing.as_slice() == crate::sequence::TOMBSTONE {", "if existing.as_slice().is_empty() {"]],
+    "cargo": ["test", "--locked", "--lib", "compaction::tests::a_retired_marker_never_returns"]
+  },
+  {
+    "name": "compaction: an unfinished upload stops its LIST",
+    "edits": [["src/compaction.rs", "            let Ok(order) = Order::from_key(prefix, &object.key) else {\n                continue;\n            };", "            let order = Order::from_key(prefix, &object.key)?;"]],
+    "cargo": ["test", "--locked", "--lib", "compaction::tests::only_what_has_events_to_go_is_deleted"]
+  },
+  {
+    "name": "compaction: what is left of a BulkOrder has another CRC32C",
+    "edits": [["src/flow_orders.rs", "let before = checksum::append(whole.run.before, &events[..range.start]);", "let before = whole.run.before;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_compacted_flow_goes_on_from_its_marker"]
+  },
+  {
+    "name": "compaction: what is left of a BulkOrder is never stored",
+    "edits": [["src/flow_orders.rs", "let etag = analogue::create(bucket, &prefix(flow, revision), &sealed).await?;", "let etag = String::from(\"\\\"lost\\\"\");"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_compacted_flow_goes_on_from_its_marker"]
+  },
+  {
+    "name": "compaction: a Flow without BulkOrders starts over",
+    "edits": [["src/flow_orders.rs", "Ok(if erased.milestone > last.milestone {", "Ok(if erased.milestone > last.milestone && false {"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::a_flow_goes_on_from_what_was_erased"]
+  },
+  {
+    "name": "compaction: a BulkOrder that may still be uploading is let go of",
+    "edits": [["src/flow_orders.rs", "met.iter().all(|row| !row.etag.is_empty())", "met.iter().all(|row| !row.etag.is_empty() || true)"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::what_may_be_uploading_is_not_let_go_of"]
+  },
+  {
+    "name": "compaction: the marker that stays is not copied to the Epilogue",
+    "edits": [["src/compaction.rs", "if !epilogue::matches_marker(bucket, flow, revision, viewpoint, &location).await? {", "if !epilogue::matches_marker(bucket, flow, revision, viewpoint, &location).await? && false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_round_outlives_its_leaders"]
+  },
+  {
+    "name": "compaction: late uploads stay after a sweep",
+    "edits": [["src/server_pipeline.rs", "                    swept.add(basinsync::compaction::swept(&snapshot, &tasks)?);\n", "                    drop(basinsync::compaction::swept(&snapshot, &tasks)?);\n                    swept.add(Default::default());\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_compacted_flow_goes_on_from_its_marker"]
+  },
+  {
+    "name": "compaction: reads start before what is left",
+    "edits": [["src/flow_reads.rs", "        if *after < compacted {\n", "        if *after < compacted && flow.is_empty() {\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_compacted_flow_goes_on_from_its_marker"]
+  },
+  {
+    "name": "compaction: writers may compact",
+    "edits": [["src/server_compaction.rs", "gate.decide(stager.auth(), key.as_ref(), [(\"admin\", object.as_str())])?;", "gate.decide(stager.auth(), key.as_ref(), [(\"writer\", object.as_str())])?;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_compacted_flow_goes_on_from_its_marker"]
+  },
+  {
+    "name": "compaction: a quiet Flow is not looked at again",
+    "edits": [["src/server_compaction.rs", "                self.tidy(flow).await?;\n", ""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_quiet_flow_is_looked_at_again"]
+  },
+  {
+    "name": "compaction: promoted nodes leave their old copy",
+    "edits": [["src/cleanup.rs", "                    if node.promoted {\n", "                    if node.promoted && node.id.is_empty() {\n"]],
+    "scenarios": ["reads-integration", "a compacted Flow keeps"]
+  },
+  {
+    "name": "compaction: a round does not learn how strong its Flow was",
+    "edits": [["src/compaction.rs", "true => flow_orders::strength_at(conn, flow, &covers)?,", "true => vec![],"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "branching: a round keeps nothing for a lock",
+    "edits": [["src/turso/compaction.rs", "found.push((base, span));", "found.extend(None::<(Viewpoint, Span)>);\n        drop(base);"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "branching: a first marker leaves the lock",
+    "edits": [["src/turso/branching.rs", "execute(conn, sql, &[&heap::branch_holder(flow)])?;", "let _ = sql;"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "branching: what only a lock kept stays after it",
+    "edits": [["src/turso/branching.rs", "compaction::unlocked(conn, &target, &milestone, at)?;", "let _ = (target, milestone, at);"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "branching: a branch is made where its source is compacted",
+    "edits": [["src/turso/branching.rs", "return Ok(kept.map(|(viewpoint, _)| viewpoint));", "return Ok(kept.map(|(viewpoint, _)| viewpoint).or(Some(found)));"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "branching: the base is the marker before",
+    "edits": [["src/turso/branching.rs", "if covers(&middle)? <= *through {", "if covers(&middle)? < *through {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+  },
+  {
+    "name": "branching: a first marker may cover the source's events",
+    "edits": [["src/batch.rs", "place.viewpoint.is_none() && before.is_branch(flow)?", "place.viewpoint.is_none() && before.is_branch(flow)? && false"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_keeps_what_it_needs_until_its_first_marker"]
+  },
+  {
+    "name": "branching: whoever reads may branch",
+    "edits": [["src/server_branching.rs", "                (\"brancher\", flow(&command.source)),\n", ""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"]
+  },
+  {
+    "name": "branching: whoever branches may read",
+    "edits": [["src/server_branching.rs", "                (\"reader\", flow(&command.source)),\n", ""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"]
+  },
+  {
+    "name": "branching: a branch needs no right to its destination",
+    "edits": [["src/server_branching.rs", "                (\"writer\", flow(&command.destination)),\n", ""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"]
+  },
+  {
+    "name": "branching: a branch begins after its source's last event",
+    "edits": [["src/turso/branching.rs", "if milestone > last {", "if milestone > last && false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"]
+  },
+  {
+    "name": "branching: a refusal does not say what is the latest",
+    "edits": [["src/turso/branching.rs", "Refusal::TooHigh(last)", "Refusal::TooHigh(last * 0u8)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"]
+  },
+  {
+    "name": "branching: readers may list locks",
+    "edits": [["src/server_branching.rs", "vec![(\"admin\", flow(target))]", "vec![(\"reader\", flow(target))]"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"]
+  },
+  {
+    "name": "branching: leases go while what relies on them can be read",
+    "edits": [["src/turso/compaction.rs", "if readable(conn, flow, &erasure.span)? ||", "if"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::leases_wait_for_the_events_that_rely_on_them"]
+  },
+  {
+    "name": "branching: strong leases of kept events go",
+    "edits": [["src/heap.rs", "leasing_window(flow, &band.max) + \"\\0\"", "leasing_window(flow, &band.min) + \"\\0\""]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_kept_range_has_its_leases"]
+  },
+  {
+    "name": "branching: a marker that is kept for a branch can't be read",
+    "edits": [["src/server_pipeline.rs", "if compacted && !basin.keeps(flow, viewpoint)? {", "if compacted {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_keeps_what_it_needs_until_its_first_marker"]
+  },
+  {
+    "name": "branching: a page of locks begins with the last of the one before",
+    "edits": [["src/turso/branching.rs", "\"milestone=?2 AND holder>?3\"", "\"milestone=?2 AND holder>=?3\""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::locks_and_peers_are_listed_in_pages"]
+  },
+  {
+    "name": "branching: peers show Flows that a key may not read",
+    "edits": [["src/server_branching.rs", "gate.decide(&state.auth, key, needs).is_ok()", "gate.decide(&state.auth, key, needs).is_ok() || !peer.is_empty()"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::locks_and_peers_are_listed_in_pages"]
+  },
+  {
+    "name": "branching: another marker of the source is served",
+    "edits": [["src/server_pipeline.rs", "self.marker(&basin, &flow, viewpoint).await?;", "self.marker(&basin, &flow, viewpoint.next()).await?;"]],
+    "scenarios": ["reads-integration", "a branch is read through its source"]
+  },
+  {
     "name": "leases: a marker may rely on a lease that its Flow has passed",
     "edits": [["src/batch.rs", "Ok((leases.min < strength).then_some", "Ok((leases.min < strength && false).then_some"]],
     "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
@@ -1286,6 +1526,11 @@
     "cargo": ["test", "--locked", "--lib", "deltaflow::tests::leases_name_their_flow_and_one_strength_or_two"]
   },
   {
+    "name": "leases: a strength as long as can be has none above it",
+    "edits": [["src/deltaflow.rs", "        Some(last) => *last += 1,\n", "        Some(_) => return strength.to_vec(),\n"]],
+    "cargo": ["test", "--locked", "--lib", "deltaflow::tests::the_least_strength_above_another_is_next"]
+  },
+  {
     "name": "leases: a node that is only named may be a new one",
     "edits": [["src/turso/heap.rs", "            let error = if known {\n", "            let error = if known && current.is_some() {\n"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_id_alone"]
@@ -1294,5 +1539,20 @@
     "name": "leases: a HEAD of a named node is forgotten",
     "edits": [["src/turso/heap.rs", "(row.etag.is_empty(), request.proofs.get(&node.id))", "(row.etag.is_empty() && !known, request.proofs.get(&node.id))"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_id_alone"]
+  },
+  {
+    "name": "branching: a kept marker's own leases go",
+    "edits": [["src/compaction.rs", "let band = [left, events].into_iter()", "let band = [left.filter(|_| false), events].into_iter()"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_kept_marker_has_the_leases_that_it_relies_on"]
+  },
+  {
+    "name": "branching: a branch starts no stronger than its source",
+    "edits": [["src/turso/branching.rs", "above(&known.max).max(strength)", "strength.max(known.max)"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_kept_marker_has_the_leases_that_it_relies_on"]
+  },
+  {
+    "name": "branching: leases go before the markers that rely on them",
+    "edits": [["src/turso/compaction.rs", " || !markers(conn, flow, &erasure, 1)?.is_empty() {", " {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::leases_wait_for_the_markers_that_rely_on_them"]
   }
 ]

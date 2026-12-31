@@ -12,8 +12,8 @@
  * order, which allows more than a channel does.
  *
  * An update id is a positive number, and 0 the empty id of Milestone zero. Each
- * delta has one, however many events it adds. Strengths and leases are left out;
- * orders.qnt has when BulkOrders are planned.
+ * delta has one, however many events it adds. leases.qnt has what is checked of
+ * strengths, and orders.qnt when BulkOrders are planned.
  */
 module deltaflow {
   pure val SERVERS = Set("s1", "s2")
@@ -486,7 +486,7 @@ module deltaflow {
     timeline.get(m).upkeep.uploaded.forall(o => objects.keys().contains(o) and plannedBy(timeline, m - 1).contains(o)))
   // What a backup covers needs no Timeline: BulkOrders that its event's prefix
   // records as uploaded hold it. With the events after it, clients have everything. None of
-  // the Basin's has events on both sides.
+  // the Basin's has events on both sides, so a compaction to it need not shorten one.
   val coveredIsArchived = timeline.keys().forall(m => {
     val covered = timeline.get(m).upkeep.covered
     covered >= 0 implies and {

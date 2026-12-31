@@ -6,6 +6,8 @@
  * - a sweep removes the lowest staged node id, and drops its task in the same
  *   transaction once none is left (sweepEdge, then finishSweep);
  * - a freed parent releases its lowest child id first;
+ * - a compacted marker does too, and is forgotten in the same transaction once it has
+ *   none left; one round is finished before the next begins;
  * - `verify` alone is left out: the server caches a child's ETag only in a
  *   request that also uses it.
  *
@@ -29,7 +31,7 @@ module heap_server {
     sweeping' = sweeping.exclude(Set(vp)),
     young' = young, old' = old, viewpoint' = viewpoint, marking' = marking,
     signs' = signs, committed' = committed, issued' = issued, deletes' = deletes,
-    deleted' = deleted, revisions' = revisions, happened' = happened, retired' = retired,
+    deleted' = deleted, revisions' = revisions, sameCompaction, happened' = happened, retired' = retired,
   }
 
   action serverSweep(vp: int): bool =
@@ -40,6 +42,29 @@ module heap_server {
   action serverRelease(p: str): bool = all {
     held(p) != Set(),
     releaseChild(p, first(held(p))),
+  }
+
+  // releaseMarker(n) on the marker's last node, then forgetMarker.
+  action releaseLast(n: str): bool = all {
+    kept < oldest, not(signs.contains(kept)),
+    held(MARKER.get(kept)) == Set(n),
+    edges' = edges.exclude(Set((n, MARKER.get(kept)))),
+    rows' = release(rows, edges.exclude(Set((n, MARKER.get(kept)))), n),
+    kept' = kept + 1,
+    oldest' = oldest, oldDeletes' = oldDeletes, oldDeleted' = oldDeleted,
+    young' = young, old' = old, viewpoint' = viewpoint, sweeping' = sweeping, marking' = marking,
+    signs' = signs, committed' = committed, issued' = issued, deletes' = deletes,
+    deleted' = deleted, revisions' = revisions, happened' = happened, retired' = retired,
+  }
+
+  action serverForget: bool =
+    if (held(MARKER.get(kept)) == Set()) forgetMarker
+    else if (held(MARKER.get(kept)).size() == 1) releaseLast(first(held(MARKER.get(kept))))
+    else releaseMarker(first(held(MARKER.get(kept))))
+
+  action serverCompact(vp: int): bool = all {
+    kept >= oldest,
+    compact(vp),
   }
 
   action serverStep = any {
@@ -75,5 +100,13 @@ module heap_server {
     publishSign(vp),
     nondet vp = VIEWPOINTS.oneOf()
     completeTask(vp),
+    nondet n = NODES.oneOf()
+    nondet rev = REVISIONS.oneOf()
+    landOldErase(n, rev),
+    nondet vp = VIEWPOINTS.oneOf()
+    serverCompact(vp),
+    nondet vp = VIEWPOINTS.oneOf()
+    unsign(vp),
+    serverForget,
   }
 }

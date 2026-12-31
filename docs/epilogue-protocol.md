@@ -1,7 +1,9 @@
 [auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
+[branching-protocol]: <branching-protocol.md>
 [causal-consistency]: <glossary/causal-consistency.md>
 [commit-marker]: <glossary/commit-marker.md>
+[compaction-protocol]: <compaction-protocol.md>
 [conditional-read]: <glossary/conditional-read.md>
 [context]: <glossary/context.md>
 [delta-event]: <glossary/delta-event.md>
@@ -61,7 +63,8 @@ After the *viewpoint*[~][viewpoint] matches, a `covers` below that of the
 *marker*[~][commit-marker] before returns 422 `covers_too_low`, with that one's in `covers`.
 One past the *Flow's*[~][flow] last event, counting those *appended*[~][deltaflow-protocol] by
 requests prepared before it, returns 422 `covers_too_high`, with that event in `latest`.
-After `covers`, a `min` of `leases` below the
+The first *marker*[~][commit-marker] of a *branch*[~][branching-protocol] must cover zero, and
+gets `covers_too_high` with zero in `latest` otherwise. After `covers`, a `min` of `leases` below the
 *Flow's*[~][flow] *strength*[~][strength] after the event in `covers`, or before its first for zero,
 returns 422 `lease_too_weak`, with that *strength*[~][strength] in `strength`.
 Then preparation rechecks each edge's live
@@ -123,4 +126,10 @@ omit `url` and `headers` and use empty bytes without fetching.
 
 With no committed *marker*[~][commit-marker], `latest` is `null`, whether or not the
 *Flow*[~][flow] exists. A missing or
-invalid `flow` returns 400.
+invalid `flow` returns 400. Beside it, `origin` says where a
+*branch*[~][branching-protocol] came from, and is `null` for any other *Flow*[~][flow].
+
+`GET /api/v0/epilogue/marker?flow=<id>&viewpoint=<bigint>`, with the *Viewpoint*[~][viewpoint]
+as *JSON0*[~][json0] writes it, returns the *marker*[~][commit-marker] there as `marker`, in the
+form of `latest`. It returns 404 `marker_not_found` if there is none yet, and 404
+`compacted` once a *compaction*[~][compaction-protocol] has begun to remove it.

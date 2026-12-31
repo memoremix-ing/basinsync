@@ -16,6 +16,8 @@
 [diy/0zga/261223-api-keys]: <diy/0zga/261223-api-keys/README.md>
 [diy/0zgb/261223-flow-reads]: <diy/0zgb/261223-flow-reads/README.md>
 [diy/0zgc/261225-heap-leases]: <diy/0zgc/261225-heap-leases/README.md>
+[diy/0zgd/261226-flow-compaction]: <diy/0zgd/261226-flow-compaction/README.md>
+[diy/0zge/261226-flow-branching]: <diy/0zge/261226-flow-branching/README.md>
 [flow]: <glossary/flow.md>
 [follower]: <glossary/follower.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -74,6 +76,12 @@ Serve ranges and tails of *Flows*[~][flow] with
 
 Let events refer to uploads that no *marker*[~][commit-marker] has yet with
 *Heap leases*[~][diy/0zgc/261225-heap-leases].
+
+Discard history that no one starts from any more with
+*Flow compaction*[~][diy/0zgd/261226-flow-compaction].
+
+Go on from any point of a *Flow*[~][flow] in another, without a copy, with
+*Flow branching*[~][diy/0zge/261226-flow-branching].
 
 Audit storage layouts in the *object-key reference*[~][object-keys], and stored
 messages against the *message schemas*[~][message-schemas].

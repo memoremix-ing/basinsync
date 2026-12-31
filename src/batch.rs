@@ -6,7 +6,7 @@ use crate::{
     lexidecimal::Viewpoint,
     turso,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use std::{collections::BTreeMap, sync::Arc};
 use turso_core::Connection;
@@ -17,7 +17,9 @@ pub trait Before {
     fn place(&self, flow: &str) -> Result<Place>;
     /// Where its own events end, or `None` if there is no such Flow.
     fn tail(&self, flow: &str) -> Result<Option<Row>>;
-    /// How strong a Flow was after one of its events, or before the first, for zero.
+    fn is_branch(&self, flow: &str) -> Result<bool>;
+    /// How strong a Flow was after one of its events that is no earlier than what its latest
+    /// marker covers, or before the first, for zero.
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>>;
 }
 
@@ -122,7 +124,11 @@ impl Draft {
             return Ok(Some(Refusal::Less { covers }));
         }
         let tail = self.tail(flow, before)?.unwrap_or_default();
-        let latest = tail.at.milestone;
+        // A branch's first marker stands for what the branch was made from, and no more.
+        let latest = match place.viewpoint.is_none() && before.is_branch(flow)? {
+            true => BigUint::ZERO,
+            false => tail.at.milestone,
+        };
         if *covers > latest {
             return Ok(Some(Refusal::More { latest }));
         }
@@ -264,8 +270,12 @@ impl Before for turso::State {
     fn tail(&self, flow: &str) -> Result<Option<Row>> {
         Row::load(self.connection(), flow)
     }
+    fn is_branch(&self, flow: &str) -> Result<bool> {
+        let origin = turso::branching::origin(self.connection(), flow);
+        Ok(origin.context("an unreadable origin")?.is_some())
+    }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
-        flow_orders::strength_at(self.connection(), &Default::default(), flow, event)
+        flow_orders::strength_since(self.connection(), &Default::default(), flow, event)
     }
 }
 

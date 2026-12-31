@@ -219,7 +219,8 @@ fn answer(reply: ApiReply<Position>) -> Result<Answer> {
             milestone: 0,
         },
         Err(ApiFailure {
-            failure: Failure::Covers(_) | Failure::Beyond(_) | Failure::Weak(_),
+            failure:
+                Failure::Covers(_) | Failure::Beyond(_) | Failure::TooHigh(_) | Failure::Weak(_),
             ..
         }) => anyhow::bail!("the model covers nothing"),
         Err(ApiFailure {
@@ -504,6 +505,7 @@ impl PipelineDriver {
                     concurrency: 4,
                     // Promotion off: a zero batch fails each cycle before any I/O.
                     marking: 0,
+                    recheck: Duration::from_secs(3600),
                 },
                 batch_max: 2,
                 batch_wait: Duration::ZERO,
@@ -732,6 +734,7 @@ impl PipelineDriver {
             key: None,
             span: tracing::Span::none(),
             flow: "f0".into(),
+            viewpoint: None,
             reply,
         };
         self.send(s, status)?;

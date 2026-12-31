@@ -56,7 +56,7 @@ pub static MODEL: LazyLock<Value> = LazyLock::new(|| {
         let related = relations.iter().map(|r| ((*r).to_owned(), direct("key")));
         related.collect::<serde_json::Map<_, _>>().into()
     };
-    let mut related = keys(&["writer", "appender", "reader"]);
+    let mut related = keys(&RELATIONS);
     related["datashed"] = direct("datashed");
     json!({
         "id": FIXED,
@@ -67,17 +67,20 @@ pub static MODEL: LazyLock<Value> = LazyLock::new(|| {
                 "type": "datashed",
                 "relations": {
                     "admin": { "this": {} },
+                    "brancher": union(&[own("admin")]),
                     "writer": union(&[own("admin")]),
                     "appender": union(&[own("writer")]),
                     "reader": union(&[own("writer")]),
                 },
-                "metadata": { "relations": keys(&["admin", "writer", "appender", "reader"]) },
+                "metadata": { "relations": keys(&RELATIONS) },
             },
             {
                 "type": "flow",
                 "relations": {
                     "datashed": { "this": {} },
-                    "writer": union(&[from("writer")]),
+                    "admin": union(&[from("admin")]),
+                    "brancher": union(&[own("admin"), from("brancher")]),
+                    "writer": union(&[own("admin"), from("writer")]),
                     "appender": union(&[own("writer"), from("appender")]),
                     "reader": union(&[own("writer"), from("reader")]),
                 },
@@ -86,6 +89,8 @@ pub static MODEL: LazyLock<Value> = LazyLock::new(|| {
         ],
     })
 });
+/// What a key can have to an object.
+const RELATIONS: [&str; 5] = ["admin", "brancher", "writer", "appender", "reader"];
 /// The evaluator reads the names that the HTTP API gives in camel case as Protobuf's.
 static MODEL_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let model = MODEL.to_string();
@@ -206,18 +211,12 @@ pub struct Grant {
 impl Grant {
     /// The id of the key it is for, if the model allows it.
     fn key(&self) -> Result<&str> {
-        let relations: &[&str] = match self.object.strip_prefix("flow:") {
-            Some(flow) => {
-                event::valid_flow(flow)?;
-                &["writer", "appender", "reader"]
-            }
-            None => {
-                ensure!(self.object == DATASHED, "no such object: {:?}", self.object);
-                &["admin", "writer", "appender", "reader"]
-            }
-        };
+        match self.object.strip_prefix("flow:") {
+            Some(flow) => event::valid_flow(flow)?,
+            None => ensure!(self.object == DATASHED, "no such object: {:?}", self.object),
+        }
         ensure!(
-            relations.contains(&self.relation.as_str()),
+            RELATIONS.contains(&self.relation.as_str()),
             "{:?} has no relation {:?} to grant",
             self.object,
             self.relation
@@ -838,13 +837,13 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const RELATIONS: [&str; 4] = ["admin", "writer", "appender", "reader"];
     /// The relations that having `relation` gives, on the same object.
     fn implied(relation: &str) -> &'static [&'static str] {
         match relation {
-            "admin" => &["admin", "writer", "appender", "reader"],
+            "admin" => &RELATIONS,
             "writer" => &["writer", "appender", "reader"],
             "appender" => &["appender"],
+            "brancher" => &["brancher"],
             _ => &["reader"],
         }
     }
@@ -871,14 +870,13 @@ mod tests {
         /// A key may do what its own grants give, on the object or on its Datashed.
         #[test]
         fn decisions_follow_the_model(
-            granted in prop::collection::btree_set((0..2usize, 0..3usize, 0..4usize), 0..8),
+            granted in prop::collection::btree_set((0..2usize, 0..3usize, 0..RELATIONS.len()), 0..8),
         ) {
             let ids = ["00000000000000aa", "00000000000000bb"];
             let objects = [DATASHED, "flow:a", "flow:b"];
             let granted: Vec<_> = granted
                 .into_iter()
                 .map(|(id, object, relation)| (ids[id], objects[object], RELATIONS[relation]))
-                .filter(|(_, object, relation)| *object == DATASHED || *relation != "admin")
                 .collect();
             let writes = granted.iter().map(|(id, object, relation)| Grant {
                 object: (*object).into(),
@@ -895,9 +893,6 @@ mod tests {
             for id in ids {
                 for object in objects {
                     for relation in RELATIONS {
-                        if object != DATASHED && relation == "admin" {
-                            continue;
-                        }
                         let allowed = granted.iter().any(|(user, on, has)| {
                             *user == id
                                 && (*on == object || *on == DATASHED)
@@ -949,7 +944,7 @@ mod tests {
             written(held.clone()),
             written(grant("flow:a", "writer", "key:00000000000000bb")),
             written(grant("flow:a", "writer", "datashed:default")),
-            written(grant("flow:a", "admin", &own)),
+            written(grant("flow:a", "owner", &own)),
             written(grant("flow:a", "datashed", DATASHED)),
             written(grant("flow:A", "writer", &own)),
             written(grant("datashed:other", "writer", &own)),

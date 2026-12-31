@@ -36,13 +36,18 @@ pub fn flow_promotion_key(
     promotion_key(&flow_prefix(flow, revision), viewpoint)
 }
 /// A sign is one empty margin envelope; confirmation also resolves ambiguous PUT replies.
-pub async fn confirm_promotion_sign(bucket: &Bucket, key: &str, upstream: &BigUint) -> Result<()> {
+/// Returns whether it was not there before.
+pub async fn confirm_promotion_sign(
+    bucket: &Bucket,
+    key: &str,
+    upstream: &BigUint,
+) -> Result<bool> {
     ensure!(
         upstream > &BigUint::from(0u8),
         "PromotionSign upstream must be positive"
     );
     if promotion_sign_matches(bucket, key, upstream).await? {
-        return Ok(());
+        return Ok(false);
     }
     let mut headers = conditional_headers();
     headers.insert("x-amz-meta-upstream", upstream.to_string().parse()?);
@@ -51,7 +56,65 @@ pub async fn confirm_promotion_sign(bucket: &Bucket, key: &str, upstream: &BigUi
         promotion_sign_matches(bucket, key, upstream).await?,
         "PromotionSign not confirmed: {result:?}"
     );
+    Ok(true)
+}
+/// Confirm the sign of a Flow's marker, unless compaction overtook it.
+pub async fn confirm_flow_sign(
+    bucket: &Bucket,
+    (flow, revision): (&str, &uuid::Uuid),
+    viewpoint: &Viewpoint,
+    upstream: &BigUint,
+) -> Result<()> {
+    let sign = flow_promotion_key(flow, revision, viewpoint)?;
+    if confirm_promotion_sign(bucket, &sign, upstream).await? {
+        let (_, retired) = marker(bucket, &flow_key(flow, revision, viewpoint)?).await?;
+        if retired {
+            crate::object_read::delete(bucket, &sign).await?;
+        }
+    }
     Ok(())
+}
+
+/// The ETag of what is in a marker's place, if anything is, and whether it is a tombstone.
+async fn marker(bucket: &Bucket, key: &str) -> Result<(Option<String>, bool)> {
+    let (head, status) = crate::object_read::if_present(bucket)?
+        .head_retrying(key)
+        .await?;
+    match status {
+        404 | 412 => Ok((None, false)),
+        200 if head.content_length == Some(0) => Err(crate::sequence::invalid_entry(bucket, key)),
+        200 => {
+            let retired = head.content_length == Some(crate::sequence::TOMBSTONE.len() as i64);
+            Ok((Some(head.e_tag.context("a marker has no ETag")?), retired))
+        }
+        _ => anyhow::bail!("marker HEAD returned HTTP {status}"),
+    }
+}
+/// Attempts to replace a marker that may change meanwhile, which happens once at most.
+const RETIRING: usize = 4;
+/// Replace a marker with a tombstone, or create that where it would go.
+pub async fn retire(bucket: &Bucket, key: &str) -> Result<()> {
+    let mut last = None;
+    for _ in 0..RETIRING {
+        let mut headers = match marker(bucket, key).await? {
+            (_, true) => return Ok(()),
+            (None, _) => conditional_headers(),
+            (Some(etag), _) => {
+                HeaderMap::from_iter([(axum::http::header::IF_MATCH, etag.parse()?)])
+            }
+        };
+        headers.insert("x-amz-meta-compacted-at", crate::cleanup::now()?.parse()?);
+        let body = crate::sequence::TOMBSTONE;
+        match bucket
+            .put_object_with_headers(key, body, Some(headers))
+            .await
+        {
+            Ok(response) if (200..300).contains(&response.status_code()) => return Ok(()),
+            // It may have been replaced all the same.
+            result => last = Some(result),
+        }
+    }
+    anyhow::bail!("tombstone not written: {last:?}")
 }
 async fn promotion_sign_matches(bucket: &Bucket, key: &str, upstream: &BigUint) -> Result<bool> {
     let (head, status) = crate::object_read::if_present(bucket)?
@@ -344,6 +407,10 @@ pub async fn replicate(
                 existing.status_code() == 200,
                 "Flow replication failed: {result:?}"
             );
+            if existing.as_slice() == crate::sequence::TOMBSTONE {
+                // The Flow was compacted first.
+                return Ok(());
+            }
             ensure!(
                 crate::envbuf::message(existing.as_slice())? == marker.blob,
                 "conflicting stored Flow CommitMarker"

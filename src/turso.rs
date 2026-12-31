@@ -16,7 +16,9 @@ use turso_core::{
     },
 };
 
+pub(crate) mod branching;
 mod cleanup;
+pub(crate) mod compaction;
 pub mod cow;
 #[cfg(test)]
 mod deep;
@@ -28,7 +30,7 @@ mod promotion;
 pub const ID: &str = "default.turso";
 pub const VERSION: &str = "0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88";
 pub const PAGE_SIZE: usize = 16384;
-pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); CREATE TABLE flows (id TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>'')); CREATE TABLE flow_tails (flow TEXT PRIMARY KEY NOT NULL, milestone TEXT NOT NULL, update_id BLOB NOT NULL, strength BLOB NOT NULL, coordinate TEXT NOT NULL, crc32c TEXT NOT NULL); CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, update_id BLOB NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest); CREATE TABLE marker_ranges (flow TEXT NOT NULL, downstream TEXT NOT NULL, upstream TEXT NOT NULL, blob_offset INTEGER NOT NULL CHECK(blob_offset>=0), content_length INTEGER NOT NULL CHECK(content_length>=0), sha384 TEXT NOT NULL, covers TEXT NOT NULL, weakest BLOB, strongest BLOB, PRIMARY KEY(flow, downstream)); CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream); CREATE TABLE userspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL, etag TEXT NOT NULL, promoted DATETIME NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}'); CREATE INDEX userspace_nodes_promotion ON userspace_nodes(promoted,marked); CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed,id); CREATE TABLE sweeping_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL, PRIMARY KEY(flow,viewpoint)); CREATE INDEX sweeping_tasks_prioritized ON sweeping_tasks(prioritized,flow,viewpoint); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE userspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node, retainer), CHECK(retainer<node)); CREATE TABLE staging_areas (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, opened DATETIME NOT NULL, heartbeat DATETIME NOT NULL); CREATE INDEX staging_areas_heartbeat ON staging_areas(heartbeat, flow); CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node); INSERT INTO basin VALUES (1, '0');";
+pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); CREATE TABLE flows (id TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), source TEXT, source_milestone TEXT, source_strength BLOB); CREATE INDEX flows_source ON flows(source, source_milestone, id); CREATE TABLE flow_tails (flow TEXT PRIMARY KEY NOT NULL, milestone TEXT NOT NULL, update_id BLOB NOT NULL, strength BLOB NOT NULL, coordinate TEXT NOT NULL, crc32c TEXT NOT NULL, compacted TEXT NOT NULL DEFAULT '0zg0', compacted_coordinate TEXT NOT NULL DEFAULT '0', compacted_crc32c TEXT NOT NULL DEFAULT '00000000'); CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, update_id BLOB NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest); CREATE TABLE flow_locks (holder TEXT PRIMARY KEY NOT NULL, target TEXT NOT NULL, milestone TEXT NOT NULL, created DATETIME NOT NULL); CREATE INDEX flow_locks_target ON flow_locks (target, milestone, holder); CREATE TABLE marker_ranges (flow TEXT NOT NULL, downstream TEXT NOT NULL, upstream TEXT NOT NULL, blob_offset INTEGER NOT NULL CHECK(blob_offset>=0), content_length INTEGER NOT NULL CHECK(content_length>=0), sha384 TEXT NOT NULL, covers TEXT NOT NULL, weakest BLOB, strongest BLOB, PRIMARY KEY(flow, downstream)); CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream); CREATE TABLE userspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL, etag TEXT NOT NULL, promoted DATETIME NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}'); CREATE INDEX userspace_nodes_promotion ON userspace_nodes(promoted,marked); CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed,id); CREATE TABLE sweeping_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL, PRIMARY KEY(flow,viewpoint)); CREATE INDEX sweeping_tasks_prioritized ON sweeping_tasks(prioritized,flow,viewpoint); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE userspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node, retainer), CHECK(retainer<node)); CREATE TABLE staging_areas (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, opened DATETIME NOT NULL, heartbeat DATETIME NOT NULL); CREATE INDEX staging_areas_heartbeat ON staging_areas(heartbeat, flow); CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node); CREATE TABLE flow_compactions (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, finished TEXT NOT NULL, floor BLOB NOT NULL); CREATE TABLE compaction_tasks (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL); CREATE INDEX compaction_tasks_prioritized ON compaction_tasks (prioritized, flow); CREATE TABLE kept_ranges (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, after TEXT NOT NULL, through TEXT NOT NULL, weakest BLOB, strongest BLOB, PRIMARY KEY (flow, viewpoint)); CREATE TABLE erasure_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, until TEXT NOT NULL, after TEXT NOT NULL, through TEXT NOT NULL, prioritized DATETIME NOT NULL, PRIMARY KEY (flow, viewpoint)); CREATE INDEX erasure_tasks_prioritized ON erasure_tasks (prioritized, flow, viewpoint); INSERT INTO basin VALUES (1, '0');";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Blob(#[serde(with = "serde_bytes")] pub Vec<u8>);
@@ -191,15 +193,35 @@ pub struct Location {
     pub leases: Option<Leases>,
 }
 
+/// How strong a lease of the Flow's must be, or none if there is no such Flow.
+pub(crate) fn floor(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>>> {
+    let sql =
+        "SELECT c.floor FROM flows f LEFT JOIN flow_compactions c ON c.flow=f.id WHERE f.id=?1";
+    let flow = Value::build_text(flow.to_owned());
+    let found = Rows::of(conn.clone()).select(sql, [flow], |row| {
+        Ok(strength(row.get_value(0))?.unwrap_or_default())
+    })?;
+    Ok(found.into_iter().next())
+}
+
+/// How strong a Flow is before its first event, or none if there is no such Flow.
+pub(crate) fn opening(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>>> {
+    let sql = "SELECT source_strength FROM flows WHERE id=?1";
+    let flow = Value::build_text(flow.to_owned());
+    let found = Rows::of(conn.clone()).select(sql, [flow], |row| {
+        Ok(strength(row.get_value(0))?.unwrap_or_default())
+    })?;
+    Ok(found.into_iter().next())
+}
+
 /// The band in these two columns, unless they are null.
 pub(crate) fn band(row: &turso_core::Row, column: usize) -> Result<Option<Leases>> {
-    Ok(match (row.get_value(column), row.get_value(column + 1)) {
-        (Value::Blob(min), Value::Blob(max)) => Some(Leases {
-            min: min.clone(),
-            max: max.clone(),
-        }),
-        (Value::Null, Value::Null) => None,
-        _ => anyhow::bail!("a band must be two blobs"),
+    let ends = [column, column + 1].map(|column| strength(row.get_value(column)));
+    let [min, max] = ends;
+    Ok(match (min?, max?) {
+        (Some(min), Some(max)) => Some(Leases { min, max }),
+        (None, None) => None,
+        _ => anyhow::bail!("half a band"),
     })
 }
 /// What `band` reads.
@@ -208,8 +230,16 @@ pub(crate) fn ends(band: Option<&Leases>) -> [Value; 2] {
         [&band.min, &band.max].map(|end| Value::from_blob(end.clone()))
     })
 }
+/// A strength, unless it is null.
+pub(crate) fn strength(value: &Value) -> Result<Option<Vec<u8>>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Blob(strength) => Ok(Some(strength.clone())),
+        _ => anyhow::bail!("a strength must be a blob"),
+    }
+}
 
-/// Where a Flow's marker is.
+/// Where a Flow's marker is, unless it was compacted.
 pub(crate) fn location(
     conn: &Arc<Connection>,
     flow: &str,
@@ -254,6 +284,9 @@ pub(crate) fn commit<'a>(
         cleanup::end_staging(conn, flow, &marker.viewpoint, &now)?;
     }
     for range in ranges {
+        if range.viewpoint == Viewpoint::first() {
+            branching::first_marker(conn, &range.flow, &range.covers, &now)?;
+        }
         let [weakest, strongest] = ends(range.leases.as_ref());
         let mut stmt = conn.prepare("INSERT INTO marker_ranges(flow,downstream,upstream,blob_offset,content_length,sha384,covers,weakest,strongest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
         for (index, value) in [
@@ -438,6 +471,11 @@ impl State {
 
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
         flow_revision(&self.native.conn, flow)
+    }
+
+    /// How strong a lease of the Flow's must be, or none if there is no such Flow.
+    pub fn floor(&self, flow: &str) -> Result<Option<Vec<u8>>> {
+        floor(&self.native.conn, flow)
     }
 
     /// Where the Flow's latest marker is.

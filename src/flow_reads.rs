@@ -148,6 +148,8 @@ pub struct Found {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Look {
     Unrecorded,
+    /// The first of what is asked for is erased.
+    Compacted(BigUint),
     Found(Arc<Found>),
     Larger(usize),
 }
@@ -221,16 +223,17 @@ impl Edition {
         }
         let rows = self.rows.get().context("just set")?;
         let flow = request.flow.as_str();
-        let sql = "SELECT f.revision, t.milestone, t.update_id, t.strength FROM flows f LEFT JOIN flow_tails t ON t.flow = f.id WHERE f.id = ?1";
+        let sql = "SELECT f.revision, t.milestone, t.update_id, coalesce(t.strength, f.source_strength, x''), t.compacted FROM flows f LEFT JOIN flow_tails t ON t.flow = f.id WHERE f.id = ?1";
         let found = rows.select(sql, [Value::build_text(flow.to_owned())], |row| {
             let revision = turso::revision(row.get::<&str>(0)?)?;
+            let strength = turso::strength(row.get_value(3))?.unwrap_or_default();
             // Nothing has been appended yet.
             if matches!(row.get_value(1), Value::Null) {
-                return Ok((revision, Latest::default()));
+                let at = Position::default();
+                return Ok((revision, Latest { at, strength }, BigUint::ZERO));
             }
-            let (Value::Blob(update), Value::Blob(strength)) = (row.get_value(2), row.get_value(3))
-            else {
-                anyhow::bail!("an update id and a strength must be blobs");
+            let Value::Blob(update) = row.get_value(2) else {
+                anyhow::bail!("an update id must be a blob");
             };
             let milestone = lexidecimal::decode(row.get::<&str>(1)?)?;
             let last = Latest {
@@ -238,11 +241,13 @@ impl Edition {
                     milestone: milestone.to_biguint().context("negative Milestone")?,
                     update: update.clone(),
                 },
-                strength: strength.clone(),
+                strength,
             };
-            Ok((revision, last))
+            let compacted = lexidecimal::decode(row.get::<&str>(4)?)?;
+            let compacted = compacted.to_biguint().context("negative Milestone")?;
+            Ok((revision, last, compacted))
         })?;
-        let Some((revision, last)) = found.into_iter().next() else {
+        let Some((revision, last, compacted)) = found.into_iter().next() else {
             return Ok(Look::Unrecorded);
         };
         let found = |last, part| Ok(Look::Found(Arc::new(Found { last, part })));
@@ -252,6 +257,10 @@ impl Edition {
         }
         if let Some(part) = flow_orders::find(rows, (flow, &revision), after, through)? {
             return found(last, Some(Part::Link(part)));
+        }
+        // Some of what is before that may be kept, and then a BulkOrder has it.
+        if *after < compacted {
+            return Ok(Look::Compacted(compacted));
         }
         let end = through.map_or(&last.at.milestone, |through| {
             through.min(&last.at.milestone)
@@ -293,6 +302,7 @@ pub enum Code {
     Malformed,
     Refused(Refusal),
     FlowNotFound,
+    Compacted,
     Conflict,
     Internal,
     Stopped,
@@ -303,6 +313,7 @@ impl Code {
             Self::Malformed => "malformed",
             Self::Refused(refusal) => refusal.code(),
             Self::FlowNotFound => "flow_not_found",
+            Self::Compacted => "compacted",
             Self::Conflict => "conflict",
             Self::Internal => "internal",
             Self::Stopped => "stopped",

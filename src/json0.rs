@@ -22,6 +22,16 @@ pub fn serialize_viewpoint<S: Serializer>(
     serializer.serialize_str(&format!("0x{}", value.hexadecimal()))
 }
 
+pub fn serialize_optional_viewpoint<S: Serializer>(
+    value: &Option<Viewpoint>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => serialize_viewpoint(value, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 pub fn serialize_biguint<S: Serializer>(value: &BigUint, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&format!("0x{value:x}"))
 }
@@ -78,9 +88,20 @@ pub fn deserialize_viewpoint<'de, D: Deserializer<'de>>(
 
 /// A Milestone, or zero for none.
 pub fn deserialize_covers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BigUint, D::Error> {
-    let milestone = natural(&String::deserialize(deserializer)?).map_err(D::Error::custom)?;
+    milestone(&String::deserialize(deserializer)?)
+}
+/// The same, or null.
+pub fn deserialize_optional_milestone<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BigUint>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|wire| milestone(&wire))
+        .transpose()
+}
+fn milestone<E: Error>(wire: &str) -> Result<BigUint, E> {
+    let milestone = natural(wire).map_err(E::custom)?;
     if milestone.bits() > crate::event::MAX_COVERS_BITS {
-        return Err(D::Error::custom("covers too much"));
+        return Err(E::custom("a Milestone too high"));
     }
     Ok(milestone)
 }

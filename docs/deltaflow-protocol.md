@@ -3,10 +3,12 @@
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
 [basin-timeline]: <basin-timeline.md>
+[branching-protocol]: <branching-protocol.md>
 [bulk-manifest]: <glossary/bulk-manifest.md>
 [bulk-order]: <glossary/bulk-order.md>
 [byte-coordinate]: <glossary/byte-coordinate.md>
 [commit-marker]: <glossary/commit-marker.md>
+[compaction-protocol]: <compaction-protocol.md>
 [conditional-write]: <glossary/conditional-write.md>
 [crc32c]: <glossary/crc32c.md>
 [delta-event]: <glossary/delta-event.md>
@@ -104,8 +106,9 @@ eight-byte alignment (descriptor `0x83`), without *margins*[~][margin] between e
 its framing, but keep its message opaque and its bytes unchanged. A request larger than 8 MiB
 ends its channel unanswered.
 
-The *Flow*[~][flow] must exist: its first commit or a staging
-*reservation*[~][heap-reservation] creates it, never an append. A deltaflow may name a *Flow*[~][flow] in a `null` feed before its first event: it is
+The *Flow*[~][flow] must exist: its first commit, a staging
+*reservation*[~][heap-reservation], or a *branch*[~][branching-protocol] creates it, never an
+append. A deltaflow may name a *Flow*[~][flow] in a `null` feed before its first event: it is
 at *Milestone*[~][milestone] zero.
 
 ## RPC
@@ -193,7 +196,10 @@ CREATE TABLE flow_tails (
   update_id BLOB NOT NULL,
   strength BLOB NOT NULL,
   coordinate TEXT NOT NULL,
-  crc32c TEXT NOT NULL
+  crc32c TEXT NOT NULL,
+  compacted TEXT NOT NULL DEFAULT '0zg0',
+  compacted_coordinate TEXT NOT NULL DEFAULT '0',
+  compacted_crc32c TEXT NOT NULL DEFAULT '00000000'
 );
 CREATE TABLE bulk_orders (
   flow TEXT NOT NULL,
@@ -215,7 +221,8 @@ A *Flow's*[~][flow] first event inserts its row in `flow_tails`. *Milestones*[~]
 there are positive *Lexidecimal*[~][lexidecimal], and coordinates decimal. `coordinate` and
 `crc32c` are the exclusive end of the
 *Flow's*[~][flow] own *coordinate run*[~][byte-coordinate] and its
-*CRC32C*[~][crc32c]. A `bulk_orders` row has what its *object key*[~][object-keys]
+*CRC32C*[~][crc32c]. `compacted` is the last *Milestone*[~][milestone] that a
+*compaction*[~][compaction-protocol] erased, with where that run was then. A `bulk_orders` row has what its *object key*[~][object-keys]
 and metadata need: `lowest` and the exclusive `highest`, the `coordinate` and the
 *CRC32C*[~][crc32c] at its start and exclusive end, and its last *update id*[~][update-id].
 `manifest` is its *BulkManifest*[~][bulk-manifest], for
@@ -246,7 +253,7 @@ the *Basin's*[~][basin] own are gone, so they are planned before they are upload
 1. Insert a row in `bulk_orders`, without an *ETag*[~][etag], for each
    *BulkOrder*[~][bulk-order] to come. A *Flow's*[~][flow] first starts at
    *Milestone*[~][milestone] one, and each later one exactly where the last row
-   ends; none passes the *Flow's*[~][flow] *published*[~][publication]
+   ends, or after `compacted` if that is later; none passes the *Flow's*[~][flow] *published*[~][publication]
    *Milestone*[~][milestone]. Start another once one reaches
    `BASINSYNC_BULK_TARGET_BYTES`, or 8,192 events, so that no `manifest` grows large, but
    only between two deltas. So one may pass either by a request, and each ends
@@ -261,13 +268,15 @@ the *Basin's*[~][basin] own are gone, so they are planned before they are upload
 3. Record each object's *ETag*[~][etag] in its row.
 
 Do so for every *Flow*[~][flow] before a *backup*[~][basin-backup]; between backups for one
-whose events without a *BulkOrder*[~][bulk-order] have reached that size. Nothing else waits for a
+whose events without a *BulkOrder*[~][bulk-order] have reached that size; and when a
+*compaction*[~][compaction-protocol] needs it. Nothing else waits for a
 *BulkOrder*[~][bulk-order], so they have no greatest age.
 
 A server that finds rows without *ETags*[~][etag], after a restart or on taking over,
 rebuilds those *BulkOrders*[~][bulk-order] from the *Basin's*[~][basin] events and
-uploads them, never planning their events again. So a *Flow's*[~][flow]
-*BulkOrders*[~][bulk-order] neither overlap nor leave a gap, whichever servers wrote them. Steps 1 and 3 count as no
+uploads them, never planning their events again. So until a *Flow*[~][flow] is
+*compacted*[~][compaction-protocol] its *BulkOrders*[~][bulk-order] neither overlap nor leave a
+gap, whichever servers wrote them. Steps 1 and 3 count as no
 *activity*[~][basin-backup].
 
 Give each of these *BulkManifests*[~][bulk-manifest] the `strengths` and `leases` fields, and each
@@ -281,8 +290,9 @@ object but these:
 1. Take `M` from the metadata of the *Basin's*[~][basin] latest
    *recovery anchor*[~][recovery-anchor], or zero if it has none.
 2. LIST the *Flow's*[~][flow] *Analogue*[~][analogue], and read its
-   *BulkOrders*[~][bulk-order] from *Milestone*[~][milestone] one for as long as each
-   starts where the last ended. They reach at least the *Flow's*[~][flow] last event
+   *BulkOrders*[~][bulk-order] from *Milestone*[~][milestone] one, or if it may be
+   *compacted*[~][compaction-protocol] from what its latest *marker*[~][commit-marker]
+   covers, for as long as one has the next event. They reach at least the *Flow's*[~][flow] last event
    through `M`. Ignore any past a gap, which is an upload still under way.
 3. Read the *Basin's*[~][basin] events after `M`, from its *Analogue*[~][analogue] and
    *Timeline*[~][timeline], and take from their deltaflows the *Flow's*[~][flow] events

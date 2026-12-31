@@ -1,20 +1,22 @@
 //! The BulkOrders of a Flow's Analogue: the archive clients recover a Flow from.
 //!
-//! `default.turso` indexes them, one gapless run per Flow. A row is published before its
-//! object is uploaded, and names the object's ETag after.
+//! `default.turso` indexes them, one gapless run per Flow but for what is erased. A row is
+//! published before its object is uploaded, and names the object's ETag after.
 use crate::{
     analogue::{self, End, Index, Order, Sealed},
     checksum::{self, Run},
-    deltaflow::{Request, Row, positive},
+    deltaflow::{Leases, Request, Row, positive},
     event,
     feeds::{self, Found},
     lexidecimal,
-    spool::{Body, Spool},
+    object_read::Retrying,
+    spool::{Body, Piece, Spool},
     timeline::Snapshot,
     turso::{self, Rows},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
+use s3::Bucket;
 use std::{collections::BTreeSet, num::NonZeroUsize, ops::Range, sync::Arc};
 use turso_core::{Connection, Value};
 use uuid::Uuid;
@@ -114,7 +116,28 @@ fn end(conn: &Arc<Connection>, flow: &str) -> Result<End> {
             crc32c: checksum::parse(row.get(3)?)?,
         })
     })?;
-    Ok(last.into_iter().next().unwrap_or_default())
+    let last = last.into_iter().next().unwrap_or_default();
+    // All that is left of it may be what branches need.
+    let erased = compacted(conn, flow)?;
+    Ok(if erased.milestone > last.milestone {
+        erased
+    } else {
+        last
+    })
+}
+
+/// Where the last of a Flow's erased events ends.
+pub(crate) fn compacted(conn: &Arc<Connection>, flow: &str) -> Result<End> {
+    let sql =
+        "SELECT compacted, compacted_coordinate, compacted_crc32c FROM flow_tails WHERE flow = ?1";
+    let found = Rows::of(conn.clone()).select(sql, [text(flow)], |row| {
+        Ok(End {
+            milestone: milestone(row.get(0)?)?,
+            coordinate: row.get::<&str>(1)?.parse()?,
+            crc32c: checksum::parse(row.get(2)?)?,
+        })
+    })?;
+    Ok(found.into_iter().next().unwrap_or_default())
 }
 
 pub(crate) fn all(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
@@ -125,29 +148,145 @@ pub fn unfinished(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
     load(conn, "WHERE etag = '' ORDER BY flow, lowest", [])
 }
 
+/// A row without its manifest, which may be long.
+struct Brief {
+    order: Order,
+    etag: String,
+}
+/// Rows that have any of a Flow's events after `after` and through `through`, the last first.
+fn meeting(
+    conn: &Arc<Connection>,
+    flow: &str,
+    after: &BigUint,
+    through: &BigUint,
+) -> Result<Vec<Brief>> {
+    let mut found = vec![];
+    if after >= through {
+        return Ok(found);
+    }
+    let sql = "SELECT lowest, highest, etag FROM bulk_orders WHERE flow = ?1 AND lowest <= ?2 ORDER BY lowest DESC";
+    let values = [text(flow), text(positive(through))];
+    Rows::of(conn.clone()).each(sql, values, |row| {
+        let order = Order {
+            lowest: milestone(row.get(0)?)?,
+            highest: milestone(row.get(1)?)?,
+        };
+        let meets = order.highest > after + 1u8;
+        if meets {
+            let etag = row.get(2)?;
+            found.push(Brief { order, etag });
+        }
+        Ok(meets)
+    })?;
+    Ok(found)
+}
+fn row(conn: &Arc<Connection>, flow: &str, order: &Order) -> Result<Planned> {
+    let found = load(
+        conn,
+        "WHERE flow = ?1 AND lowest = ?2",
+        [text(flow), text(positive(&order.lowest))],
+    )?;
+    let found = (found.into_iter().next()).filter(|row| row.manifest.order() == *order);
+    found.with_context(|| format!("no such BulkOrder of Flow {flow:?}"))
+}
+/// Whether a BulkOrder has an event that is erased: one before the last of those which no row
+/// has. That stays so, so an index that is behind says so of none that a later one needs.
+pub(crate) fn has_erased(conn: &Arc<Connection>, flow: &str, order: &Order) -> Result<bool> {
+    let after = &order.lowest - 1u8;
+    let through = (&order.highest - 1u8).min(compacted(conn, flow)?.milestone);
+    if after >= through {
+        return Ok(false);
+    }
+    let met = meeting(conn, flow, &after, &through)?;
+    let kept = met.iter().map(|Brief { order, .. }| {
+        let last = (&order.highest - 1u8).min(through.clone());
+        last - (&order.lowest - 1u8).max(after.clone())
+    });
+    Ok(kept.sum::<BigUint>() < through - after)
+}
+
+// What compaction has to know of a Flow's events. Whoever has its BulkOrders can answer.
+
+/// Whether every event through `through` that is not erased has a BulkOrder that is there.
+pub(crate) fn archived(conn: &Arc<Connection>, flow: &str, through: &BigUint) -> Result<bool> {
+    if end(conn, flow)?.milestone < *through {
+        return Ok(false);
+    }
+    let sql =
+        "SELECT lowest FROM bulk_orders WHERE etag = '' AND flow = ?1 AND lowest <= ?2 LIMIT 1";
+    let values = [text(flow), text(positive(through))];
+    let missing = Rows::of(conn.clone()).select(sql, values, |_| Ok(()))?;
+    Ok(missing.is_empty())
+}
+/// Whether any BulkOrder has a Flow's events after the first of these and through the other.
+pub(crate) fn has_any(
+    conn: &Arc<Connection>,
+    flow: &str,
+    (after, through): (&BigUint, &BigUint),
+) -> Result<bool> {
+    Ok(!meeting(conn, flow, after, through)?.is_empty())
+}
+/// What an event left its Flow at.
+pub(crate) fn strength_at(conn: &Arc<Connection>, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
+    let found = meeting(conn, flow, &(event - 1u8), event)?;
+    let found = found.first().context("no BulkOrder has an event")?;
+    let found = row(conn, flow, &found.order)?;
+    let strength = found.manifest.strength_at(event);
+    Ok(strength.context("a manifest without strengths")?.to_vec())
+}
 /// What an event left its Flow at, whether a BulkOrder or only `recent` has it, or what the
-/// Flow began with, for zero.
-pub(crate) fn strength_at(
+/// Flow began with, for zero. No event before what the latest marker covers is looked for.
+pub(crate) fn strength_since(
     conn: &Arc<Connection>,
     recent: &feeds::Index,
     flow: &str,
     event: &BigUint,
 ) -> Result<Vec<u8>> {
     if *event == BigUint::ZERO {
-        return Ok(vec![]);
+        return Ok(turso::opening(conn, flow)?.unwrap_or_default());
     }
-    let nearest = "WHERE flow = ?1 AND lowest <= ?2 ORDER BY lowest DESC LIMIT 1";
-    let order = load(conn, nearest, [text(flow), text(positive(event))])?;
-    let order = order.first().map(|order| &order.manifest);
-    if let Some(order) = order.filter(|order| *event < order.order().highest) {
-        let strength = order.strength_at(event);
-        return Ok(strength.context("a manifest without strengths")?.to_vec());
+    if has_any(conn, flow, (&(event - 1u8), event))? {
+        return strength_at(conn, flow, event);
+    }
+    // It is erased if the Flow was compacted to a marker that covers it.
+    if *event <= compacted(conn, flow)?.milestone {
+        return Ok(turso::floor(conn, flow)?.unwrap_or_default());
     }
     let mut strength = None;
     recent.describe(flow, &(event - 1u8), event, |after, _| {
         strength = Some(after.to_vec());
     })?;
     strength.with_context(|| format!("no event {event} of Flow {flow:?} to be found"))
+}
+/// The band of events of which a BulkOrder or only `recent` has each.
+pub(crate) fn band_since(
+    conn: &Arc<Connection>,
+    recent: &feeds::Index,
+    flow: &str,
+    (after, through): (&BigUint, &BigUint),
+) -> Result<Option<Leases>> {
+    let mut found = band(conn, flow, after, through)?;
+    let after = end(conn, flow)?.milestone.max(after.clone());
+    recent.describe(flow, &after, through, |_, leases| {
+        let both = [found.take(), leases.cloned()];
+        found = both.into_iter().flatten().reduce(Leases::with);
+    })?;
+    Ok(found)
+}
+/// The weakest and the strongest lease that a Flow's events after `after` and through
+/// `through` rely on.
+pub(crate) fn band(
+    conn: &Arc<Connection>,
+    flow: &str,
+    after: &BigUint,
+    through: &BigUint,
+) -> Result<Option<Leases>> {
+    let mut band = None;
+    for found in meeting(conn, flow, after, through)? {
+        let leases = row(conn, flow, &found.order)?.manifest.band(after, through);
+        band = [band, leases].into_iter().flatten().reduce(Leases::with);
+    }
+    Ok(band)
 }
 
 /// Part of a BulkOrder that is there.
@@ -290,6 +429,133 @@ pub(crate) fn complete(
     Ok(())
 }
 
+/// What is left of these rows without a Flow's events after `after` and through `through`.
+fn left(met: &[Brief], after: &BigUint, through: &BigUint) -> Vec<(Order, Order)> {
+    let (Some(last), Some(first)) = (met.first(), met.last()) else {
+        return vec![];
+    };
+    let mut left = vec![];
+    if first.order.lowest <= *after {
+        let highest = after + 1u8;
+        let lowest = first.order.lowest.clone();
+        left.push((Order { lowest, highest }, first.order.clone()));
+    }
+    if last.order.highest > through + 1u8 {
+        let lowest = through + 1u8;
+        let highest = last.order.highest.clone();
+        left.push((Order { lowest, highest }, last.order.clone()));
+    }
+    left
+}
+/// Upload what is to be left of a Flow's BulkOrders without its events after `after` and
+/// through `through`, or return `None` if the index has none of those.
+pub async fn trim(
+    bucket: &Bucket,
+    snapshot: &Snapshot,
+    (flow, revision): (&str, &Uuid),
+    (after, through): (&BigUint, &BigUint),
+) -> Result<Option<Vec<Planned>>> {
+    let conn = snapshot.view.connect()?;
+    let met = meeting(&conn, flow, after, through)?;
+    if met.is_empty() {
+        return Ok(None);
+    }
+    let mut trimmed = vec![];
+    for (order, from) in left(&met, after, through) {
+        let whole = row(&conn, flow, &from)?;
+        let sealed = part(bucket, &whole, revision, &order).await?;
+        let etag = analogue::create(bucket, &prefix(flow, revision), &sealed).await?;
+        trimmed.push(Planned {
+            etag,
+            ..Planned::of(flow, &sealed)
+        });
+    }
+    Ok(Some(trimmed))
+}
+/// A BulkOrder of only some of the events that another has.
+async fn part(bucket: &Bucket, whole: &Planned, revision: &Uuid, order: &Order) -> Result<Sealed> {
+    let Planned { flow, manifest, .. } = whole;
+    let length = manifest.length();
+    let key = manifest
+        .order()
+        .key(&prefix(flow, revision), length, &manifest.coordinate)?;
+    let mut headers = bucket.extra_headers().clone();
+    headers.insert(axum::http::header::IF_MATCH, whole.etag.parse()?);
+    let range = format!("bytes=0-{}", length - 1);
+    headers.insert(axum::http::header::RANGE, range.parse()?);
+    let response = bucket
+        .with_extra_headers(headers)?
+        .get_retrying(&key)
+        .await?;
+    ensure!(
+        response.status_code() == 206 && response.as_slice().len() == length,
+        "a BulkOrder to be shortened returned HTTP {}",
+        response.status_code()
+    );
+    let events = response.to_vec();
+    whole.run.verify(&events)?;
+    let range = manifest.range(&order.lowest, &order.highest)?;
+    let before = checksum::append(whole.run.before, &events[..range.start]);
+    let mut body = Body::new(before);
+    let piece = Piece::from(events.clone()).part(range.clone());
+    body.push(piece, &events[range]);
+    let part = manifest.part(&(&order.lowest - 1u8), &(&order.highest - 1u8))?;
+    let ends = order.highest == manifest.order().highest;
+    let update = Some(whole.update.clone()).filter(|update| ends && !update.is_empty());
+    analogue::seal(part, body, update)
+}
+
+/// Whether the index still is what these were made from, and has something to let go of.
+pub(crate) fn can_cut(
+    conn: &Arc<Connection>,
+    flow: &str,
+    (after, through): (&BigUint, &BigUint),
+    trimmed: &[Planned],
+) -> Result<bool> {
+    let met = meeting(conn, flow, after, through)?;
+    let expected = left(&met, after, through);
+    let expected = expected.iter().map(|(order, _)| order);
+    let made = trimmed.iter().map(|trimmed| trimmed.manifest.order());
+    Ok(!met.is_empty() && met.iter().all(|row| !row.etag.is_empty()) && made.eq(expected.cloned()))
+}
+/// Have the index let go of a Flow's events after `after` and through `through`, with these
+/// in place of the BulkOrders that have others too.
+pub(crate) fn cut(
+    conn: &Arc<Connection>,
+    flow: &str,
+    (after, through): (&BigUint, &BigUint),
+    trimmed: &[Planned],
+) -> Result<()> {
+    ensure!(
+        can_cut(conn, flow, (after, through), trimmed)?
+            && trimmed
+                .iter()
+                .all(|new| new.flow == flow && !new.etag.is_empty()),
+        "Flow {flow:?} cannot let go of events through {through}"
+    );
+    let met = meeting(conn, flow, after, through)?;
+    let last = row(conn, flow, &met[0].order)?.end();
+    let rest = trimmed.last().filter(|new| new.manifest.lowest > *through);
+    let at = rest.map_or(last, Planned::start);
+    ensure!(at.milestone == *through, "a BulkOrder that ends elsewhere");
+    for Brief { order, .. } in &met {
+        let sql = "DELETE FROM bulk_orders WHERE flow = ?1 AND lowest = ?2";
+        change(conn, sql, &[text(flow), text(positive(&order.lowest))])?;
+    }
+    trimmed.iter().try_for_each(|new| new.store(conn))?;
+    if compacted(conn, flow)?.milestone < *through {
+        let sql = "UPDATE flow_tails SET compacted = ?2, compacted_coordinate = ?3, compacted_crc32c = ?4 WHERE flow = ?1";
+        let values = [
+            text(flow),
+            text(positive(through)),
+            text(at.coordinate.to_string()),
+            text(checksum::format(at.crc32c)),
+        ];
+        change(conn, sql, &values)?;
+    }
+    Ok(())
+}
+
 /// A BulkOrder in the making.
 struct Draft {
     manifest: Index,
@@ -425,7 +691,7 @@ mod tests {
     use crate::{
         archive::Change,
         batch,
-        deltaflow::{Append, Leases, MAX_STRENGTH, Position, encode},
+        deltaflow::{Append, MAX_STRENGTH, Position, encode},
         envbuf,
         kernel::{self, Commit, Graph, Node, Operation},
         timeline::{Prepared, Stager, State},
@@ -581,6 +847,9 @@ mod tests {
         /// Its parts: plan and upload everything, then commit.
         Archive,
         Commit,
+        /// Let go of a range of a Flow's events, or of all, if the BulkOrders of all through
+        /// its last are there.
+        Compact(usize, Option<(usize, usize)>),
     }
     const FLOWS: [&str; 2] = ["a", "b"];
     /// An event with its delta's id and leases, whether it is that's last, and the Flow's
@@ -597,6 +866,8 @@ mod tests {
     struct Flow {
         events: Vec<Event>,
         orders: Vec<Planned>,
+        compacted: usize,
+        erased: BTreeSet<usize>,
     }
     impl Flow {
         /// Events before the first that is in no BulkOrder known to be there.
@@ -606,7 +877,79 @@ mod tests {
                 Some(order) => order.start(),
                 None => self.orders.last().map(Planned::end).unwrap_or_default(),
             };
-            usize::try_from(end.milestone).unwrap()
+            let end = usize::try_from(end.milestone).unwrap();
+            if first.is_some() {
+                end
+            } else {
+                end.max(self.compacted)
+            }
+        }
+        /// Where its events through `last` end.
+        fn end(&self, last: usize) -> End {
+            let events = self.events[..last].iter();
+            events.fold(End::default(), |end, event| End {
+                milestone: end.milestone + 1u8,
+                coordinate: end.coordinate + event.bytes.len(),
+                crc32c: checksum::append(end.crc32c, &event.bytes),
+            })
+        }
+        /// A BulkOrder of its events after one and through another, some of those of `whole`.
+        fn part(&self, whole: &Planned, after: usize, through: usize) -> Planned {
+            let mut draft = Draft::new(self.end(after));
+            for (n, event) in (after + 1..).zip(&self.events[after..through]) {
+                draft.push(Found {
+                    milestone: &n.into(),
+                    update: &event.update,
+                    strength: &event.strength,
+                    leases: event.leases.as_ref(),
+                    ends: event.ends,
+                    piece: event.bytes.clone().into(),
+                    bytes: &event.bytes,
+                });
+            }
+            let mut part = Planned::of(&whole.flow, &draft.close().unwrap());
+            let made = whole.manifest.part(&after.into(), &through.into());
+            assert_eq!(part.manifest, made.unwrap());
+            part.update = match whole.end().milestone == through.into() {
+                true => whole.update.clone(),
+                false => vec![],
+            };
+            part.etag = "\"part\"".into();
+            part
+        }
+        /// Let go of its events after one and through another, and give what is left of the
+        /// BulkOrders that have others too. `None` if some of those are not there.
+        fn cut(&mut self, after: usize, through: usize) -> Option<Vec<Planned>> {
+            let ends = |order: &Planned| {
+                let [first, last] = [order.start(), order.end()];
+                [first, last].map(|end| usize::try_from(end.milestone).unwrap())
+            };
+            let mut left = vec![];
+            let mut met = vec![];
+            for order in std::mem::take(&mut self.orders) {
+                let [first, last] = ends(&order);
+                match first < through && last > after {
+                    true => met.push(order),
+                    false => left.push(order),
+                }
+            }
+            let ([first, _], [_, last]) = (ends(met.first()?), ends(met.last()?));
+            if last < through || met.iter().any(|order| order.etag.is_empty()) {
+                return None;
+            }
+            let mut trimmed = vec![];
+            if first < after {
+                trimmed.push(self.part(&met[0], first, after));
+            }
+            if last > through {
+                trimmed.push(self.part(met.last()?, through, last));
+            }
+            self.compacted = self.compacted.max(through);
+            self.erased.extend(after + 1..=through);
+            left.extend(trimmed.iter().cloned());
+            left.sort_by(|a, b| a.manifest.lowest.cmp(&b.manifest.lowest));
+            self.orders = left;
+            Some(trimmed)
         }
     }
     type Model = [Flow; 2];
@@ -622,10 +965,41 @@ mod tests {
     /// what those to be uploaded were planned from.
     fn check(snapshot: &Snapshot, model: &Model) -> Result<()> {
         let source = source(snapshot)?;
+        let edition = crate::flow_reads::Edition::of(snapshot);
         for (name, flow) in FLOWS.iter().zip(model) {
             let count = flow.events.len();
             let orders = load(&source.index, "WHERE flow = ?1", [text(*name)])?;
             assert!(orders == flow.orders, "{name}");
+            let compacted = compacted(&source.index, name)?;
+            assert_eq!(compacted, flow.end(flow.compacted));
+            // Nobody is told that a Flow has nothing where it has let go of something.
+            for after in 0..count {
+                let request = crate::flow_reads::Request {
+                    flow: name.to_string(),
+                    after: after.into(),
+                    through: None,
+                    tail: false,
+                };
+                let look = edition.find(&request, &request.after, usize::MAX >> 1)?;
+                let refused = matches!(look, crate::flow_reads::Look::Compacted(_));
+                assert_eq!(
+                    refused,
+                    flow.erased.contains(&(after + 1)),
+                    "{name} after {after}"
+                );
+            }
+            // What is deleted for having erased events has some, whatever else has no row yet.
+            for (first, last) in
+                (1..=count).flat_map(|first| (first..=count).map(move |n| (first, n)))
+            {
+                let order = Order {
+                    lowest: first.into(),
+                    highest: (last + 1).into(),
+                };
+                let erased = (first..=last).any(|event| flow.erased.contains(&event));
+                let found = has_erased(&source.index, name, &order)?;
+                assert_eq!(found, erased, "{name} {first} to {last}");
+            }
             for after in flow.archived()..=count {
                 let mut found = vec![];
                 (source.feeds).walk(&source.spool, name, &after.into(), usize::MAX, |event| {
@@ -653,8 +1027,12 @@ mod tests {
                     let band = manifest.band(&n.into(), &(n + 1).into());
                     assert_eq!(band, event.leases);
                 }
+                // Only one that is left of another may end within a delta, and says so.
                 let last = events.last().context("an empty BulkOrder")?;
-                assert!(last.ends && last.update == planned.update);
+                assert!(
+                    planned.update.is_empty() && !planned.etag.is_empty()
+                        || last.ends && last.update == planned.update
+                );
                 if planned.etag.is_empty() {
                     let sealed = source.again(planned)?;
                     let mut bytes = sealed.body.read()?;
@@ -780,6 +1158,40 @@ mod tests {
                     steps.push_front(Step::Archive);
                     continue;
                 }
+                Step::Compact(flow, range) => {
+                    let count = model[flow].events.len();
+                    if count == 0 {
+                        continue;
+                    }
+                    let (from, last) = range.unwrap_or((0, count - 1));
+                    let (name, through) = (FLOWS[flow], 1 + last % count);
+                    let from = from % through;
+                    let mut after = model[flow].clone();
+                    let trimmed = after.cut(from, through);
+                    // Compaction waits for the BulkOrders before these events too.
+                    if trimmed.is_some() && through > model[flow].archived() {
+                        continue;
+                    }
+                    let mut ready = false;
+                    let change = |conn: &Arc<Connection>| {
+                        let trimmed = trimmed.as_deref().unwrap_or_default();
+                        let ends = (&from.into(), &through.into());
+                        ready = can_cut(conn, name, ends, trimmed)?;
+                        cut(conn, name, ends, trimmed)
+                    };
+                    let prepared = stager.change(change);
+                    if trimmed.is_none() {
+                        let uploading = model[flow].orders.iter().any(|order| {
+                            order.etag.is_empty()
+                                && order.start().milestone < through.into()
+                                && order.end().milestone > from.into()
+                        });
+                        assert!(prepared.is_err() && !(ready && uploading));
+                        continue;
+                    }
+                    model[flow] = after;
+                    prepared?
+                }
                 Step::Archive => {
                     let orders = model.iter().flat_map(|flow| &flow.orders);
                     let left = orders.filter(|order| order.etag.is_empty()).count();
@@ -838,6 +1250,8 @@ mod tests {
             2 => (0..2usize).prop_map(Step::Plan),
             4 => any::<usize>().prop_map(Step::Complete),
             3 => requests(0).prop_map(Step::Backup),
+            4 => (0..2usize, any::<Option<(usize, usize)>>())
+                .prop_map(|(flow, range)| Step::Compact(flow, range)),
         ];
         prop::collection::vec(step, 1..16)
     }
@@ -849,5 +1263,23 @@ mod tests {
         fn every_event_is_in_a_bulk_order_or_on_disk(steps in steps()) {
             play(steps).unwrap();
         }
+    }
+    /// Events stay while their BulkOrder may still be uploading.
+    #[test]
+    fn what_may_be_uploading_is_not_let_go_of() {
+        let events = Step::Append(vec![(0, 2)]);
+        play(vec![events, Step::Plan(0), Step::Compact(0, None)]).unwrap();
+    }
+    /// With none of its BulkOrders left, a Flow's next one starts after what was erased.
+    #[test]
+    fn a_flow_goes_on_from_what_was_erased() {
+        let one = |count| Step::Append(vec![(0, count)]);
+        play(vec![
+            one(2),
+            Step::Backup(vec![]),
+            Step::Compact(0, None),
+            one(1),
+        ])
+        .unwrap();
     }
 }

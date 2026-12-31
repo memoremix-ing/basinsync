@@ -6,6 +6,7 @@
 [lexidecimal]: <lexidecimal.md>
 [margin]: <margin.md>
 [milestone]: <milestone.md>
+[node]: <node.md>
 [node-promotion]: <node-promotion.md>
 [object-keys]: <../object-keys.md>
 [tombstone]: <tombstone.md>
@@ -22,8 +23,7 @@ tells it apart from a *tombstone*[~][tombstone] by length. Its presence certifie
 including an empty graph. A *Flow's*[~][flow] sign does not wait for its marker to be
 replicated into its *Epilogue*[~][epilogue]; a *Basin*[~][basin] sign requires the stored marker. Its `x-amz-meta-upstream` records the source
 *upstream*[~][upstream] *Milestone*[~][milestone] as canonical decimal.
-*Epilogue compaction*[~][epilogue-compaction] is expected to use a contiguous available prefix
-of stored *marker*[~][commit-marker]/sign pairs. Compaction should DELETE signs while
-*markers*[~][commit-marker] are tombstoned. LISTers validate corresponding
-*markers*[~][commit-marker], deleting and skipping stale signs on demand to locate
-the oldest available snapshot.
+*Epilogue compaction*[~][epilogue-compaction] DELETEs signs along with their
+*markers*[~][commit-marker], before any *node*[~][node] of theirs. LISTers validate
+corresponding *markers*[~][commit-marker], deleting and skipping stale signs on demand to
+locate the oldest available snapshot.

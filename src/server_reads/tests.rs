@@ -101,6 +101,8 @@ async fn fetch(link: &Link) -> Result<Vec<u8>> {
 struct Reading {
     receiver: Receiver,
     after: u64,
+    /// What the Flow's events leave it at.
+    strength: Vec<u8>,
     got: Got,
 }
 impl Reading {
@@ -128,6 +130,7 @@ impl Reading {
         Ok(Self {
             receiver,
             after,
+            strength: STRENGTH.into(),
             got,
         })
     }
@@ -144,7 +147,11 @@ impl Reading {
         let reply: Payloaded = flexbuffers::from_slice(&payload.data)?;
         self.got.latest = reply.latest.map(|latest| {
             let milestone = number(&latest.milestone);
-            let strength = if milestone > 0 { STRENGTH } else { b"" };
+            let strength = if milestone > 0 {
+                &self.strength[..]
+            } else {
+                b""
+            };
             assert_eq!(latest.strength, strength);
             (milestone, latest.update.into_vec())
         });
@@ -196,9 +203,19 @@ pub(crate) async fn read(
     after: u64,
     through: Option<u64>,
 ) -> Result<Got> {
-    Reading::open(client, flow, after, through, false)?
-        .finish()
-        .await
+    read_at(STRENGTH, client, flow, after, through).await
+}
+/// Read a Flow whose events leave it at some other strength.
+pub(crate) async fn read_at(
+    strength: &[u8],
+    client: &Client,
+    flow: &str,
+    after: u64,
+    through: Option<u64>,
+) -> Result<Got> {
+    let mut reading = Reading::open(client, flow, after, through, false)?;
+    reading.strength = strength.into();
+    reading.finish().await
 }
 
 /// Append events `from..=to` to a Flow that has those before, `each` at a time.

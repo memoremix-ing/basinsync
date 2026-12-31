@@ -9,6 +9,7 @@
 [derived-subkey]: <glossary/derived-subkey.md>
 [envbuf]: <glossary/envbuf.md>
 [flow]: <glossary/flow.md>
+[flow-lock]: <glossary/flow-lock.md>
 [follower-protocol]: <follower-protocol.md>
 [heap]: <glossary/heap.md>
 [kernelspace]: <glossary/kernelspace.md>
@@ -92,6 +93,12 @@ orders them as their *strengths*[~][strength] are.
 An outgoing *node*[~][node] edge uses the parent's `node_id` as its
 *retainer*[~][retainer]. Require `retainer < node`; `_a_`/`_m_`/`_w_` precede `n-`,
 and complemented *heights*[~][node-height] order parents before children.
+
+*Locks*[~][flow-lock] name their holders likewise:
+
+```text
+_f_${flow}                                         # a branch
+```
 
 ## Object bodies
 

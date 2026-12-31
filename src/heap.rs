@@ -1,6 +1,7 @@
 //! Token-free heap reservations. Raw authentication material stops at this boundary.
 use crate::object_read::Retrying;
 use crate::{
+    deltaflow::Leases,
     event,
     lexidecimal::{self, Viewpoint},
     range_get::{self, Access},
@@ -8,7 +9,10 @@ use crate::{
 use anyhow::{Result, ensure};
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 pub const YOUNG: &str = "userspace/heap/young/";
 pub const OLD: &str = "userspace/heap/old/";
@@ -76,7 +80,13 @@ pub(crate) fn invalid_root() -> NodeError {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Refusal {
-    Viewpoint { next: Position },
+    Viewpoint {
+        next: Position,
+    },
+    Strength {
+        #[serde(serialize_with = "crate::json0::serialize_bytes")]
+        strength: Vec<u8>,
+    },
     Missing {},
 }
 /// Where a Flow's next CommitMarker goes.
@@ -99,6 +109,7 @@ impl From<Refusal> for RetainerError {
                 "viewpoint_mismatch",
                 "only the Flow's next Viewpoint can be staged",
             ),
+            Refusal::Strength { .. } => ("lease_too_weak", "lease is weaker than the Flow's floor"),
             Refusal::Missing {} => ("flow_not_found", "Flow does not exist"),
         };
         Self {
@@ -453,10 +464,43 @@ pub fn retainer(flow: &str, viewpoint: &Viewpoint) -> String {
     )
 }
 
-pub fn leasing_window(flow: &str, strength: &[u8]) -> String {
-    let version = lexidecimal::encode(&0.into());
-    format!("_w_{flow}/v.{version}/s.{}", lexidecimal::hex(strength))
+/// What every one of a Flow's leasing windows starts with.
+fn leasing_windows(flow: &str) -> String {
+    format!("_w_{flow}/v.{}/s.", lexidecimal::encode(&0.into()))
 }
+pub fn leasing_window(flow: &str, strength: &[u8]) -> String {
+    leasing_windows(flow) + &lexidecimal::hex(strength)
+}
+/// The leasing windows of a Flow that are weaker than `floor` and outside every one of
+/// `bands`, as ranges of keys.
+pub(crate) fn releasable(flow: &str, floor: &[u8], mut bands: Vec<Leases>) -> Vec<Range<String>> {
+    bands.sort_by(|a, b| a.min.cmp(&b.min));
+    let end = leasing_window(flow, floor);
+    let mut start = leasing_windows(flow);
+    let mut ranges = vec![];
+    for band in bands {
+        let next = leasing_window(flow, &band.min).min(end.clone());
+        if start < next {
+            ranges.push(start.clone()..next);
+        }
+        // The least key after that of its strongest.
+        start = start.max(leasing_window(flow, &band.max) + "\0");
+    }
+    if start < end {
+        ranges.push(start..end);
+    }
+    ranges
+}
+
+/// What a branch without a marker holds its source with.
+pub fn branch_holder(destination: &str) -> String {
+    format!("_f_{destination}")
+}
+pub fn branch_of(holder: &str) -> Result<&str> {
+    let destination = holder.strip_prefix("_f_");
+    destination.ok_or_else(|| anyhow::anyhow!("no branch has the lock of {holder:?}"))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -920,7 +964,17 @@ pub(crate) mod tests {
             assert!(state.heap_edge(id, &leasing_window(flow, &[7]))?, "{flow}");
         }
 
+        // A Flow that has been compacted tells how strong a lease must be.
+        let raised = state.writable()?;
+        let raise = "INSERT INTO flow_compactions(flow,viewpoint,finished,floor) VALUES('f','0','0',x'0700')";
+        raised.connection().execute(raise)?;
         let lease = |strength| json!([0, "lease", { "flow": "f", "strength": strength }]);
+        let leases = json!([lease("0*Bw"), lease("0*BwA"), lease("0*CA")]);
+        let (_, outcome) = raised.plan_heap(&parse(leases, &[])?)?;
+        assert_eq!(codes(&outcome).0, [(0, "lease_too_weak")]);
+        let refusal = serde_json::to_value(&outcome.retainers[&0])?;
+        assert_eq!(refusal["strength"], "0*BwA");
+
         let long = crate::json0::encode_scalar(&crate::json0::Scalar::Bytes(vec![0; 65]))?;
         for malformed in [
             json!([1, "lease", { "flow": "f", "strength": "0*" }]),

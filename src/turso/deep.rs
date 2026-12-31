@@ -1,11 +1,21 @@
 use super::*;
-use crate::{cleanup, event, heap, timeline};
+use crate::{
+    archive::Change,
+    batch, cleanup,
+    deltaflow::{Append, Leases, Request, encode},
+    envbuf, event,
+    flow_orders::{self, Planned},
+    heap, kernel, timeline,
+};
+use anyhow::Context;
 use std::collections::BTreeSet;
 
 pub(super) struct World {
     pub(super) writer: timeline::Stager,
     pub(super) replay: timeline::State,
     pub(super) snapshot: Option<timeline::Snapshot>,
+    /// Every event so far.
+    log: Vec<Vec<u8>>,
 }
 impl World {
     pub(super) fn new() -> Self {
@@ -13,7 +23,17 @@ impl World {
             writer: timeline::State::default().into_stager(),
             replay: timeline::State::default(),
             snapshot: None,
+            log: vec![],
         }
+    }
+    /// Go on as a server that recovers from every event.
+    pub(super) fn restart(&mut self) -> Result<()> {
+        let mut state = timeline::State::default();
+        for (n, bytes) in self.log.iter().enumerate() {
+            state.apply_entry((n + 1).into(), bytes)?;
+        }
+        self.writer = state.into_stager();
+        Ok(())
     }
     pub(super) fn apply(&mut self, prepared: timeline::Prepared) -> Result<()> {
         let event::Entry::Wal { edit, .. } = event::decode_entry(prepared.bytes())? else {
@@ -27,6 +47,7 @@ impl World {
             .unwrap_or_else(|| Ok(edit.logical.base.as_ref().unwrap().0.clone()))?;
         let logical = State::ingest_logical(&State::from_image(&base)?, &edit.logical)?;
         self.snapshot = prepared.snapshot();
+        self.log.push(prepared.bytes().to_vec());
         self.replay
             .apply_entry(prepared.milestone().clone(), prepared.bytes())?;
         assert_eq!(self.db().image()?, logical.image()?);
@@ -34,6 +55,62 @@ impl World {
     }
     pub(super) fn db(&self) -> &State {
         self.replay.database.as_ref().unwrap()
+    }
+    /// Make a Flow with no marker.
+    pub(super) fn open(&mut self, flow: &str) -> Result<()> {
+        let stage = heap::tests::stage(flow, Viewpoint::first());
+        let request = heap::tests::held(stage, vec![node(0, 0, &[])]);
+        let (prepared, outcome) = self.writer.prepare_heap(&request)?;
+        assert!(outcome.errors.is_empty() && outcome.retainers.is_empty());
+        self.apply(prepared.context("nothing to do")?)
+    }
+    /// Append deltas of an event each to a Flow, each with its leases and the strength it leaves
+    /// the Flow at, and give each a BulkOrder of its own.
+    pub(super) fn feed(
+        &mut self,
+        flow: &str,
+        deltas: Vec<(Option<Leases>, Vec<u8>)>,
+    ) -> Result<()> {
+        let mut draft = batch::Draft::default();
+        for (leases, strength) in deltas {
+            let at = draft.tail(flow, &self.writer)?.context("no such Flow")?.at;
+            let append = Append {
+                update: (&at.milestone + 1u8).to_bytes_be(),
+                at,
+                events: vec![envbuf::nest(&envbuf::wrap(b"event")?)?],
+                leases,
+                strength,
+            };
+            let request = Request::decode(encode(&BTreeMap::from([(flow.into(), append)]))?)?;
+            let verdict = draft.append(request, &self.writer)?;
+            assert_eq!(verdict, batch::Verdict::Accepted);
+        }
+        let prepared = self.writer.prepare_batch(&draft)?;
+        self.apply(prepared)?;
+        let source = flow_orders::Source::of(self.snapshot.as_ref().unwrap())?;
+        let sealed = source.plan(flow, 1)?;
+        let planned = sealed.iter().map(|sealed| Planned::of(flow, sealed));
+        let planned: Vec<_> = planned.collect();
+        let done = planned.iter().map(|planned| {
+            let lowest = planned.manifest.lowest.clone();
+            (flow.into(), lowest, "\"order\"".into())
+        });
+        let done = done.collect();
+        for change in [
+            Change::Plan {
+                flows: planned,
+                basin: vec![],
+            },
+            Change::Complete {
+                flows: done,
+                basin: vec![],
+            },
+        ] {
+            let change = kernel::Operation::Orders(change);
+            let (prepared, _) = self.writer.prepare_kernel(change)?;
+            self.apply(prepared)?;
+        }
+        Ok(())
     }
     fn request(flow: &str, nodes: Vec<heap::Node>) -> heap::Request {
         heap::tests::held(heap::tests::stage(flow, Viewpoint::first().next()), nodes)
@@ -98,6 +175,62 @@ impl World {
             return Ok(true);
         }
         Ok(false)
+    }
+    /// Sweep once, as a server does, and tell whether anything was queued. `limit` bounds
+    /// the tasks and the edges.
+    pub(super) fn sweep(&mut self, limit: usize) -> Result<bool> {
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(false);
+        };
+        let command = cleanup::Command {
+            tasks: cleanup::scan(snapshot, limit, 1)?.tasks,
+            detaching: vec![],
+            erased: vec![],
+            freed_at: cleanup::now()?,
+            edge_limit: limit,
+        };
+        if command.tasks.is_empty() {
+            return Ok(false);
+        }
+        self.clean(command)
+    }
+    /// Mark and sign all there is, as a server does.
+    pub(super) fn mark(&mut self) -> Result<()> {
+        loop {
+            let Some(snapshot) = &self.snapshot else {
+                return Ok(());
+            };
+            let work = crate::promotion::scan(snapshot, 8, 32)?;
+            let signed = work.ready.into_iter();
+            let promoted = crate::promotion::Command {
+                promoted: work.promote,
+                at: cleanup::now()?,
+                ..Default::default()
+            };
+            let signed = crate::promotion::Command {
+                signed: signed
+                    .map(crate::promotion::ConfirmedSign::simulated)
+                    .collect(),
+                at: cleanup::now()?,
+                ..Default::default()
+            };
+            let mut changed = false;
+            for command in [work.marking, promoted, signed] {
+                if let Some(prepared) = self.writer.prepare_promotion(command)? {
+                    self.apply(prepared)?;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok(());
+            }
+        }
+    }
+    /// Leave nothing to sweep or mark.
+    pub(super) fn settle(&mut self) -> Result<()> {
+        self.mark()?;
+        while self.sweep(8)? {}
+        Ok(())
     }
     fn work(&self) -> Result<cleanup::Work> {
         cleanup::scan(self.snapshot.as_ref().unwrap(), 32, 32)

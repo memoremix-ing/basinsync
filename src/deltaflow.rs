@@ -87,6 +87,22 @@ impl<'de> serde::Deserialize<'de> for Leases {
         Self::given(ends.collect()).map_err(serde::de::Error::custom)
     }
 }
+/// The least strength above another, or that itself if there is none.
+pub(crate) fn above(strength: &[u8]) -> Vec<u8> {
+    let mut next = strength.to_vec();
+    if next.len() < MAX_STRENGTH {
+        next.push(0);
+        return next;
+    }
+    while next.last() == Some(&u8::MAX) {
+        next.pop();
+    }
+    match next.last_mut() {
+        Some(last) => *last += 1,
+        None => return strength.to_vec(),
+    }
+    next
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Delta {
@@ -374,7 +390,10 @@ impl Row {
         })?;
         Ok(match found.into_iter().next() {
             // One that nothing has been appended to has no row.
-            None => turso::flow_revision(conn, flow)?.map(|_| Self::default()),
+            None => turso::opening(conn, flow)?.map(|strength| Self {
+                strength,
+                ..Self::default()
+            }),
             found => found,
         })
     }
@@ -591,6 +610,7 @@ pub fn encode(appends: &BTreeMap<String, Append>) -> Result<Vec<u8>> {
 pub(crate) mod tests {
     use super::*;
     use crate::json0;
+    use proptest::prelude::*;
     fn event(n: u32) -> Vec<u8> {
         let message = vec![n as u8; n as usize % 40];
         envbuf::nest(&envbuf::wrap(&message).unwrap()).unwrap()
@@ -819,5 +839,30 @@ pub(crate) mod tests {
             assert!(Request::decode(request("f", &leases)?).is_err(), "{leases}");
         }
         Ok(())
+    }
+    fn strength() -> impl Strategy<Value = Vec<u8>> {
+        let byte = || prop_oneof![Just(0u8), Just(1), Just(254), Just(255)];
+        let long = MAX_STRENGTH - 1..=MAX_STRENGTH;
+        // Those as long as can be, which differ at their ends.
+        let full = (byte(), prop::collection::vec(byte(), 0..3)).prop_map(|(most, end)| {
+            let mut full = vec![most; MAX_STRENGTH - end.len()];
+            full.extend(end);
+            full
+        });
+        prop_oneof![
+            prop::collection::vec(byte(), 0..4),
+            prop::collection::vec(byte(), long),
+            full
+        ]
+    }
+    proptest! {
+        /// No strength is between one and the least above it.
+        #[test]
+        fn the_least_strength_above_another_is_next(one in strength(), other in strength()) {
+            let next = above(&one);
+            prop_assert!(next.len() <= MAX_STRENGTH);
+            prop_assert!(next > one || one == [u8::MAX; MAX_STRENGTH]);
+            prop_assert!(other <= one || other >= next);
+        }
     }
 }

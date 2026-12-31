@@ -34,6 +34,8 @@ const PIPELINE_BATCHES: usize = 2;
 #[cfg(test)]
 mod fake_s3;
 mod server_auth;
+mod server_branching;
+mod server_compaction;
 mod server_pipeline;
 mod server_reads;
 mod server_relay;
@@ -75,6 +77,7 @@ enum Failure {
     Covers(CoversTooLow),
     Weak(LeaseTooWeak),
     Beyond(MilestoneTooHigh),
+    TooHigh(server_compaction::ViewpointTooHigh),
 }
 
 #[derive(Clone, Serialize)]
@@ -195,6 +198,10 @@ impl IntoResponse for ApiFailure {
                 let status = StatusCode::UNPROCESSABLE_ENTITY;
                 (status, Json(ApiResponse { body, timelines })).into_response()
             }
+            Failure::TooHigh(body) => {
+                let status = StatusCode::UNPROCESSABLE_ENTITY;
+                (status, Json(ApiResponse { body, timelines })).into_response()
+            }
         }
     }
 }
@@ -300,8 +307,15 @@ impl Commit {
 }
 
 #[derive(Serialize)]
-struct EpilogueStatus {
-    latest: Option<ShownMarker>,
+#[serde(untagged)]
+enum EpilogueStatus {
+    Status {
+        latest: Option<ShownMarker>,
+        origin: Option<server_branching::Origin>,
+    },
+    Marker {
+        marker: ShownMarker,
+    },
 }
 
 #[derive(Serialize)]
@@ -429,10 +443,18 @@ enum Message {
     /// Publish all that any server has by now.
     CatchUp(oneshot::Sender<()>),
     Auth(server_auth::Queued),
+    Compactions(server_compaction::Queued),
+    Branches(server_branching::Queued),
+    Compaction {
+        command: basinsync::compaction::Command,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Status {
         key: Option<Presented>,
         span: tracing::Span,
         flow: String,
+        /// For the marker there, rather than the latest and the Flow's origin.
+        viewpoint: Option<Viewpoint>,
         reply: oneshot::Sender<ApiReply<EpilogueStatus>>,
     },
 }
@@ -467,7 +489,9 @@ impl Message {
             Self::InspectHeap { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("publication stopped")));
             }
-            Self::Cleanup { reply, .. } => {
+            Self::Compactions(request) => request.reject(prefix),
+            Self::Branches(request) => request.reject(prefix),
+            Self::Compaction { reply, .. } | Self::Cleanup { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("publication stopped")));
             }
             // Dropping the reply says that publication stopped.
@@ -528,21 +552,52 @@ async fn epilogue_status(
             query.map_err(|error| Failure::new(error.status(), "invalid_query", error))?;
         let flow = event::normalize_flow(&query.flow).map_err(Failure::bad)?;
         basinsync::epilogue::check_flow_key(&flow, &Viewpoint::first()).map_err(Failure::bad)?;
-        tracing::Span::current().record("flow", &flow);
-        let (reply, result) = oneshot::channel();
-        term.queue()?
-            .send(Message::Status {
-                key: caller.0,
-                flow,
-                reply,
-                span: tracing::Span::current(),
-            })
-            .await
-            .map_err(|_| stopped())?;
-        result.await.map_err(|_| stopped())
+        epilogue_look(&term, caller, flow, None).await
     }
     .await;
     app.respond(StatusCode::OK, result)
+}
+#[derive(Deserialize)]
+struct MarkerQuery {
+    flow: String,
+    #[serde(deserialize_with = "basinsync::json0::deserialize_viewpoint")]
+    viewpoint: Viewpoint,
+}
+async fn epilogue_marker(
+    State(app): State<Shared>,
+    Extension(term): Current,
+    Extension(caller): Extension<server_auth::Caller>,
+    query: Result<Query<MarkerQuery>, QueryRejection>,
+) -> Response {
+    let result = async {
+        let Query(MarkerQuery { flow, viewpoint }) =
+            query.map_err(|error| Failure::new(error.status(), "invalid_query", error))?;
+        let flow = event::normalize_flow(&flow).map_err(Failure::bad)?;
+        basinsync::epilogue::check_flow_key(&flow, &viewpoint).map_err(Failure::bad)?;
+        epilogue_look(&term, caller, flow, Some(viewpoint)).await
+    }
+    .await;
+    app.respond(StatusCode::OK, result)
+}
+async fn epilogue_look(
+    term: &server_role::Term,
+    caller: server_auth::Caller,
+    flow: String,
+    viewpoint: Option<Viewpoint>,
+) -> Result<ApiReply<EpilogueStatus>, Failure> {
+    tracing::Span::current().record("flow", &flow);
+    let (reply, result) = oneshot::channel();
+    term.queue()?
+        .send(Message::Status {
+            key: caller.0,
+            flow,
+            viewpoint,
+            reply,
+            span: tracing::Span::current(),
+        })
+        .await
+        .map_err(|_| stopped())?;
+    result.await.map_err(|_| stopped())
 }
 
 async fn heap_reserve(
@@ -657,8 +712,16 @@ fn router(app: Shared) -> Router {
     let api = Router::new()
         .route("/epilogue", put(commit))
         .route("/epilogue/status", get(epilogue_status))
+        .route("/epilogue/marker", get(epilogue_marker))
         .route("/userspace/heap/reserve", post(heap_reserve))
+        .route("/branches", post(server_branching::branch))
+        .route("/branches/peers", get(server_branching::peers))
+        .route("/locks", get(server_branching::locks))
         .route(server_rsocket::PATH, get(server_rsocket::upgrade))
+        .route(
+            "/compactions",
+            get(server_compaction::status).post(server_compaction::request),
+        )
         .route(
             "/keys",
             get(server_auth::list_keys).post(server_auth::create_key),
@@ -929,7 +992,17 @@ async fn main() -> Result<()> {
         concurrency: env::var("BASINSYNC_ERASE_CONCURRENCY")
             .unwrap_or_else(|_| "4".into())
             .parse()?,
+        recheck: Duration::from_millis(
+            env::var("BASINSYNC_COMPACTION_RECHECK_MS")
+                .unwrap_or_else(|_| "3600000".into())
+                .parse()
+                .context("BASINSYNC_COMPACTION_RECHECK_MS")?,
+        ),
     };
+    anyhow::ensure!(
+        cleanup.recheck <= Duration::from_secs(366 * 86400),
+        "BASINSYNC_COMPACTION_RECHECK_MS is over a year"
+    );
     anyhow::ensure!(
         (1..=4096).contains(&cleanup.marking)
             && (1..=4096).contains(&cleanup.tasks)
@@ -1059,13 +1132,14 @@ mod tests {
         }
         .prefix();
         let status = observed(
-            Ok(EpilogueStatus {
+            Ok(EpilogueStatus::Status {
                 latest: Some(ShownMarker {
                     viewpoint,
                     covers: 0u8.into(),
                     length: 0,
                     access: None,
                 }),
+                origin: None,
             }),
             &prefix,
         )
@@ -1075,6 +1149,7 @@ mod tests {
             serde_json::to_value(status).unwrap(),
             serde_json::json!({
                 "latest": {"viewpoint": "0x100000000000000000000000000000000", "covers": "0x0", "length": 0},
+                "origin": null,
                 "timelines": {"basin": {"milestone": "0x100000000000000000000000000000001"}},
             })
         );

@@ -1,7 +1,7 @@
 use crate::{
     auth::{self, Change, Directory},
     batch::{Before, Draft},
-    event,
+    branching, event,
     feeds::{self, Index, Recent, Touched},
     follower::{Lost, Site, author},
     lexidecimal::{self, Viewpoint},
@@ -104,6 +104,51 @@ impl State {
     pub fn bulk_orders(&self) -> Result<Vec<crate::flow_orders::Planned>> {
         self.connection()?
             .map_or(Ok(vec![]), crate::flow_orders::all)
+    }
+
+    pub fn compaction(&self, flow: &str) -> Result<crate::compaction::Progress> {
+        self.connection()?.map_or_else(
+            || Ok(Default::default()),
+            |conn| crate::turso::compaction::progress(conn, flow),
+        )
+    }
+
+    /// Whether a Flow's marker is kept for a branch, though the Flow is compacted past it.
+    pub fn keeps(&self, flow: &str, marker: &Viewpoint) -> Result<bool> {
+        let conn = self.connection()?;
+        conn.map_or(Ok(false), |conn| {
+            crate::turso::compaction::keeps(conn, flow, marker)
+        })
+    }
+
+    fn rows<T: Default>(
+        &self,
+        read: impl FnOnce(&Arc<turso_core::Connection>) -> Result<T>,
+    ) -> Result<T> {
+        self.connection()?.map_or_else(|| Ok(T::default()), read)
+    }
+    /// Where a Flow came from, if it is a branch.
+    pub fn origin(&self, flow: &str) -> Result<Option<branching::Origin>> {
+        self.rows(|conn| crate::turso::branching::origin(conn, flow))
+    }
+    /// The locks on a Flow, lowest first.
+    pub fn flow_locks(
+        &self,
+        target: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<branching::Page<branching::Lock>> {
+        self.rows(|conn| crate::turso::branching::locks(conn, target, after, limit))
+    }
+    /// Branches from the same point as a Flow whose first marker can be used again.
+    pub fn peers(
+        &self,
+        flow: &str,
+        after: Option<&str>,
+        limit: usize,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<branching::Page<String>> {
+        self.rows(|conn| crate::turso::branching::peers(conn, flow, after, limit, wanted))
     }
 
     pub fn latest(&self, flow: &str) -> Result<Option<Viewpoint>> {
@@ -332,6 +377,12 @@ impl Stager {
         let latest = self.state.latest(flow)?.unwrap_or_default();
         Ok(revision.map(|_| latest))
     }
+    pub fn compaction(&self, flow: &str) -> Result<crate::compaction::Progress> {
+        self.state.compaction(flow)
+    }
+    pub fn origin(&self, flow: &str) -> Result<Option<branching::Origin>> {
+        self.state.origin(flow)
+    }
     pub fn prepare(&mut self, commands: Vec<event::FlowCommand>) -> Result<Prepared> {
         let draft = Draft::commits(commands, &self.state)?;
         self.prepare_batch(&draft)
@@ -370,6 +421,19 @@ impl Stager {
                 Err(error)
             }
         }
+    }
+    /// Change `default.turso` in an event of no command.
+    #[cfg(test)]
+    pub(crate) fn change(
+        &mut self,
+        change: impl FnOnce(&Arc<turso_core::Connection>) -> Result<()>,
+    ) -> Result<Prepared> {
+        self.transaction(|this| {
+            let state = &mut this.state;
+            let writer = state.writer.as_mut().unwrap();
+            let edit = writer.transaction(&state.milestone, state.head.as_deref(), change)?;
+            this.seal(edit)
+        })
     }
     /// Do this, and then fail.
     #[cfg(test)]
@@ -541,6 +605,45 @@ impl Stager {
             return Ok(None);
         };
         self.seal(edit).map(Some)
+    }
+    /// Take a step of a Flow's compaction, if it has anything to do.
+    pub fn prepare_compaction(
+        &mut self,
+        command: &crate::compaction::Command,
+    ) -> Result<Option<Prepared>> {
+        use crate::turso::compaction as rows;
+        self.transaction(|this| {
+            this.state.open_writers()?;
+            let writer = this.state.writer.as_mut().unwrap();
+            if !rows::applies(writer.connection(), command)? {
+                return Ok(None);
+            }
+            let (milestone, head) = (&this.state.milestone, this.state.head.as_deref());
+            let edit = writer.transaction(milestone, head, |conn| rows::apply(conn, command))?;
+            this.seal(edit).map(Some)
+        })
+    }
+    /// Make a branch, or say why not.
+    pub fn prepare_branch(
+        &mut self,
+        command: &branching::Command,
+    ) -> Result<std::result::Result<(Prepared, branching::Made), branching::Refusal>> {
+        use crate::turso::branching as rows;
+        self.transaction(|this| {
+            this.state.open_writers()?;
+            let recent = this.state.recent.index();
+            let writer = this.state.writer.as_mut().unwrap();
+            let made = match rows::decide(writer.connection(), &recent, command)? {
+                Ok(made) => made,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let (milestone, head) = (&this.state.milestone, this.state.head.as_deref());
+            let edit = writer.transaction(milestone, head, |conn| {
+                rows::insert(conn, &command.destination, &made, &command.at)
+            })?;
+            let prepared = this.seal(edit)?;
+            Ok(Ok((prepared, made)))
+        })
     }
     /// Do what a draft of clients' commands has, in one event.
     pub fn prepare_batch(&mut self, draft: &Draft) -> Result<Prepared> {
@@ -1119,12 +1222,12 @@ impl Before for State {
     fn tail(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
         self.flow(flow)
     }
+    fn is_branch(&self, flow: &str) -> Result<bool> {
+        Ok(self.origin(flow)?.is_some())
+    }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
         let recent = self.recent.index();
-        self.connection()?.map_or_else(
-            || Ok(vec![]),
-            |conn| crate::flow_orders::strength_at(conn, &recent, flow, event),
-        )
+        self.rows(|conn| crate::flow_orders::strength_since(conn, &recent, flow, event))
     }
 }
 impl Before for Stager {
@@ -1133,6 +1236,9 @@ impl Before for Stager {
     }
     fn tail(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
         self.state.flow(flow)
+    }
+    fn is_branch(&self, flow: &str) -> Result<bool> {
+        Before::is_branch(&self.state, flow)
     }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
         self.state.strength(flow, event)

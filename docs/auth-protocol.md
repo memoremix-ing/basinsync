@@ -4,7 +4,9 @@
 [basin-backup]: <basin-backup.md>
 [basin-timeline]: <basin-timeline.md>
 [bearer]: <https://www.rfc-editor.org/rfc/rfc6750>
+[branching-protocol]: <branching-protocol.md>
 [commit-marker]: <glossary/commit-marker.md>
+[compaction-protocol]: <compaction-protocol.md>
 [datashed]: <glossary/datashed.md>
 [deltaflow-protocol]: <deltaflow-protocol.md>
 [epilogue-protocol]: <epilogue-protocol.md>
@@ -78,13 +80,16 @@ type key
 type datashed
   relations
     define admin: [key]
+    define brancher: [key] or admin
     define writer: [key] or admin
     define appender: [key] or writer
     define reader: [key] or writer
 type flow
   relations
     define datashed: [datashed]
-    define writer: [key] or writer from datashed
+    define admin: [key] or admin from datashed
+    define brancher: [key] or admin or brancher from datashed
+    define writer: [key] or admin or writer from datashed
     define appender: [key] or writer or appender from datashed
     define reader: [key] or writer or reader from datashed
 ```
@@ -99,8 +104,10 @@ and refuse to write one.
 | --- | --- |
 | *Commit*[~][epilogue-protocol] | `writer` on its *Flow*[~][flow] |
 | *Reservation*[~][heap-protocol] | `writer` on the *Flow*[~][flow] of every `stage` retainer, and `appender` on that of every `lease` |
-| *Status*[~][epilogue-protocol], *read*[~][flow-reads] | `reader` on its *Flow*[~][flow] |
+| *Status*[~][epilogue-protocol], *marker*[~][epilogue-protocol], *read*[~][flow-reads], *peers*[~][branching-protocol] | `reader` on its *Flow*[~][flow] |
 | *Deltaflow*[~][deltaflow-protocol] | `appender` on every *Flow*[~][flow] it names, even in a `null` feed |
+| *Branch*[~][branching-protocol] | `reader` and `brancher` on its source, `writer` on its destination |
+| *Compaction*[~][compaction-protocol], *locks*[~][branching-protocol] | `admin` on the *Flow*[~][flow] compacted or locked |
 | Everything on this page | `admin` on `datashed:default` |
 
 Children of *CommitMarkers*[~][commit-marker] and nodes stay guarded by their access tokens alone. `/health` and
@@ -116,7 +123,7 @@ proven as a conflict is: answer it only once the prefix it was decided against i
 request arrived.
 
 Only two requests, once allowed, may be answered from a prefix that another server has
-gone past: a *status*[~][epilogue-protocol], for as long as a *probe*[~][basin-timeline] may
+gone past: a *status*[~][epilogue-protocol] or *marker*[~][epilogue-protocol], for as long as a *probe*[~][basin-timeline] may
 be reused, and a *read*[~][flow-reads], for as long as its server is behind. Take the
 *grants*[~][grant] and what is shown from the same prefix. A server that hasn't learned of a change then shows nothing that was written after it, so whoever
 lost a *grant*[~][grant] never sees what came later. This avoids what Zanzibar calls

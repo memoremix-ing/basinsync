@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    server_compaction::{Rounds, Swept},
     server_role::Update,
     server_rsocket::{Answered, unknown_outcome},
 };
@@ -186,6 +187,16 @@ pub(super) enum Reply {
         channel: oneshot::Sender<ApiReply<server_auth::Acted>>,
         result: Result<server_auth::Acted, Failure>,
     },
+    Compact {
+        trace: obs::Submission,
+        channel: oneshot::Sender<ApiReply<server_compaction::Compacting>>,
+        result: Result<server_compaction::Compacting, Failure>,
+    },
+    Branch {
+        trace: obs::Submission,
+        channel: oneshot::Sender<ApiReply<server_branching::Answer>>,
+        result: Result<server_branching::Answer, Failure>,
+    },
 }
 /// Answer a request once it is known whether its batch was published.
 fn settle<T>(
@@ -203,6 +214,8 @@ fn settle<T>(
     );
     let _ = channel.send(observed(result, prefix));
 }
+/// How the answer to one request goes with its batch.
+type Answers<T> = fn(obs::Submission, oneshot::Sender<ApiReply<T>>, Result<T, Failure>) -> Reply;
 
 impl Reply {
     #[cfg(test)]
@@ -246,6 +259,16 @@ impl Reply {
                 _admission,
             } => settle(trace, channel, result, published, prefix),
             Reply::Auth {
+                trace,
+                channel,
+                result,
+            } => settle(trace, channel, result, published, prefix),
+            Reply::Compact {
+                trace,
+                channel,
+                result,
+            } => settle(trace, channel, result, published, prefix),
+            Reply::Branch {
                 trace,
                 channel,
                 result,
@@ -432,6 +455,7 @@ struct Preparation {
     batch_max: usize,
     batch_wait: Duration,
     status_probe_max_age: Duration,
+    recheck: Duration,
     last_probe: Option<tokio::time::Instant>,
     lost: watch::Sender<Option<Lost>>,
 }
@@ -799,36 +823,121 @@ impl Preparation {
             .await
             .map_err(|_| anyhow::anyhow!("publication stopped"))
     }
-    /// Say what a Flow's status is.
+    /// Decide a request on its own, and publish what it changes.
+    async fn decide<T: Send + 'static>(
+        &mut self,
+        operation: &'static str,
+        decide: impl FnOnce(&mut timeline::Stager) -> server_compaction::Decided<T> + Send + 'static,
+        answer: Answers<T>,
+    ) -> Result<()> {
+        let permit = self.slot().await?;
+        let mut stager = self.probed_stager().await?;
+        let (stager, batch) = tokio::task::spawn_blocking(move || {
+            let mut trace = obs::BatchTrace::new(operation);
+            let _entered = trace.span.clone().entered();
+            let mut decided = decide(&mut stager);
+            decided.trace.assigned(&trace);
+            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
+            trace.prepared(stager.prefix().milestone());
+            let batch = Batch {
+                trace,
+                prefix: stager.prefix(),
+                prepared: decided.prepared,
+                replies: vec![answer(decided.trace, decided.reply, decided.result)],
+                _permit: permit,
+            };
+            Ok((stager, batch))
+        })
+        .await
+        .with_context(|| format!("{operation} preparation panicked"))??;
+        self.stager = Some(stager);
+        self.send(Publication::Batch(batch)).await
+    }
+    /// Journal a request to compact a Flow, or say how far that has come.
+    async fn compact(&mut self, request: server_compaction::Queued) -> Result<()> {
+        let (gate, recheck) = (self.gate.clone(), self.recheck);
+        if !request.writes() {
+            let (key, flow) = request.needs();
+            let look = move |basin: &timeline::State| {
+                server_compaction::look(&gate, key.as_ref(), &flow, basin)
+            };
+            let (basin, found) = self.look(false, look).await?;
+            request.answer(found, &basin.prefix());
+            self.stager = Some(basin.into_stager());
+            return Ok(());
+        }
+        let decide = move |stager: &mut timeline::Stager| {
+            server_compaction::decide(stager, &gate, request, recheck)
+        };
+        let answer = |trace, channel, result| Reply::Compact {
+            trace,
+            channel,
+            result,
+        };
+        self.decide("compaction", decide, answer).await
+    }
+    /// Make a branch, or say what there is.
+    async fn branch(&mut self, request: server_branching::Queued) -> Result<()> {
+        let gate = self.gate.clone();
+        if request.writes() {
+            let decide = move |stager: &mut timeline::Stager| request.decide(stager, &gate);
+            let answer = |trace, channel, result| Reply::Branch {
+                trace,
+                channel,
+                result,
+            };
+            return self.decide("branching", decide, answer).await;
+        }
+        let request = Arc::new(request);
+        let asked = request.clone();
+        let look = move |basin: &timeline::State| asked.look(&gate, basin);
+        let (basin, found) = self.look(true, look).await?;
+        let request = Arc::into_inner(request).context("a look goes on")?;
+        request.answer(found, &basin.prefix());
+        self.stager = Some(basin.into_stager());
+        Ok(())
+    }
+    /// Say what a Flow's status is, or where one of its markers is.
     async fn status(
         &mut self,
         key: Option<Presented>,
         flow: String,
+        viewpoint: Option<Viewpoint>,
     ) -> Result<ApiReply<EpilogueStatus>> {
         let gate = self.gate.clone();
-        let object = format!("flow:{flow}");
+        let (wanted, asked) = (flow.clone(), viewpoint.clone());
         let look = move |basin: &timeline::State| {
+            let object = format!("flow:{wanted}");
             let needs = [("reader", object.as_str())];
-            Ok(gate
-                .decide(&basin.auth, key.as_ref(), needs)
-                .map_err(Failure::from))
+            if let Err(refusal) = gate.decide(&basin.auth, key.as_ref(), needs) {
+                return Ok(Err(refusal.into()));
+            }
+            Ok(match &asked {
+                Some(viewpoint) => missing(basin, &wanted, viewpoint)?.map_or(Ok(()), Err),
+                None => Ok(()),
+            })
         };
         let (basin, found) = self.look(false, look).await?;
-        let result = match found {
-            Err(failure) => Err(failure),
-            Ok(_) => {
+        let result = match (found, viewpoint) {
+            (Err(failure), _) => Err(failure),
+            (Ok(()), Some(viewpoint)) => {
+                let marker = self.marker(&basin, &flow, viewpoint).await?;
+                Ok(EpilogueStatus::Marker { marker })
+            }
+            (Ok(()), None) => {
                 let latest = match basin.latest(&flow)? {
                     Some(latest) => Some(self.marker(&basin, &flow, latest).await?),
                     None => None,
                 };
-                Ok(EpilogueStatus { latest })
+                let origin = basin.origin(&flow)?.map(Into::into);
+                Ok(EpilogueStatus::Status { latest, origin })
             }
         };
         let response = observed(result, &basin.prefix());
         self.stager = Some(basin.into_stager());
         Ok(response)
     }
-    /// Where a client can read a marker.
+    /// Where a client can read a marker, or why it cannot.
     async fn marker(
         &self,
         basin: &timeline::State,
@@ -940,6 +1049,8 @@ impl Preparation {
                 Message::Status { span, .. } => span.clone(),
                 Message::Kernel(request) => request.span.clone(),
                 Message::Auth(request) => request.trace.span.clone(),
+                Message::Compactions(request) => request.span(),
+                Message::Branches(request) => request.span(),
                 _ => tracing::Span::none(),
             };
             async {
@@ -984,6 +1095,13 @@ impl Preparation {
                             move |stager: &mut timeline::Stager| stager.prepare_cleanup(command);
                         self.maintain("cleanup", reply, change).await?;
                     }
+                    Message::Compaction { command, reply } => {
+                        let change = move |stager: &mut timeline::Stager| {
+                            stager.prepare_compaction(&command)
+                        };
+                        self.maintain("compaction", reply, change).await?;
+                    }
+                    Message::Compactions(request) => self.compact(request).await?,
                     Message::Reserve(reservation) => {
                         let permit = self.slot().await?;
                         let needs = reservation.needs();
@@ -1002,10 +1120,15 @@ impl Preparation {
                             .await
                             .map_err(|_| anyhow::anyhow!("publication stopped"))?;
                     }
+                    Message::Branches(request) => self.branch(request).await?,
                     Message::Status {
-                        key, flow, reply, ..
+                        key,
+                        flow,
+                        viewpoint,
+                        reply,
+                        ..
                     } => {
-                        let _ = reply.send(self.status(key, flow).await?);
+                        let _ = reply.send(self.status(key, flow, viewpoint).await?);
                     }
                     first @ (Message::Commit(_) | Message::Deltaflow(_)) => {
                         progress!(self.bucket, |p| p.preparer = progress::Phase::Slot);
@@ -1062,6 +1185,19 @@ fn maintenance_batch(
         _permit: permit,
     };
     Ok((stager, batch))
+}
+
+/// Why a Flow has no marker at a Viewpoint, if so.
+fn missing(basin: &timeline::State, flow: &str, viewpoint: &Viewpoint) -> Result<Option<Failure>> {
+    let compacted = *viewpoint < basin.compaction(flow)?.viewpoint;
+    let (error, message) = if compacted && !basin.keeps(flow, viewpoint)? {
+        ("compacted", "the Flow is compacted past that marker")
+    } else if viewpoint.is_none() || basin.latest(flow)?.is_none_or(|latest| latest < *viewpoint) {
+        ("marker_not_found", "the Flow has no such marker yet")
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Failure::new(StatusCode::NOT_FOUND, error, message)))
 }
 
 /// What one request of a batch comes to, if the batch is published.
@@ -1314,6 +1450,35 @@ impl Message {
     }
 }
 
+/// Compact Flows, and sweep and mark what their markers let go of, until told to stop.
+async fn upkeep(
+    rounds: Rounds,
+    mut halted: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if rounds.config.interval.is_zero() {
+        return;
+    }
+    let swept = Arc::new(Swept::default());
+    let cleanup = cleanup_loop(
+        rounds.bucket.clone(),
+        rounds.snapshots.clone(),
+        rounds.queue.clone(),
+        rounds.config,
+        swept.clone(),
+        halted.clone(),
+        shutdown.clone(),
+    );
+    let compactions = async {
+        tokio::select! {
+            () = rounds.run(swept) => {}
+            _ = halted.wait_for(|halted| *halted) => {}
+            _ = shutdown.wait_for(|leaving| *leaving) => {}
+        }
+    };
+    tokio::join!(compactions, cleanup);
+}
+
 impl Worker {
     pub(super) async fn run(
         mut self,
@@ -1342,6 +1507,7 @@ impl Worker {
         let (backup_stop, backup_shutdown) = watch::channel(false);
         let backup_on_shutdown = self.settings.backup_on_shutdown;
         let orders = archive::Upkeep::new(self.settings.archive.clone());
+        let archiving = orders.demand.clone();
         let backup_job = tokio::spawn(basinsync::backup::run(
             Bucket::clone(&self.bucket),
             snapshots.clone(),
@@ -1398,14 +1564,14 @@ impl Worker {
             },
         ));
         let coordination_queue = self.maintenance.clone();
-        let cleanup_job = tokio::spawn(cleanup_loop(
-            self.bucket.clone(),
+        let rounds = Rounds {
+            bucket: self.bucket.clone(),
             snapshots,
-            self.maintenance,
-            self.settings.cleanup,
-            halted.clone(),
-            shutdown.clone(),
-        ));
+            queue: self.maintenance,
+            demand: archiving,
+            config: self.settings.cleanup,
+        };
+        let cleanup_job = tokio::spawn(upkeep(rounds, halted.clone(), shutdown.clone()));
         let (drain, preparation_shutdown) = watch::channel(false);
         let mut external_shutdown = shutdown.clone();
         let mut failed = halted.clone();
@@ -1442,6 +1608,7 @@ impl Worker {
             batch_max: self.settings.batch_max,
             batch_wait: self.settings.batch_wait,
             status_probe_max_age: self.settings.status_probe_max_age,
+            recheck: self.settings.cleanup.recheck,
             last_probe: None,
             lost: self.lost.clone(),
         };
@@ -1489,6 +1656,8 @@ pub(super) struct CleanupConfig {
     pub nodes: usize,
     pub concurrency: usize,
     pub marking: usize,
+    /// How long after a Flow is compacted to look for late uploads once more.
+    pub recheck: Duration,
 }
 async fn maintenance(queue: &mpsc::Sender<Message>, command: cleanup::Command) -> Result<()> {
     let slot = queue.try_reserve().context("request queue busy")?;
@@ -1510,12 +1679,10 @@ async fn cleanup_loop(
     snapshots: watch::Receiver<Option<timeline::Snapshot>>,
     queue: mpsc::Sender<Message>,
     config: CleanupConfig,
+    swept: Arc<Swept>,
     mut halted: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    if config.interval.is_zero() {
-        return;
-    }
     loop {
         if *halted.borrow() || *shutdown.borrow() {
             return;
@@ -1531,6 +1698,7 @@ async fn cleanup_loop(
                 .await
                 .context("cleanup scan panicked")??;
             if !work.tasks.is_empty() {
+                let tasks = work.tasks.clone();
                 maintenance(
                     &queue,
                     cleanup::Command {
@@ -1542,6 +1710,9 @@ async fn cleanup_loop(
                     },
                 )
                 .await?;
+                if let Some(snapshot) = snapshots.borrow().clone() {
+                    swept.add(basinsync::compaction::swept(&snapshot, &tasks)?);
+                }
             }
             if !work.detaching.is_empty() {
                 maintenance(

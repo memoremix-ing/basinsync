@@ -32,7 +32,7 @@ resampled from recovered state, approximately once per second.
 | `basinsync_submissions_total` | `operation`, `outcome` | `ok`, `rejected`, `failed`, or `abandoned` final-result handling |
 | `basinsync_batches_queued`, `basinsync_batches_publishing` | none | Prepared-batch pressure |
 | `basinsync_batches_total` | `operation`, `outcome` | Prepared-batch outcomes |
-| `basinsync_background_pending`, `basinsync_background_oldest_age_seconds` | `space`, `queue` | Sweeping, marking, freed-node, and promotion queues |
+| `basinsync_background_pending`, `basinsync_background_oldest_age_seconds` | `space`, `queue` | Sweeping, marking, compaction, erasure, freed-node, and promotion queues |
 | `basinsync_background_sample_timestamp_seconds` | none | Freshness of the last successful queue sample |
 | `basinsync_s3_copy_total` | `status` | COPY attempts; destination verification determines promotion success |
 | `basinsync_analogue_buffer_bytes` | none | Bytes on disk that the *Basin's*[~][basin] next *BulkOrder*[~][bulk-order] has so far |

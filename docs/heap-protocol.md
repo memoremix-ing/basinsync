@@ -50,7 +50,8 @@ child's. The same token with another length is another *node*[~][node].
 
 A `stage` retainer is a *Flow's*[~][flow] `_a_` staging area, valid only for its expected
 next *Viewpoint*[~][viewpoint]. A `lease` retainer is a
-*leasing window*[~][leasing-window], valid only in a *Flow*[~][flow] that exists; the
+*leasing window*[~][leasing-window], valid only in a *Flow*[~][flow] that exists and at a
+*strength*[~][strength] no lower than its *floor*[~][lease-protocol]; the
 *lease protocol*[~][lease-protocol] says when to use one. Each accepted
 *node*[~][node] gets an edge from every one of its `roots`. If any of them is invalid, the
 *node*[~][node] is refused. A retainer that no accepted *node*[~][node] names does nothing,
@@ -118,6 +119,7 @@ Codes of invalid retainers:
 | --- | --- |
 | `viewpoint_mismatch` | A `stage` retainer's *Viewpoint*[~][viewpoint] isn't the expected one, which `next` gives |
 | `flow_not_found` | A `lease` retainer's *Flow*[~][flow] doesn't exist |
+| `lease_too_weak` | A lease is below the *Flow's*[~][flow] *floor*[~][lease-protocol], which `strength` gives |
 
 Codes of refused *nodes*[~][node]:
 
