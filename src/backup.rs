@@ -206,6 +206,7 @@ async fn backup_graph(
         basin: orders.basin(),
     };
     archive::archive(bucket, snapshot, queue, orders.config.target_bytes, wanted).await?;
+    let auth = snapshot.auth_view.clone();
     let views = [
         (turso::ID, snapshot.view.clone()),
         (
@@ -218,7 +219,7 @@ async fn backup_graph(
     ];
     let images = tokio::task::spawn_blocking(move || {
         let mut images = std::collections::BTreeMap::new();
-        for (id, view) in views {
+        for (id, view) in (views.into_iter()).chain(auth.map(|view| (crate::auth::ID, view))) {
             images.insert(id, view.export()?);
         }
         Ok::<_, anyhow::Error>(images)

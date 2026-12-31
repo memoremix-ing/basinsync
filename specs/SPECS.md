@@ -21,6 +21,10 @@ and converged on 2026-12-10; change a protocol here before changing the server.
 - `follower.qnt`: servers that follow whoever beats them, redirect each other to the
   leader, forward requests, apply broadcast updates, and take over, following
   `../docs/follower-protocol.md`. It has no driver or clean room yet;
+- `auth.qnt`: changes of who may do what, in the order of everything else that is
+  journaled, following `../docs/auth-protocol.md`, with servers that are behind or stop.
+  It leaves what a key may do to the server's own tests, and has no driver or clean room
+  yet;
 - `orders.qnt`: that enough happens, where the others check that nothing wrong does. Once
   servers stop failing, every client event reaches a BulkOrder, and the servers then stop
   journaling too. It follows `../docs/basin-backup.md`;

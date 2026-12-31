@@ -1,8 +1,10 @@
+[api-key]: <../docs/glossary/api-key.md>
 [basin]: <../docs/glossary/basin.md>
 [development]: <../docs/development.md>
 [flow]: <../docs/glossary/flow.md>
 [follower]: <../docs/glossary/follower.md>
 [iroh]: <../docs/glossary/iroh.md>
+[openfga]: <../docs/glossary/openfga.md>
 [rsocket]: <../docs/glossary/rsocket.md>
 [turso]: <../docs/glossary/turso.md>
 
@@ -80,6 +82,14 @@ leading and following, over *iroh*[~][iroh]; `src/server_relay.rs` forwards the 
 API; and `src/server_rsocket.rs` forwards channels. `src/server_role/tests.rs` runs up to
 three whole servers in one process over loopback. No driver replays
 `specs/follower.qnt` yet.
+
+Authorization is in two places. `src/auth.rs` has *API keys*[~][api-key], the changes
+to them, and decisions, which the pinned `atomicfga-check` crate makes by the
+*OpenFGA*[~][openfga] model. Its `Directory` reads one version of `auth.turso` on
+disk. `src/server_auth.rs` checks keys at the door and serves both APIs; its tests run whole
+servers as `src/server_role/tests.rs` does. `tests/clients/auth-integration.ts` runs
+OpenFGA's own client against it. No driver replays `specs/auth.qnt` yet. The
+benchmark's `keys=1` turns authorization on, and `changes=20` times changes to it.
 
 ## The `rsocket/` crate
 

@@ -203,6 +203,12 @@ impl Retainer {
             Self::Stage { flow, .. } => flow,
         }
     }
+    /// The relation to its Flow that a client needs to use it.
+    pub fn relation(&self) -> &'static str {
+        match self {
+            Self::Stage { .. } => "writer",
+        }
+    }
     /// What an edge from it has as its `retainer`.
     pub fn key(&self) -> String {
         match self {

@@ -44,6 +44,10 @@ pub(crate) struct Server {
     pub(crate) name: String,
     policy: Arc<Mutex<Policy>>,
     inspect: Inspector,
+    /// The first administrator's key, if it has one.
+    pub(crate) admin: Option<&'static str>,
+    /// What its clients present.
+    pub(crate) key: Option<String>,
     held: mpsc::UnboundedReceiver<Held>,
     /// Addresses to publish instead of its own.
     pub(crate) advertise: Vec<String>,
@@ -85,6 +89,8 @@ impl Server {
             name,
             policy,
             inspect,
+            admin: None,
+            key: None,
             held,
             advertise: vec![],
             alone: false,
@@ -141,6 +147,7 @@ impl Server {
             relay: None,
         };
         let (alone, patience, settings) = (self.alone, self.timeout, self.settings.clone());
+        let gate = basinsync::auth::Gate::new(self.admin)?;
         let started = runtime.spawn(async move {
             let presence = match alone {
                 true => None,
@@ -158,6 +165,7 @@ impl Server {
             let address = listener.local_addr()?;
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
             let plan = Plan {
+                gate,
                 recovery: Default::default(),
                 heap_limits: Default::default(),
                 settings,
@@ -246,6 +254,10 @@ impl Server {
             .method(method)
             .uri(target)
             .header("content-type", kind);
+        let request = match &self.key {
+            Some(key) => request.header("authorization", format!("Bearer {key}")),
+            None => request,
+        };
         let request = request.body(Body::from(body)).unwrap();
         let router = self.process().running.router.clone();
         tokio::spawn(async move {
@@ -310,7 +322,7 @@ impl Server {
         Ok(self.ask("GET", "/health", "", vec![]).await??.0 == 200)
     }
     pub(crate) async fn client(&self) -> Result<Client> {
-        Client::connect(self.process().address).await
+        Ok(Client::present(self.process().address, self.key.as_deref()).await?)
     }
     fn presence(&self) -> &Presence {
         let presence = self.process().presence.as_ref();
@@ -784,7 +796,7 @@ fn a_follower_never_trusts_a_broken_update() -> Result<()> {
             site
         };
         let state = timeline::recover(&site(&two)).await?;
-        let station = Station::new(site(&two), settings(), &state, None);
+        let station = Station::new(site(&two), settings(), Default::default(), &state, None);
         let mut published = station.published();
         let mut tracker = Tracker::start(&station, Some(state));
         let bucket = one.fake.bucket(&one.name);
@@ -821,8 +833,14 @@ fn a_follower_never_trusts_a_broken_update() -> Result<()> {
         reach(&tracker.reached, 7u8.into());
         let arrived = published.wait_for(|p| *p.milestone() == 7u8.into());
         timeout(PATIENCE, arrived).await??;
+        // It publishes even that of which it has not heard, if it is asked to.
+        commit(&bucket, "h").await?;
+        let (reply, done) = oneshot::channel();
+        tracker.asks.send(reply).await?;
+        timeout(PATIENCE, done).await??;
+        assert_eq!(*published.borrow().milestone(), 8u8.into());
         let state = tracker.finish().await?;
-        assert!(state.flow_revision("g")?.is_some());
+        assert!(state.flow_revision("g")?.is_some() && state.flow_revision("h")?.is_some());
         Ok(())
     })
 }
@@ -974,6 +992,7 @@ fn strangers_are_refused() -> Result<()> {
                 target: target.into(),
                 content_type: None,
                 body: vec![],
+                key: None,
             })
         };
         assert!(ask(Tuple::Subscribe).await.is_err());

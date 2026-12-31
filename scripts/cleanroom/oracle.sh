@@ -32,7 +32,7 @@ if [ "$mode" = integration ]; then
   [ -x "$bin" ] || { echo "server build did not print an executable path: $bin" >&2; exit 1; }
   [ ${#suites[@]} -gt 0 ] || suites=(integration cancellation-integration analogue-integration
     bidirectional-integration crc32c-integration kernel-backup-integration
-    kernel-promotion-integration observability-integration)
+    kernel-promotion-integration observability-integration auth-integration)
   # The suites write artifacts under their root's .local; srt will not grant
   # writes inside this repository, so run them from a fresh copy in eval/.
   copy="$eval_dir/integration/root"

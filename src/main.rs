@@ -12,6 +12,7 @@ use axum::{
     serve::ListenerExt,
 };
 use basinsync::{
+    auth::{Gate, Presented},
     cleanup,
     details::CommitDetails,
     event::{self, Marker},
@@ -32,6 +33,7 @@ const PIPELINE_BATCHES: usize = 2;
 
 #[cfg(test)]
 mod fake_s3;
+mod server_auth;
 mod server_pipeline;
 mod server_relay;
 mod server_role;
@@ -48,6 +50,7 @@ struct App {
     heap_limits: heap::Limits,
     heap_heads: Arc<Semaphore>,
     metrics: metrics_exporter_prometheus::PrometheusHandle,
+    door: Arc<server_auth::Door>,
     rsocket: Arc<server_rsocket::Listener>,
 }
 
@@ -158,6 +161,9 @@ impl IntoResponse for ApiFailure {
             Failure::Error(status, body) => {
                 let stopped = body.error == STOPPED;
                 let mut response = (status, Json(ApiResponse { body, timelines })).into_response();
+                if status == StatusCode::UNAUTHORIZED {
+                    server_auth::challenge(&mut response);
+                }
                 if stopped {
                     response.extensions_mut().insert(server_relay::Stopped);
                 }
@@ -293,6 +299,7 @@ struct ShownMarker {
 async fn commit(
     State(app): State<Shared>,
     Extension(term): Current,
+    Extension(caller): Extension<server_auth::Caller>,
     form: Result<Multipart, MultipartRejection>,
 ) -> Response {
     let result = async {
@@ -322,6 +329,7 @@ async fn commit(
             .then(|| (request.flow.clone(), request.viewpoint.decimal()));
         term.queue()?
             .send(Message::Commit(QueuedCommit {
+                key: caller.0,
                 request,
                 reply,
                 admission,
@@ -347,16 +355,27 @@ fn stopped() -> Failure {
     )
 }
 struct QueuedCommit {
+    key: Option<Presented>,
     trace: obs::Submission,
     request: Commit,
     admission: OwnedSemaphorePermit,
     reply: oneshot::Sender<ApiReply<Position>>,
 }
 struct QueuedReservation {
+    key: Option<Presented>,
     trace: obs::Submission,
     request: heap::Request,
     admission: OwnedSemaphorePermit,
     reply: oneshot::Sender<ApiReply<heap::Outcome>>,
+}
+impl QueuedReservation {
+    /// The grants that it takes, each once.
+    fn needs(&self) -> std::collections::BTreeSet<(&'static str, String)> {
+        let retainers = self.request.retainers.iter();
+        retainers
+            .map(|retainer| (retainer.relation(), format!("flow:{}", retainer.flow())))
+            .collect()
+    }
 }
 impl QueuedCommit {
     fn size(&self) -> usize {
@@ -388,7 +407,11 @@ enum Message {
         command: cleanup::Command,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Publish all that any server has by now.
+    CatchUp(oneshot::Sender<()>),
+    Auth(server_auth::Queued),
     Status {
+        key: Option<Presented>,
         span: tracing::Span,
         flow: String,
         reply: oneshot::Sender<ApiReply<EpilogueStatus>>,
@@ -428,6 +451,13 @@ impl Message {
             Self::Cleanup { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("publication stopped")));
             }
+            // Dropping the reply says that publication stopped.
+            Self::CatchUp(_) => {}
+            Self::Auth(request) => {
+                let open = !request.reply.is_closed();
+                (request.trace).finish("failed", prefix.milestone(), open);
+                let _ = request.reply.send(observed(Err(stopped()), prefix));
+            }
             Self::Status { reply, .. } => {
                 let _ = reply.send(observed(Err(stopped()), prefix));
             }
@@ -441,6 +471,7 @@ struct Worker {
     /// Gets each published event, if the server may have followers.
     updates: broadcast::Sender<server_role::Update>,
     maintenance: mpsc::Sender<Message>,
+    gate: Gate,
     bucket: Site,
     state: timeline::State,
     settings: Settings,
@@ -468,6 +499,7 @@ struct FlowQuery {
 async fn epilogue_status(
     State(app): State<Shared>,
     Extension(term): Current,
+    Extension(caller): Extension<server_auth::Caller>,
     query: Result<Query<FlowQuery>, QueryRejection>,
 ) -> Response {
     let result = async {
@@ -479,6 +511,7 @@ async fn epilogue_status(
         let (reply, result) = oneshot::channel();
         term.queue()?
             .send(Message::Status {
+                key: caller.0,
                 flow,
                 reply,
                 span: tracing::Span::current(),
@@ -494,6 +527,7 @@ async fn epilogue_status(
 async fn heap_reserve(
     State(app): State<Shared>,
     Extension(term): Current,
+    Extension(caller): Extension<server_auth::Caller>,
     body: axum::extract::Request,
 ) -> Response {
     let result = async {
@@ -537,6 +571,7 @@ async fn heap_reserve(
         let (reply, result) = oneshot::channel();
         term.queue()?
             .send(Message::Reserve(QueuedReservation {
+                key: caller.0,
                 request,
                 admission,
                 reply,
@@ -607,6 +642,20 @@ fn router(app: Shared) -> Router {
         .route("/epilogue/status", get(epilogue_status))
         .route("/userspace/heap/reserve", post(heap_reserve))
         .route(server_rsocket::PATH, get(server_rsocket::upgrade))
+        .route(
+            "/keys",
+            get(server_auth::list_keys).post(server_auth::create_key),
+        )
+        .route(
+            "/keys/{id}",
+            get(server_auth::read_key)
+                .patch(server_auth::change_key)
+                .delete(server_auth::delete_key),
+        )
+        .route(
+            "/openfga/stores/{*path}",
+            axum::routing::any(server_auth::openfga_api),
+        )
         .fallback(|State(app): State<Shared>| async move {
             app.failure(Failure::new(
                 StatusCode::NOT_FOUND,
@@ -647,6 +696,7 @@ fn router(app: Shared) -> Router {
 
 /// What a server runs, once its environment is read.
 struct Plan {
+    gate: Gate,
     recovery: basinsync::recovery::Config,
     heap_limits: heap::Limits,
     settings: Settings,
@@ -707,13 +757,24 @@ async fn start(
     timeline::key(&next)?;
     tracing::info!(next_milestone = %next, "Basin recovered");
     let capacity = (plan.settings.batch_max * PIPELINE_BATCHES).max(32);
-    let station = server_role::Station::new(site, plan.settings, &state, peers);
+    if !plan.gate.on(state.prefix().auth()) {
+        tracing::warn!("anyone who can reach this server may use it; set BASINSYNC_ADMIN_KEY");
+    }
+    let station = server_role::Station::new(
+        site.clone(),
+        plan.settings,
+        plan.gate.clone(),
+        &state,
+        peers,
+    );
     let route = station.route();
     let published = station.published();
+    let door = server_auth::Door::new(plan.gate, site, route.clone(), published.clone());
     let rsocket =
-        server_rsocket::Listener::new(published.clone(), route.clone(), plan.origins, capacity);
+        server_rsocket::Listener::new(Arc::new(door), route.clone(), plan.origins, capacity);
     let endpoint = rsocket.endpoint.clone();
     let app = Arc::new(App {
+        door: endpoint.door.clone(),
         route,
         rsocket: Arc::new(rsocket),
         held: presence.map(|_| Arc::new(Semaphore::new(capacity))),
@@ -897,9 +958,11 @@ async fn main() -> Result<()> {
         Some(presence) => Some(server_role::Peers::from_env(presence)?),
         None => None,
     };
+    let admin = env::var("BASINSYNC_ADMIN_KEY").ok();
     let origins = env::var("BASINSYNC_WEBSOCKET_ORIGINS").unwrap_or_default();
     let origins = origins.split(',').map(|origin| origin.trim().to_owned());
     let plan = Plan {
+        gate: Gate::new(admin.as_deref())?,
         recovery: basinsync::recovery::Config::from_env()?,
         heap_limits,
         settings,

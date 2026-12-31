@@ -4,7 +4,8 @@
 //! delays every request, with clients that each keep `depth` requests unanswered
 //! on Flows of their own. Each argument is one run, `name=value` pairs joined by
 //! commas over the defaults below; each prints one JSON line. `follower=1` measures
-//! through a second server, and `takeover` that server's succession. `commits`
+//! through a second server, and `takeover` that server's succession. `keys=1` turns
+//! authorization on, and `changes` times changes to it. `commits`
 //! has other clients commit over HTTP meanwhile. `drain` times a backup of everything,
 //! and `restart` recovery.
 use anyhow::{Context, Result, ensure};
@@ -31,7 +32,7 @@ use tokio::{
 #[path = "../src/fake_s3.rs"]
 mod fake_s3;
 
-const DEFAULTS: [(&str, u64); 16] = [
+const DEFAULTS: [(&str, u64); 19] = [
     ("batch", 256),
     ("wait_ms", 2),
     ("latency_ms", 30),
@@ -48,6 +49,12 @@ const DEFAULTS: [(&str, u64); 16] = [
     // leader is killed (1) or told to stop (2).
     ("takeover", 0),
     ("timeout_ms", 10_000),
+    // How many API keys there are; clients share the last. 0 leaves authorization off.
+    ("keys", 0),
+    // 1: that key has a grant on each Flow instead of one on all.
+    ("grants", 0),
+    // Instead of throughput, time this many keys being made one after another.
+    ("changes", 0),
     // Clients that meanwhile commit to Flows of their own, one CommitMarker at a time.
     ("commits", 0),
     // 1: then wait for a backup of all of it, and time that.
@@ -69,11 +76,20 @@ fn free_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-/// Ask for something to be made, on a connection of its own.
+const ADMIN: &str = "the benchmark's administrator key";
+
+/// Make a key, and return it once that is in effect everywhere.
+async fn create_key(http: &str, grants: &[serde_json::Value]) -> Result<String> {
+    let body = serde_json::json!({"name": "bench", "grants": grants}).to_string();
+    let reply = created(http, "POST /api/v0/keys", "application/json", &body).await?;
+    Ok(reply["secret"].as_str().context("no secret")?.into())
+}
+
+/// Ask as the administrator for something to be made, on a connection of its own.
 async fn created(http: &str, asked: &str, kind: &str, body: &str) -> Result<serde_json::Value> {
     let mut stream = tokio::net::TcpStream::connect(http).await?;
     let request = format!(
-        "{asked} HTTP/1.1\r\nhost: {http}\r\n\
+        "{asked} HTTP/1.1\r\nhost: {http}\r\nauthorization: Bearer {ADMIN}\r\n\
          content-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -109,6 +125,15 @@ async fn commits(http: String, id: u64, start: Instant, end: Instant) -> Result<
         }
     }
     Ok(taken)
+}
+
+fn setup(key: Option<&str>) -> Setup {
+    let mut setup = Setup::default();
+    if let Some(key) = key {
+        setup.metadata_mime = "message/x.rsocket.authentication.v0".into();
+        setup.payload.metadata = Some([&[0x81], key.as_bytes()].concat().into());
+    }
+    setup
 }
 
 fn flow(client: u64, index: u64) -> String {
@@ -154,6 +179,7 @@ fn accepted(reply: Option<Result<Payload, basinsync_rsocket::Error>>) -> Result<
 /// Append until `end`, returning the latency of each request answered since `start`.
 async fn client(
     url: String,
+    key: Option<String>,
     id: u64,
     run: BTreeMap<String, u64>,
     start: Instant,
@@ -182,7 +208,7 @@ async fn client(
         Ok::<_, anyhow::Error>(Payload::new(encode(&appends.collect())?))
     };
     let limits = Limits::default();
-    let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
+    let socket = websocket::connect(&url, &setup(key.as_deref()), limits, NoResponder).await?;
     let mut waiting = VecDeque::from([Instant::now()]);
     let (mut sender, mut receiver) = socket.request_channel(next()?, 1 << 30)?;
     let mut request = next()?;
@@ -243,7 +269,7 @@ async fn ready(address: &str) -> Result<()> {
 }
 
 /// Append one event to the Flow that no client uses, on a connection of its own.
-async fn append(address: &str, at: Position) -> Result<()> {
+async fn append(address: &str, key: Option<&str>, at: Position) -> Result<()> {
     let append = Append {
         update: if at.update.is_empty() { "one" } else { "two" }.into(),
         at,
@@ -252,7 +278,7 @@ async fn append(address: &str, at: Position) -> Result<()> {
     };
     let request = encode(&BTreeMap::from([("extra".into(), append)]))?;
     let limits = Limits::default();
-    let socket = websocket::connect(&url(address), &Setup::default(), limits, NoResponder).await?;
+    let socket = websocket::connect(&url(address), &setup(key), limits, NoResponder).await?;
     let (_sender, mut receiver) = socket.request_channel(Payload::new(request), 1)?;
     accepted(receiver.recv().await)
 }
@@ -275,6 +301,7 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
     let flows = flows.chain(["extra".into()]);
     runtime.block_on(create_flows(&bucket, flows.collect()))?;
 
+    let admin = (run["keys"] + run["changes"] != 0).then_some(ADMIN);
     let start = |iroh: bool| -> Result<(Server, String)> {
         let http = format!("127.0.0.1:{}", free_port()?);
         let server = std::env::var("BASINSYNC_SERVER").context("set BASINSYNC_SERVER")?;
@@ -297,6 +324,9 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
             ),
             ("RUST_LOG", "error"),
         ]);
+        if let Some(admin) = admin {
+            command.env("BASINSYNC_ADMIN_KEY", admin);
+        }
         if iroh {
             command.envs([
                 ("BASINSYNC_IROH_LISTEN", "127.0.0.1:0"),
@@ -315,7 +345,7 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
     let mut served = http.clone();
     let _follower = if paired {
         // A follower finds its leader by the latest event.
-        runtime.block_on(append(&served, Position::default()))?;
+        runtime.block_on(append(&served, admin, Position::default()))?;
         let (follower, address) = start(true)?;
         served = address;
         Some(follower)
@@ -338,7 +368,7 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
         };
         let attempts = runtime.block_on(async {
             for attempt in 1.. {
-                if append(&served, at.clone()).await.is_ok() {
+                if append(&served, admin, at.clone()).await.is_ok() {
                     return attempt;
                 }
             }
@@ -351,6 +381,49 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
         runtime.shutdown_background();
         return Ok(serde_json::json!({"run": run, "result": result}));
     }
+    let relation = if run["tails"] + run["scans"] == 0 {
+        "appender"
+    } else {
+        "writer"
+    };
+    let grant = |object: String| serde_json::json!({"relation": relation, "object": object});
+    let everything = [grant("datashed:default".into())];
+    if run["changes"] != 0 {
+        let mut taken = vec![];
+        for _ in 0..run["changes"] {
+            let asked = Instant::now();
+            runtime.block_on(create_key(&http, &everything))?;
+            taken.push(asked.elapsed().as_secs_f64() * 1e3);
+        }
+        taken.sort_by(f64::total_cmp);
+        let result = serde_json::json!({
+            "p50_ms": taken[taken.len() / 2].round(),
+            "max_ms": taken[taken.len() - 1].round(),
+        });
+        runtime.shutdown_background();
+        return Ok(serde_json::json!({"run": run, "result": result}));
+    }
+    let key = runtime.block_on(async {
+        let mut others = tokio::task::JoinSet::new();
+        for _ in 1..run["keys"] {
+            let (http, everything) = (http.clone(), everything.clone());
+            others.spawn(async move { create_key(&http, &everything).await });
+        }
+        while let Some(done) = others.join_next().await {
+            done??;
+        }
+        if run["keys"] == 0 {
+            return Ok(None);
+        }
+        let flows = (0..run["clients"]).flat_map(|id| (0..run["flows"]).map(move |i| flow(id, i)));
+        let each: Vec<_> = flows.map(|flow| grant(format!("flow:{flow}"))).collect();
+        let grants = if run["grants"] == 0 {
+            &everything[..]
+        } else {
+            &each
+        };
+        create_key(&http, grants).await.map(Some)
+    })?;
     let url = url(&served);
     let (mut latencies, mut committed): (Vec<f64>, Vec<f64>) = runtime.block_on(async {
         // Leave out the first second, while Flows are looked up and credit grows.
@@ -362,7 +435,14 @@ fn measure(run: BTreeMap<String, u64>) -> Result<serde_json::Value> {
         }
         let mut clients = tokio::task::JoinSet::new();
         for id in 0..run["clients"] {
-            clients.spawn(client(url.clone(), id, run.clone(), start, end));
+            clients.spawn(client(
+                url.clone(),
+                key.clone(),
+                id,
+                run.clone(),
+                start,
+                end,
+            ));
         }
         let mut all = vec![];
         while let Some(done) = clients.join_next().await {

@@ -228,8 +228,8 @@ impl Checkpoint {
             "backup checksum mismatch"
         );
         // Before there were nodes, the marker had the database itself.
-        let (database, kernel_database) = if blob.starts_with(b"SQLite format 3\0") {
-            (turso::State::from_image(blob)?, None)
+        let (database, kernel_database, auth_database) = if blob.starts_with(b"SQLite format 3\0") {
+            (turso::State::from_image(blob)?, None, None)
         } else {
             let graph = crate::kernel::Graph::decode(blob)?;
             ensure!(
@@ -240,19 +240,35 @@ impl Checkpoint {
                 "backup graph prefix mismatch"
             );
             let restore = |id| crate::kernel::restore(bucket, id, &graph.databases[id]);
-            let (primary, kernel) =
-                tokio::try_join!(restore(turso::ID), restore(crate::kernel::ID))?;
+            let auth = async {
+                match graph.databases.get(crate::auth::ID) {
+                    Some(_) => restore(crate::auth::ID).await.map(Some),
+                    None => Ok(None),
+                }
+            };
+            let (primary, kernel, auth) =
+                tokio::try_join!(restore(turso::ID), restore(crate::kernel::ID), auth)?;
             ensure!(
                 kernel.milestone()? == self.milestone.to_string(),
                 "kernel backup Milestone mismatch"
             );
-            (primary, Some(kernel))
+            (primary, Some(kernel), auth)
         };
         ensure!(
             database.milestone()? == self.milestone.to_string(),
             "backup database Milestone mismatch"
         );
+        let auth = match &auth_database {
+            Some(state) => crate::auth::Directory::open(state.connection().clone())?,
+            None => Default::default(),
+        };
+        ensure!(
+            auth.milestone <= self.milestone,
+            "auth backup Milestone mismatch"
+        );
         Ok(crate::timeline::State {
+            auth: auth.into(),
+            auth_database,
             milestone: self.milestone.clone(),
             coordinate: self.coordinate.clone(),
             crc32c: self.crc32c,

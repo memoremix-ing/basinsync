@@ -1,3 +1,4 @@
+[auth-protocol]: <auth-protocol.md>
 [commit-marker]: <glossary/commit-marker.md>
 [conditional-read]: <glossary/conditional-read.md>
 [conditional-write]: <glossary/conditional-write.md>
@@ -51,7 +52,8 @@ length, *context*[~][context], and child-id set, even when already referenced by
 their children are not checked again, and `write` repeats the same revision until
 its *etag*[~][etag] is cached. Only these child checks and commit edge checks cache *etags*[~][etag].
 
-A malformed retainer gets 400. The rest is decided when the reservation is
+*Authorization*[~][auth-protocol] comes first, for every *Flow*[~][flow] in `retainers`:
+one refused refuses the whole request. A malformed retainer gets 400. The rest is decided when the reservation is
 prepared, as for a commit. A *Flow*[~][flow] without a *marker*[~][commit-marker],
 or that does not exist, expects *Viewpoint*[~][viewpoint] one. There, a `stage` retainer
 of an accepted *node*[~][node] creates the *Flow*[~][flow] if it does not exist.

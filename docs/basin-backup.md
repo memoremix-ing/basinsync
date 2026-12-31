@@ -1,4 +1,5 @@
 [analogue]: <glossary/analogue.md>
+[auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [bulk-order]: <glossary/bulk-order.md>
 [commit-marker]: <glossary/commit-marker.md>
@@ -49,7 +50,7 @@ type BasinRoot = {
   coordinate: Decimal;     // exclusive coordinate
   crc32c: HexCrc32c;       // cumulative CRC32C
   parent: Hex384;          // event SHA-384 at M
-  databases: Record<"default.turso" | "kernel.turso", BackupNode>;
+  databases: Record<"default.turso" | "kernel.turso", BackupNode> & { "auth.turso"?: BackupNode };
 };
 type BackupNode = { id: string; revision: string; length: number; sha384: Hex384 };
 ```
@@ -63,6 +64,7 @@ basin-root = {
   parent: hex384,          ; event SHA-384 at M
   databases: {
     "default.turso": backup-node, "kernel.turso": backup-node,
+    ? "auth.turso": backup-node,  ; once it exists
   },
 }
 backup-node = { id: tstr, revision: tstr, length: uint, sha384: hex384 }
@@ -72,7 +74,8 @@ Shared definitions such as `command` and `decimal`, and TypeScript ones such as
 `Command` and `Decimal`, are in the *message schemas*[~][message-schemas].
 
 The database images are height-zero *KernelSpace*[~][kernelspace] *nodes*[~][node]
-at the same prefix. Their bytes decide which objects the server keeps, so verify their checksums and recorded *Milestones*[~][milestone] before exposing any; when one
+at the same prefix, though `auth.turso` may have *last changed*[~][auth-protocol]
+before it. Their bytes decide which objects the server keeps, so verify their checksums and recorded *Milestones*[~][milestone] before exposing any; when one
 generation's object does not match, use the other's. The root's *SHA-384*[~][sha384]
 decides, not the length. When both generations answered and an image still does not
 match, discard that set and try the next older anchor, or the *Timeline*[~][timeline]

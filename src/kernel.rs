@@ -125,11 +125,12 @@ impl Graph {
             "invalid backup prefix"
         );
         crate::checksum::parse(&self.crc32c)?;
+        let optional = usize::from(self.databases.contains_key(crate::auth::ID));
         ensure!(
-            self.databases.len() == 2
+            self.databases.len() == 2 + optional
                 && self.databases.contains_key(turso::ID)
                 && self.databases.contains_key(ID),
-            "backup must contain both databases"
+            "backup must contain the Basin's databases"
         );
         for node in self.databases.values() {
             node.validate()?;

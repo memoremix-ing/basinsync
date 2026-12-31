@@ -10,6 +10,7 @@ use basinsync::{
     follower::{Lost, author},
     object_read::Retrying,
 };
+use std::collections::BTreeSet;
 use tokio::sync::broadcast;
 
 /// Test-only progress reports for the pipeline's model-based tests, which
@@ -180,6 +181,11 @@ pub(super) enum Reply {
         result: Result<heap::Outcome, Failure>,
         _admission: OwnedSemaphorePermit,
     },
+    Auth {
+        trace: obs::Submission,
+        channel: oneshot::Sender<ApiReply<server_auth::Acted>>,
+        result: Result<server_auth::Acted, Failure>,
+    },
 }
 /// Answer a request once it is known whether its batch was published.
 fn settle<T>(
@@ -238,6 +244,11 @@ impl Reply {
                 channel,
                 result,
                 _admission,
+            } => settle(trace, channel, result, published, prefix),
+            Reply::Auth {
+                trace,
+                channel,
+                result,
             } => settle(trace, channel, result, published, prefix),
         }
     }
@@ -411,6 +422,7 @@ async fn publish(
 struct Preparation {
     bucket: Site,
     stager: Option<timeline::Stager>,
+    gate: Gate,
     output: mpsc::Sender<Publication>,
     published: watch::Receiver<timeline::Prefix>,
     halted: watch::Receiver<bool>,
@@ -553,6 +565,27 @@ impl Preparation {
         }
         self.stager.take().context("missing preparation state")
     }
+    /// The same, once nothing is unpublished, so that it has probed since the request that it
+    /// is for arrived. Without an event to prove it, only that shows that no other server is
+    /// ahead.
+    async fn probed_stager(&mut self) -> Result<timeline::Stager> {
+        Ok(self.refreshed(true).await?.into_stager())
+    }
+    /// See to it that whoever is refused is so by the latest grants.
+    async fn check(
+        &mut self,
+        key: Option<&Presented>,
+        needs: BTreeSet<(&'static str, String)>,
+    ) -> Result<()> {
+        if !self.settled()? {
+            let stager = self.stager.as_ref().context("missing preparation state")?;
+            let needs = (needs.iter()).map(|(relation, object)| (*relation, object.as_str()));
+            if self.gate.decide(stager.auth(), key, needs).is_err() {
+                self.stager = Some(self.probed_stager().await?);
+            }
+        }
+        Ok(())
+    }
     /// Answer once everything prepared so far is published.
     async fn barrier(&mut self, reply: oneshot::Sender<Result<()>>) -> Result<()> {
         let (barrier, complete) = oneshot::channel();
@@ -640,18 +673,25 @@ impl Preparation {
                 _ => bail!("not for a batch"),
             }
         }
-        // `write_stager` probes whenever nothing is unpublished. A refused commit may be
-        // stale otherwise, but no answer to a deltaflow is.
+        for message in &mut batch {
+            if let Message::Commit(commit) = message {
+                let needs = [("writer", format!("flow:{}", commit.request.flow))];
+                self.check(commit.key.as_ref(), needs.into()).await?;
+            }
+        }
+        // `write_stager` probes whenever nothing is unpublished. What a commit conflicts with
+        // may be stale otherwise, but no answer to a deltaflow is.
         let deltaflow = |message: &Message| matches!(message, Message::Deltaflow(_));
         let mut fresh = self.settled()? || !batch.iter().any(deltaflow);
         let mut stager = self.write_stager().await?;
         let mut turn = (batch, trace, permit);
         let batch = loop {
+            let gate = self.gate.clone();
             let (mut batch, trace, permit) = turn;
             let done;
             (stager, done) = tokio::task::spawn_blocking(move || {
                 let _entered = trace.span.clone().entered();
-                let (draft, decided) = decide(&mut stager, &mut batch);
+                let (draft, decided) = decide(&mut stager, &gate, &mut batch);
                 // Without an event to prove it, only a probe since these requests arrived
                 // shows that no other server is ahead.
                 if draft.commands().is_empty() && !fresh {
@@ -672,6 +712,67 @@ impl Preparation {
         };
         self.stager = Some(stager);
         self.send(Publication::Batch(batch)).await
+    }
+    async fn auth(&mut self, request: server_auth::Queued) -> Result<()> {
+        let permit = self.slot().await?;
+        let mut stager = self.probed_stager().await?;
+        let gate = self.gate.clone();
+        let (stager, batch) = tokio::task::spawn_blocking(move || {
+            let mut trace = obs::BatchTrace::new("auth");
+            let _entered = trace.span.clone().entered();
+            let server_auth::Queued {
+                key,
+                act,
+                reply,
+                trace: mut submission,
+            } = request;
+            submission.assigned(&trace);
+            let (prepared, result) = server_auth::prepare(&mut stager, &gate, (key, act));
+            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
+            trace.prepared(stager.prefix().milestone());
+            let batch = Batch {
+                trace,
+                prefix: stager.prefix(),
+                prepared,
+                replies: vec![Reply::Auth {
+                    trace: submission,
+                    channel: reply,
+                    result,
+                }],
+                _permit: permit,
+            };
+            Ok((stager, batch))
+        })
+        .await
+        .context("auth preparation panicked")??;
+        self.stager = Some(stager);
+        self.send(Publication::Batch(batch)).await
+    }
+    /// What `look` finds in the published state, after a probe if `probe`. A refusal rests
+    /// only on one that no other server is past.
+    async fn look<T: Send + 'static>(
+        &mut self,
+        mut probe: bool,
+        mut look: impl FnMut(&timeline::State) -> Result<Result<T, Failure>> + Send + 'static,
+    ) -> Result<(timeline::State, Result<T, Failure>)> {
+        loop {
+            let basin = self.refreshed(probe).await?;
+            let found;
+            let basin = tokio::task::spawn_blocking(move || {
+                let found = look(&basin);
+                (basin, look, found)
+            });
+            let basin = {
+                let (basin, again, result) = basin.await.context("a look panicked")?;
+                (look, found) = (again, result?);
+                basin
+            };
+            if probe || found.is_ok() {
+                return Ok((basin, found));
+            }
+            self.stager = Some(basin.into_stager());
+            probe = true;
+        }
     }
     /// Publish what `change` prepares, if anything, and say so.
     async fn maintain(
@@ -699,13 +800,31 @@ impl Preparation {
             .map_err(|_| anyhow::anyhow!("publication stopped"))
     }
     /// Say what a Flow's status is.
-    async fn status(&mut self, flow: String) -> Result<ApiReply<EpilogueStatus>> {
-        let basin = self.refreshed(false).await?;
-        let latest = match basin.latest(&flow)? {
-            Some(latest) => Some(self.marker(&basin, &flow, latest).await?),
-            None => None,
+    async fn status(
+        &mut self,
+        key: Option<Presented>,
+        flow: String,
+    ) -> Result<ApiReply<EpilogueStatus>> {
+        let gate = self.gate.clone();
+        let object = format!("flow:{flow}");
+        let look = move |basin: &timeline::State| {
+            let needs = [("reader", object.as_str())];
+            Ok(gate
+                .decide(&basin.auth, key.as_ref(), needs)
+                .map_err(Failure::from))
         };
-        let response = observed(Ok(EpilogueStatus { latest }), &basin.prefix());
+        let (basin, found) = self.look(false, look).await?;
+        let result = match found {
+            Err(failure) => Err(failure),
+            Ok(_) => {
+                let latest = match basin.latest(&flow)? {
+                    Some(latest) => Some(self.marker(&basin, &flow, latest).await?),
+                    None => None,
+                };
+                Ok(EpilogueStatus { latest })
+            }
+        };
+        let response = observed(result, &basin.prefix());
         self.stager = Some(basin.into_stager());
         Ok(response)
     }
@@ -819,12 +938,19 @@ impl Preparation {
                 Message::Reserve(r) => r.trace.span.clone(),
                 Message::Status { span, .. } => span.clone(),
                 Message::Kernel(request) => request.span.clone(),
+                Message::Auth(request) => request.trace.span.clone(),
                 _ => tracing::Span::none(),
             };
             async {
                 match message {
                     Message::BackupBarrier(reply) => self.barrier(reply).await?,
                     Message::Kernel(request) => self.kernel(request).await?,
+                    Message::CatchUp(reply) => {
+                        let basin = self.refreshed(true).await?;
+                        self.stager = Some(basin.into_stager());
+                        let _ = reply.send(());
+                    }
+                    Message::Auth(request) => self.auth(request).await?,
                     Message::InspectCommit { mut request, reply } => {
                         let mut stager = self.write_stager().await?;
                         let (stager, request) = tokio::task::spawn_blocking(move || {
@@ -859,9 +985,12 @@ impl Preparation {
                     }
                     Message::Reserve(reservation) => {
                         let permit = self.slot().await?;
+                        let needs = reservation.needs();
+                        self.check(reservation.key.as_ref(), needs).await?;
                         let stager = self.write_stager().await?;
+                        let gate = self.gate.clone();
                         let (stager, batch) = tokio::task::spawn_blocking(move || {
-                            prepare_reservation(stager, reservation, permit)
+                            prepare_reservation(stager, &gate, reservation, permit)
                         })
                         .await
                         .context("reservation preparation panicked")??;
@@ -872,8 +1001,10 @@ impl Preparation {
                             .await
                             .map_err(|_| anyhow::anyhow!("publication stopped"))?;
                     }
-                    Message::Status { flow, reply, .. } => {
-                        let _ = reply.send(self.status(flow).await?);
+                    Message::Status {
+                        key, flow, reply, ..
+                    } => {
+                        let _ = reply.send(self.status(key, flow).await?);
                     }
                     first @ (Message::Commit(_) | Message::Deltaflow(_)) => {
                         progress!(self.bucket, |p| p.preparer = progress::Phase::Slot);
@@ -956,15 +1087,19 @@ impl Decided {
 }
 
 /// Decide a batch, each request against what those before it leave.
-fn decide(stager: &mut timeline::Stager, batch: &mut [Message]) -> (Draft, Vec<Decided>) {
+fn decide(
+    stager: &mut timeline::Stager,
+    gate: &Gate,
+    batch: &mut [Message],
+) -> (Draft, Vec<Decided>) {
     let mut draft = Draft::default();
     let decided = batch.iter_mut().map(|message| match message {
         Message::Commit(queued) => {
-            let decided = decide_commit(stager, queued, &mut draft);
+            let decided = decide_commit(stager, gate, queued, &mut draft);
             Decided::Commit(decided.unwrap_or_else(|error| Err(unprepared(&error))))
         }
         Message::Deltaflow(queued) => {
-            let decided = decide_deltaflow(stager, queued, &mut draft);
+            let decided = decide_deltaflow(stager, gate, queued, &mut draft);
             Decided::Deltaflow(
                 decided
                     .unwrap_or_else(|error| Outcome::Failure(Code::Internal, format!("{error:#}"))),
@@ -977,6 +1112,7 @@ fn decide(stager: &mut timeline::Stager, batch: &mut [Message]) -> (Draft, Vec<D
 }
 fn decide_commit(
     stager: &mut timeline::Stager,
+    gate: &Gate,
     queued: &mut QueuedCommit,
     draft: &mut Draft,
 ) -> Result<Result<Position, Failure>> {
@@ -987,6 +1123,11 @@ fn decide_commit(
         proofs,
         covers,
     } = &mut queued.request;
+    let object = format!("flow:{flow}");
+    let needs = [("writer", object.as_str())];
+    if let Err(refusal) = gate.decide(stager.auth(), queued.key.as_ref(), needs) {
+        return Ok(Err(refusal.into()));
+    }
     if let Some(refusal) = draft.refuse(flow, viewpoint, covers, stager)? {
         return Ok(Err(refusal.into()));
     }
@@ -1008,9 +1149,18 @@ fn decide_commit(
 }
 fn decide_deltaflow(
     stager: &timeline::Stager,
+    gate: &Gate,
     queued: &server_rsocket::Queued,
     draft: &mut Draft,
 ) -> Result<Outcome> {
+    let flows: Vec<_> = (queued.request.flows())
+        .map(|flow| format!("flow:{flow}"))
+        .collect();
+    let needs = flows.iter().map(|flow| ("appender", flow.as_str()));
+    if let Err(refusal) = gate.decide(stager.auth(), queued.key.as_ref(), needs) {
+        let message = refusal.message().into();
+        return Ok(Outcome::Failure(refusal.into(), message));
+    }
     Ok(match draft.append(queued.request.clone(), stager)? {
         Verdict::Accepted => Outcome::Success,
         Verdict::Missing(flow) => Outcome::Failure(
@@ -1096,25 +1246,33 @@ impl From<Refusal> for Failure {
 
 fn prepare_reservation(
     mut stager: timeline::Stager,
+    gate: &Gate,
     mut reservation: QueuedReservation,
     permit: OwnedSemaphorePermit,
 ) -> Result<(timeline::Stager, Batch)> {
     let mut trace = obs::BatchTrace::new("reserve");
     let _entered = trace.span.clone().entered();
     reservation.trace.assigned(&trace);
-    let (prepared, result) = match stager.prepare_heap(&reservation.request) {
-        Ok((prepared, outcome)) => (prepared, Ok(outcome)),
-        Err(error) => {
-            trace.preparation_failed();
-            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
-            (
-                None,
-                Err(Failure::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "transaction_failed",
-                    error,
-                )),
-            )
+    let needs = reservation.needs();
+    let needs = (needs.iter()).map(|(relation, object)| (*relation, object.as_str()));
+    let refusal = gate.decide(stager.auth(), reservation.key.as_ref(), needs);
+    let (prepared, result) = if let Err(refusal) = refusal {
+        (None, Err(refusal.into()))
+    } else {
+        match stager.prepare_heap(&reservation.request) {
+            Ok((prepared, outcome)) => (prepared, Ok(outcome)),
+            Err(error) => {
+                trace.preparation_failed();
+                anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
+                (
+                    None,
+                    Err(Failure::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "transaction_failed",
+                        error,
+                    )),
+                )
+            }
         }
     };
     let prefix = stager.prefix();
@@ -1263,6 +1421,7 @@ impl Worker {
         let mut preparation = Preparation {
             bucket: self.bucket,
             stager: Some(self.state.into_stager()),
+            gate: self.gate,
             output,
             published: published_rx,
             halted,

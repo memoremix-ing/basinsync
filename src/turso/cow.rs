@@ -74,7 +74,10 @@ pub(crate) struct Incoming {
 impl Incoming {
     pub(crate) fn new(name: &str) -> Result<Self> {
         ensure!(
-            matches!(name, "default.turso" | "kernel.turso" | crate::feeds::ID),
+            matches!(
+                name,
+                "default.turso" | "kernel.turso" | crate::feeds::ID | crate::auth::ID
+            ),
             "invalid database filename"
         );
         let directory = crate::scratch::Directory::new(crate::scratch::DATABASE)?;

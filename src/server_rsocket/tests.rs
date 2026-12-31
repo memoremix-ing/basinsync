@@ -10,7 +10,7 @@ use basinsync::{
     deltaflow::{Append, Leases, Position, encode},
     envbuf,
 };
-use basinsync_rsocket::socket::NoResponder;
+use basinsync_rsocket::{Error as RSocketError, socket::NoResponder};
 use std::{collections::BTreeMap, sync::Mutex};
 use tower::ServiceExt;
 
@@ -110,8 +110,16 @@ pub(crate) struct Client {
     channel: Option<(Sender, Receiver)>,
 }
 impl Client {
-    pub(crate) async fn connect(address: SocketAddr) -> Result<Self> {
-        let setup = Setup::default();
+    pub(crate) async fn present(
+        address: SocketAddr,
+        key: Option<&str>,
+    ) -> Result<Self, RSocketError> {
+        let mut setup = Setup::default();
+        if let Some(key) = key {
+            setup.metadata_mime = AUTHENTICATION.into();
+            let metadata = [&[BEARER], key.as_bytes()].concat();
+            setup.payload = Payload::new("").with_metadata(metadata);
+        }
         let url = format!("ws://{address}/api/v0/rsocket");
         let limits = Limits::default();
         let socket = websocket::connect(&url, &setup, limits, NoResponder).await?;

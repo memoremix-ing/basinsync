@@ -232,6 +232,8 @@ pub enum Entry {
         edit: Box<crate::turso::wal::Edit>,
         kernel: Option<Box<crate::turso::wal::Edit>>,
         kernels: Vec<crate::kernel::Commit>,
+        /// One that no other command is beside, and what it does to `auth.turso`.
+        change: Option<(crate::auth::Change, Box<crate::turso::wal::Edit>)>,
     },
 }
 
@@ -304,6 +306,7 @@ fn decode_vector_entry(bytes: &[u8]) -> Result<Entry> {
         edit: Box::new(edit.unwrap()),
         kernel: None,
         kernels: vec![],
+        change: None,
     })
 }
 
@@ -458,6 +461,9 @@ impl FlowChunks {
             }
         }
         Ok(crate::envbuf::at(&self.bytes, start)?.content_start)
+    }
+    pub fn append_change(&mut self, change: &crate::auth::Change) -> Result<()> {
+        self.append_tuple(crate::auth::COMMAND, &change.encode()?)
     }
     fn append(&mut self, path: &str, body: &impl Serialize) -> Result<()> {
         let species = Extension::WellKnownSymbol("species".into()).payload()?;
@@ -650,6 +656,8 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
     let mut edit = None;
     let mut kernel = None;
     let mut kernels = Vec::new();
+    let mut auth = None;
+    let mut change = None;
     let mut ranges = Vec::new();
     let mut previous = String::new();
     for key in index.iter_keys() {
@@ -686,6 +694,7 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
                 "penultimate envelope must ingest Turso frames"
             );
             let mut body = IngestTurso::deserialize(command.index(3)?)?;
+            auth = body.turso.remove(crate::auth::ID).map(Box::new);
             ensure!(
                 (1..=2).contains(&body.turso.len()),
                 "unexpected Turso database group"
@@ -705,6 +714,9 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
         } else if path == crate::deltaflow::COMMAND {
             let request = crate::deltaflow::Request::decode(envelope.content.to_vec())?;
             commands.push((envelope.content_start + 8, Command::Deltaflow(request)));
+        } else if path == crate::auth::COMMAND {
+            let first = change.replace(crate::auth::Change::decode(envelope.content)?);
+            ensure!(first.is_none(), "two authorization changes in one event");
         } else {
             ensure!(path == COMMIT_FLOW, "unknown command envelope");
             ranges.extend(ranges_in(envelope.content, envelope.content_start + 8)?);
@@ -712,12 +724,23 @@ fn decode_envelopes(bytes: &[u8]) -> Result<(Entry, Vec<BlobRange>)> {
             commands.push((envelope.content_start + 8, Command::Commit(commit)));
         }
     }
+    let change = match (change, auth) {
+        (None, None) => None,
+        (Some(change), Some(edit)) => Some((change, edit)),
+        _ => anyhow::bail!("an auth edit without a change, or a change without one"),
+    };
+    // A URL that shows a marker may show the rest of its event.
+    ensure!(
+        change.is_none() || commands.is_empty(),
+        "an authorization change in an event that clients can read"
+    );
     Ok((
         Entry::Wal {
             commands,
             edit: Box::new(edit.context("missing Turso ingestion")?),
             kernel,
             kernels,
+            change,
         },
         ranges,
     ))

@@ -522,6 +522,16 @@
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::untaken_replies_are_bounded"]
   },
   {
+    "name": "auth: a pending event hides that an administrator is none now",
+    "edits": [["src/server_pipeline.rs", "        let permit = self.slot().await?;\n        let mut stager = self.probed_stager().await?;\n        let gate = self.gate.clone();\n", "        let permit = self.slot().await?;\n        let mut stager = self.write_stager().await?;\n        let gate = self.gate.clone();\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::a_pending_event_hides_no_change"]
+  },
+  {
+    "name": "auth: a pending event hides new grants",
+    "edits": [["src/server_pipeline.rs", "if self.gate.decide(stager.auth(), key, needs).is_err() {", "if self.gate.decide(stager.auth(), key, needs).is_err() && false {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::a_pending_event_hides_no_change"]
+  },
+  {
     "name": "rsocket: a peer whose turn has not come is taken for silent",
     "edits": [["rsocket/src/memory.rs", "self.input().waiting ||", "self.input().waiting && false ||"]],
     "cargo": ["test", "--locked", "-p", "basinsync-rsocket", "--test", "websocket", "long_messages_take_turns"]
@@ -545,6 +555,126 @@
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::untaken_replies_do_not_hold_requests"]
   },
   {
+    "name": "auth: commits need no grant",
+    "edits": [["src/server_pipeline.rs", "    if let Err(refusal) = gate.decide(stager.auth(), queued.key.as_ref(), needs) {\n        return Ok(Err(refusal.into()));", "    if let (Err(refusal), true) =\n        (gate.decide(stager.auth(), queued.key.as_ref(), needs), false)\n    {\n        return Ok(Err(refusal.into()));"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: reservations need no grant",
+    "edits": [["src/server_pipeline.rs", "let (prepared, result) = if let Err(refusal) = refusal {", "let (prepared, result) = if let (Err(refusal), true) = (refusal, false) {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: status needs no grant",
+    "edits": [["src/server_pipeline.rs", "                .map_err(Failure::from))\n        };\n        let (basin", "                .map_err(Failure::from)\n                .or(Ok::<_, Failure>(())))\n        };\n        let (basin"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: deltaflow needs no grant",
+    "edits": [["src/server_pipeline.rs", "    if let Err(refusal) = gate.decide(stager.auth(), queued.key.as_ref(), needs) {\n        let message", "    if let (Err(refusal), true) =\n        (gate.decide(stager.auth(), queued.key.as_ref(), needs), false)\n    {\n        let message"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: the key APIs need no grant",
+    "edits": [["src/server_auth.rs", "gate.decide(auth, key.as_ref(), [(\"admin\", DATASHED)])?;", "let _ = gate.decide(auth, key.as_ref(), [(\"admin\", DATASHED)]);"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: what is not published is answered",
+    "edits": [["src/server_pipeline.rs", "            Reply::Auth {\n                trace,\n                channel,\n                result,\n            } => settle(trace, channel, result, published, prefix),", "            Reply::Auth {\n                trace,\n                channel,\n                result,\n            } => settle(trace, channel, result, true, prefix),"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::published_changes_outlive_their_server"]
+  },
+  {
+    "name": "auth: disabled keys work",
+    "edits": [["src/auth.rs", "!self.disabled && unexpired", "unexpired"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: expired keys work",
+    "edits": [["src/auth.rs", "!self.disabled && unexpired", "!self.disabled || !unexpired"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: followers do not say whose request it is",
+    "edits": [["src/server_relay.rs", "key: caller.0.clone(),", "key: None,"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: followers do not say whose channel it is",
+    "edits": [["src/server_rsocket.rs", "upstream(term.clone(), endpoint.key.clone(), requests)", "upstream(term.clone(), None, requests)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
+    "name": "auth: SETUP needs no key",
+    "edits": [["src/server_rsocket.rs", "match endpoint.door.admits(key.as_ref()).await {", "match endpoint.door.admits(key.as_ref()).await.map(|_| true) {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::unknown_keys_cost_little"]
+  },
+  {
+    "name": "auth: bodies are read before keys are looked up",
+    "edits": [["src/server_relay.rs", "match app.door.admits(caller.0.as_ref()).await {", "match app.door.admits(caller.0.as_ref()).await.map(|_| true) {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::unknown_keys_cost_little"]
+  },
+  {
+    "name": "auth: each unknown key asks S3",
+    "edits": [["src/server_auth.rs", "if looked.is_none_or(|looked| looked < arrived) {", "if looked.is_none_or(|looked| looked < Instant::now()) {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::unknown_keys_cost_little"]
+  },
+  {
+    "name": "auth: unknown keys do not wait for each other",
+    "edits": [["src/server_auth.rs", "let mut looked = self.looked.lock().await;", "let alone = tokio::sync::Mutex::new(None);\n            let mut looked = alone.lock().await;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::unknown_keys_cost_little"]
+  },
+  {
+    "name": "auth: a server without an administrator stays open",
+    "edits": [["src/auth.rs", "self.root.is_some() || auth.rows.is_some()", "self.root.is_some()"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::the_first_change_ends_open_access"]
+  },
+  {
+    "name": "auth: backups omit keys",
+    "edits": [["src/backup.rs", "let auth = snapshot.auth_view.clone();", "let auth = snapshot.auth_view.clone().filter(|_| false);"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::backups_have_keys"]
+  },
+  {
+    "name": "auth: grants on the Datashed do not reach its Flows",
+    "edits": [["src/auth.rs", "            return Ok(vec![(DATASHED.into(), vec![])]);", "            return Ok(vec![]);"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::decisions_follow_the_model"]
+  },
+  {
+    "name": "auth: a relation gives less than it should",
+    "edits": [["src/auth.rs", "\"appender\": union(&[own(\"writer\"), from(\"appender\")]),", "\"appender\": union(&[from(\"appender\")]),"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::decisions_follow_the_model"]
+  },
+  {
+    "name": "auth: a key goes and leaves its grants",
+    "edits": [["src/auth.rs", "left.all(|grant| grants.contains_key(&grant)),", "left.all(|_| true),"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::invalid_changes_are_refused"]
+  },
+  {
+    "name": "auth: grants go to keys that do not exist",
+    "edits": [["src/auth.rs", "ensure!(is_key(grant.key()?)?,", "ensure!(is_key(grant.key()?)? || true,"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::invalid_changes_are_refused"]
+  },
+  {
+    "name": "auth: replay takes any auth edit",
+    "edits": [["src/timeline.rs", "&& self.auth.led_to(change, &after)?,", "&& (self.auth.led_to(change, &after)? || true),"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::replay_refuses_edits_that_are_not_the_change"]
+  },
+  {
+    "name": "auth: OpenFGA requests must name the model",
+    "edits": [["src/auth.rs", "    if unnamed(request.get(MODEL_ID))", "    if false && unnamed(request.get(MODEL_ID))"]],
+    "scenarios": ["auth-integration", "OpenFGA's own client"]
+  },
+  {
+    "name": "auth: a key may take any number of grants at once",
+    "edits": [["src/server_auth.rs", "> auth::MAX_GRANTS {", "> usize::MAX - 1 {"]],
+    "scenarios": ["auth-integration", "wrong requests"]
+  },
+  {
+    "name": "auth: what is not named is reset",
+    "edits": [["src/server_auth.rs", "key.attributes = attributes;\n        }", "key.attributes = attributes;\n        } else {\n            key.attributes = BTreeMap::new();\n        }"]],
+    "scenarios": ["auth-integration", "keys are made"]
+  },
+  {
     "name": "follower: a channel outlives its failed leader",
     "edits": [["src/server_rsocket.rs", "let stopped = is_stopped(&reply);", "let stopped = is_stopped(&reply) && false;"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_channel_ends_with_its_failed_leader"]
@@ -560,9 +690,47 @@
     "cargo": ["test", "--locked", "--lib", "follower::tests::health_returns_only_when_nothing_is_failing"]
   },
   {
+    "name": "auth: the bucket stores what servers take for a key",
+    "edits": [["src/auth.rs", "let verifier = event::digest(format!(\"sts/0/databasin/api-key:{digest}\").as_bytes());", "let verifier = digest.clone();"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::stored_keys_are_no_credentials"]
+  },
+  {
+    "name": "auth: a change that failed stays",
+    "edits": [["src/timeline.rs", "                self.state.auth = prefix.auth;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "auth: replay keeps the grants as they were",
+    "edits": [["src/timeline.rs", "        self.auth = Arc::new(after);\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
     "name": "orders: events in use change with the next checkpoint",
     "edits": [["src/turso.rs", "        self.native.checkpoint()?;\n        self.store.seal();\n        Ok(())\n", "        self.native.checkpoint()?;\n        Ok(())\n"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "auth: a version of the grants changes with the next",
+    "edits": [["src/timeline.rs", "Directory::open(writer.snapshot()?.connect()?)?", "Directory::open(writer.connection().clone())?"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "auth: a status shows more than its grants cover",
+    "edits": [
+      ["src/server_pipeline.rs", "        let (basin, found) = self.look(false, look).await?;\n        let result", "        let (mut basin, found) = self.look(false, look).await?;\n        let result"],
+      ["src/server_pipeline.rs", "            Ok(_) => {\n                let latest", "            Ok(_) => {\n                self.stager = Some(basin.into_stager());\n                basin = self.refreshed(true).await?;\n                let latest"]
+    ],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::a_status_shows_nothing_newer_than_its_grants"]
+  },
+  {
+    "name": "auth: a status is refused without a probe",
+    "edits": [["src/server_pipeline.rs", "if probe || found.is_ok() {", "if probe || !probe || found.is_ok() {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::a_status_shows_nothing_newer_than_its_grants"]
+  },
+  {
+    "name": "auth: pages of grants start over",
+    "edits": [["src/auth.rs", "        }) = after\n", "        }) = after.filter(|_| false)\n"]],
+    "scenarios": ["auth-integration", "OpenFGA's own client"]
   },
   {
     "name": "files: pages install over a later version",

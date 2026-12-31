@@ -117,6 +117,13 @@
     ["keeps followers after losing", "follows' = SERVERS.mapBy(f => if (f == s or follows.get(f) == s) \"\" else follows.get(f)),\n      updates' = SERVERS.mapBy(f => if (f == s or follows.get(f) == s) [] else updates.get(f)),\n      base' = base, client' = client,", "follows' = follows,\n      updates' = updates,\n      base' = base, client' = client,"],
     ["follows a server that only follows", "      role.get(l) == \"leading\",\n      follows' = follows.set(f, l),", "      follows' = follows.set(f, l),"]
   ],
+  "auth": [
+    ["decides without a probe", "(r.status and decision.allowed) or current(s),", "r.known >= 0,"],
+    ["refuses a status without a probe", "(r.status and decision.allowed) or current(s),", "r.status or current(s),"],
+    ["a status shows more than its grants cover", "{ ...r, at: applied.get(s), allowed", "{ ...r, at: timeline.length(), allowed"],
+    ["ignores the changes before it", "c.grant != after(applied.get(s)).contains(c.key),", "c.grant != after(largest(answered)).contains(c.key),"],
+    ["changes from behind", "    current(s), timeline.length() < LONGEST,\n    c.grant", "    timeline.length() < LONGEST,\n    c.grant"]
+  ],
   "orders": [
     ["plans the Basin's BulkOrders for backups alone", "      backing == 0 and aged,\n", "      false,\n"],
     ["counts its own bookkeeping as activity", "leader != \"\", activity > basin.planned, not(aged),", "leader != \"\", latest > basin.planned, not(aged),"],

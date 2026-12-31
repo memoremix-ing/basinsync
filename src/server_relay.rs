@@ -1,5 +1,6 @@
 //! The HTTP API of a server that may follow: requests go to whoever leads.
 use super::{
+    server_auth::{self, Caller},
     server_role::{Forwarded, Role, Term},
     server_rsocket::{self, Endpoint},
     *,
@@ -37,6 +38,19 @@ pub async fn relay(State(app): State<Shared>, mut request: Request, next: Next) 
     {
         return next.run(request).await;
     }
+    let caller = Caller::of(request.headers());
+    let refusal = match app.door.admits(caller.0.as_ref()).await {
+        Ok(true) => None,
+        Ok(false) => Some(basinsync::auth::Refusal::Unauthenticated.into()),
+        Err(error) => {
+            tracing::warn!(error = format!("{error:#}"), "API key lookup failed");
+            Some(stopped())
+        }
+    };
+    if let Some(refusal) = refusal {
+        return server_auth::fail(&app, request.uri(), refusal);
+    }
+    request.extensions_mut().insert(caller.clone());
     let Some(held) = &app.held else {
         let term = app.route.next(None).await;
         request.extensions_mut().insert(term);
@@ -50,7 +64,7 @@ pub async fn relay(State(app): State<Shared>, mut request: Request, next: Next) 
     } else {
         _held = held.clone().acquire_owned().await.ok();
         if _held.is_none() {
-            return app.failure(stopped());
+            return server_auth::fail(&app, &parts.uri, stopped());
         }
         let whole = Request::from_parts(parts.clone(), body);
         match Bytes::from_request(whole, &()).await {
@@ -64,14 +78,14 @@ pub async fn relay(State(app): State<Shared>, mut request: Request, next: Next) 
                     "invalid_request"
                 };
                 let failure = Failure::new(error.status(), kind, error);
-                return app.failure(failure);
+                return server_auth::fail(&app, &parts.uri, failure);
             }
         }
     };
     let mut after = None;
     loop {
         let term = app.route.next(after).await;
-        if let Role::Following(link) = &term.role {
+        if let Role::Following(link, _) = &term.role {
             // The nested router strips the prefix from `parts.uri`.
             let target = parts
                 .extensions
@@ -83,6 +97,7 @@ pub async fn relay(State(app): State<Shared>, mut request: Request, next: Next) 
                     target: target.to_string(),
                     content_type: content_type(&parts.headers),
                     body: body.to_vec(),
+                    key: caller.0.clone(),
                 })
                 .await;
             match forwarded {
@@ -90,7 +105,7 @@ pub async fn relay(State(app): State<Shared>, mut request: Request, next: Next) 
                 Forwarded::Unapplied => {}
                 Forwarded::Unknown { over: true } if read => {}
                 Forwarded::Unknown { .. } => {
-                    return app.failure(stopped());
+                    return server_auth::fail(&app, &parts.uri, stopped());
                 }
             }
         } else {
@@ -111,6 +126,9 @@ fn respond(returned: Returned) -> Response {
         StatusCode::from_u16(returned.status).unwrap_or(StatusCode::BAD_GATEWAY);
     if let Some(kind) = returned.content_type.and_then(|kind| kind.parse().ok()) {
         response.headers_mut().insert(CONTENT_TYPE, kind);
+    }
+    if response.status() == StatusCode::UNAUTHORIZED {
+        server_auth::challenge(&mut response);
     }
     response
 }
@@ -137,7 +155,8 @@ impl Clerk {
         let mut request = Request::builder()
             .method(carried.method.as_str())
             .uri(target)
-            .extension(term.clone());
+            .extension(term.clone())
+            .extension(Caller(carried.key));
         if let Some(kind) = carried.content_type {
             request = request.header(CONTENT_TYPE, kind);
         }
@@ -163,9 +182,9 @@ impl Clerk {
     ) -> Result<()> {
         let carried = match first {
             Tuple::Forward(carried) => carried,
-            Tuple::Channel => {
+            Tuple::Channel { key } => {
                 drop(room);
-                return self.endpoint.serve(term, send, recv).await;
+                return self.endpoint.serve(term, key, send, recv).await;
             }
             _ => bail!("not a request"),
         };

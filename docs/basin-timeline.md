@@ -1,3 +1,4 @@
+[auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
 [causal-consistency]: <glossary/causal-consistency.md>
@@ -62,8 +63,8 @@ map; readers accept any grouping that keeps each *Flow's*[~][flow]
 *Viewpoints*[~][viewpoint] in order. *Conditional creation*[~][conditional-write] of a
 *DeltaEvent*[~][delta-event] at the next *Milestone*[~][milestone]
 arbitrates competing writers. Concatenate zero or more *EnvBuf-wrapped*[~][envbuf]
-commitflow, *deltaflow*[~][deltaflow-protocol], or `sts/0/databasin/commitkernel`
-tuples, one `sts/0/databasin/ingestturso` tuple, then a
+commitflow, *deltaflow*[~][deltaflow-protocol], `sts/0/databasin/commitkernel`, or
+*`commitauth`*[~][auth-protocol] tuples, one `sts/0/databasin/ingestturso` tuple, then a
 *range manifest*[~][range-manifest]. Wrap that command feed in one nested
 *EnvBuf*[~][envbuf] (`100`). Each tuple is its own
 *FlexBuffers*[~][flexbuffers] document. The ingestion command's

@@ -1,4 +1,5 @@
 [analogue]: <glossary/analogue.md>
+[auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
 [basin-timeline]: <basin-timeline.md>
@@ -110,7 +111,7 @@ at *Milestone*[~][milestone] zero.
 Clients open an *RSocket*[~][rsocket] channel over a WebSocket to `/api/v0/rsocket`, at the
 address of the HTTP API, and send one deltaflow tuple
 per payload, as a bare *FlexBuffers*[~][flexbuffers] message in its data. Ignore
-payload metadata, and SETUP's too. A channel keeps requests in order even when large
+payload metadata, and SETUP's too unless it is an *API key*[~][auth-protocol]. A channel keeps requests in order even when large
 ones are fragmented, and its credit is the server's admission limit: grant only
 what admission can hold. Separate channels are independent. However much credit is
 out, hold at most about 512 MiB of all clients' requests: past that, stop reading
@@ -147,6 +148,7 @@ flow-latest = { milestone: positive-lexidecimal, update: bstr, strength: bstr }
 | `code` | Meaning |
 | --- | --- |
 | `malformed` | The request breaks a rule above |
+| `unauthenticated`, `forbidden` | *Authorization*[~][auth-protocol] refuses it |
 | `flow_not_found` | There is no such *Flow*[~][flow] |
 | `conflict` | A *Flow's*[~][flow] latest *Milestone*[~][milestone] or *update id*[~][update-id] differs, or its *strength*[~][strength] is above `strength` or the `min` of `leases`; `latest` gives them |
 | `internal` | The transaction failed to prepare |
