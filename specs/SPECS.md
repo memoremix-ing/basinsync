@@ -86,16 +86,36 @@ only on leases of its own. Its source's stronger ones go while the lock is held,
 kept go once it ends. The strength that a branch starts with only has the server refuse the
 source's deltas there; without it, nodes are still safe if clients do as they must.
 
-`quint verify` (Apalache) finds no violation of `safety` in any behaviour of up
-to 5 steps of `epilogue` and `timeline` and 6 of `heap` (for kit v2, `epilogue`
-takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
-minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes.
-`deltaflow` and `follower` have none in 3 steps, `branching` and `leases` none in 5, and
-`compaction` none in 6; more were not tried of any. `branch_leases` has
-none in 3 from any of its start states, in up to 20 minutes, and 5 did not finish in 40. `kernel` has none in
-8 steps from `init`, in 28 minutes, none in 7 from `start_loading`, in 19, and none in 6 from
-`start_unsure`, where 7 did not finish in 25.
-Deeper behaviour is only simulated.
+`evidence.json` has what `check.py` found of each spec as it is now, which it doesn't repeat until the
+spec changes; `check.py --report` shows it.
+
+`leases` is proven for its model, of three nodes, five events, and three markers, in behaviours
+of any length. Its `inductive` invariant holds in every start, one step from any state where it holds
+keeps it, and `safety` follows from it; Apalache checks each. Every mutant breaks that step
+(`check.py --prove`). For a new one, start from what `safety` needs, and add what each
+counterexample shows to be missing. Have `anywhere` choose a subset where it can, with
+`powerset().oneOf()`: `apalache::generate` made the same proof many times slower.
+
+The others are only bounded. `quint verify` (Apalache) finds no violation of `safety` in any behaviour of up to so
+many steps, which leaves out much of what the witnesses reach and the mutants break. These are
+the fewest steps in which a simulation got there from any start, so some may need fewer:
+
+| Spec | Steps verified | Witnesses within | Mutants within |
+| --- | --- | --- | --- |
+| `epilogue` | 5 | 4 of 6 | 4 of 6 |
+| `timeline` | 5 | 7 of 14 | 0 of 18 |
+| `heap` | 6 | 2 of 14 | 9 of 28 |
+| `deltaflow` | 3 | 0 of 18 | 2 of 22 |
+| `follower` | 3 | 11 of 11 | 6 of 12 |
+| `branching` | 5 | 8 of 10 | 10 of 10 |
+| `compaction` | 6 | 1 of 9 | 8 of 15 |
+| `branch_leases` | 3 | 1 of 5 | 5 of 13 |
+| `kernel` | 8, 7, and 6 from its starts | 3 of 7 | 7 of 8 |
+
+"Within" counts those that some start reaches in as many steps as were verified from it.
+`epilogue`, `timeline`, and `heap` were verified for kit v2, and not since. `rsocket` is only simulated: 3
+steps did not finish in 15 minutes. `auth`, `reads`, and `orders` were not tried. Deeper behaviour is only
+simulated, and simulation can miss what is rare.
 
 ## History
 

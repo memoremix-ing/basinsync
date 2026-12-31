@@ -24,15 +24,17 @@ git submodule update --init
 
 `scripts/check.sh` runs every check, including the documentation and test-suite
 linters (`scripts/lint_tests.py` checks the mechanical rules in `AGENTS.md`)
-and `scripts/mutants.py`, which applies each mutant in `tests/mutants.json`
-and requires its tests to fail. Codec wire vectors, Flow ID rules, and
+and `scripts/mutants.py`, which requires the tests of each mutant in `tests/mutants.json`
+to pass without it and fail with it. It builds the mutants of the Rust code once, in a copy under `.local/mutants`,
+and skips those caught before that a change can't have affected; `--all` skips none. Codec wire vectors, Flow ID rules, and
 object-key prefixes live in `tests/vectors/`; the Rust and TypeScript tests
 both read them. Dependencies build optimized in the dev profile. Set
 `PROPTEST_CASES` to deepen the slowest property tests.
 
 `specs/` holds the protocols' Quint specs; change a protocol there before the
 server. The checks need the Quint CLI (`quint`, 0.33) on `PATH`: `specs/check.py`
-checks types, invariants, witnesses, and mutants (about fourteen minutes). Five
+checks types, invariants, witnesses, mutants, and the proof of a spec that has one, and records what passed in
+`specs/evidence.json`. That takes about 45 minutes from nothing, and nothing for a spec that hasn't changed since. Five
 drivers replay the specs' traces against this server, comparing state after
 every step:
 
@@ -53,7 +55,7 @@ every step:
 
 The Epilogue and Timeline drivers share an in-process S3 (`src/fake_s3.rs`) that holds requests
 until the trace's step releases them. A `*_server.qnt` module pins the choices
-the server makes deterministically. `BASINSYNC_MBT_TRACES` (default 40)
+the server makes deterministically. `BASINSYNC_MBT_TRACES` (default 20)
 deepens these runs and `QUINT_SEED` reproduces one; the pipeline's take about
 a second a trace.
 

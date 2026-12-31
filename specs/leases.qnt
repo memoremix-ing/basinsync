@@ -309,4 +309,94 @@ module leases {
   }))
   // Leases were left to a task that a later lock's end made.
   val witness_owed = not(owed and tasks != Set() and refused)
+
+  // ------------------------------------------- an inductive invariant
+  // Every state that satisfies `inductive` still does after any one step, so all that can be
+  // reached do, however many steps that takes, and `safety` follows. Apalache checks both from
+  // `anywhere`, which has as many of everything as the model allows.
+  pure def proper(b: Band): bool = b == NONE or (b.lo.in(STRENGTHS) and b.hi.in(STRENGTHS) and b.lo <= b.hi)
+  def told(uses: Set[int], b: Band): bool =
+    uses.forall(n => confirmed.exists(l => l.node == n and inside(b, l.strength)))
+  def whole(r: Range): bool = r.first >= 0 and r.first < r.until and r.until <= target and
+    r.after == coversAt(markers, r.first) and r.through == coversAt(markers, r.until)
+  val typed = and {
+    events.length() <= LONGEST, markers.length() <= MARKERS,
+    events.indices().forall(i => and {
+      events[i].uses.subseteq(NODES), proper(events[i].leases), events[i].strength.in(STRENGTHS),
+      told(events[i].uses, events[i].leases),
+      events[i].leases == NONE or strengthAt(events, i) <= events[i].leases.lo,
+      strengthAt(events, i) <= events[i].strength,
+    }),
+    markers.indices().forall(i => and {
+      markers[i].roots.subseteq(NODES), markers[i].left.subseteq(NODES), proper(markers[i].leases),
+      told(markers[i].left, markers[i].leases),
+      markers[i].covers >= coversAt(markers, i), markers[i].covers <= events.length(),
+      markers[i].leases == NONE or strengthAt(events, markers[i].covers) <= markers[i].leases.lo,
+    }),
+    confirmed.forall(l => l.node.in(NODES) and l.strength.in(STRENGTHS)),
+    leases.subseteq(confirmed), freed.subseteq(NODES),
+    target >= 0, target <= markers.length(),
+    floor == strengthAt(events, coversAt(markers, target)),
+    locks.subseteq(0.to(LONGEST)), locks.forall(m => m <= events.length()),
+    erased.subseteq(1.to(LONGEST)), retired.subseteq(1.to(MARKERS)),
+  }
+  // What compaction keeps, what it erases, and that these leave nothing out.
+  val divided = and {
+    kept.forall(k => whole(k.over) and k.over.until == k.over.first + 1 and and {
+      span(k.over).intersect(erased) == Set(), not(retired.contains(k.over.first)),
+      proper(k.band),
+      span(k.over).forall(m => events[m - 1].leases == NONE or
+        (k.band.lo <= events[m - 1].leases.lo and events[m - 1].leases.hi <= k.band.hi)),
+      k.over.first == 0 or markers[k.over.first - 1].leases == NONE or
+        (k.band.lo <= markers[k.over.first - 1].leases.lo and markers[k.over.first - 1].leases.hi <= k.band.hi),
+      tasks.forall(r => k.over.first < r.first or k.over.first >= r.until),
+      locks.exists(m => m >= k.over.after and m < k.over.through),
+    }),
+    tasks.forall(whole),
+    // So there are no more of either than of markers.
+    kept.forall(k => kept.forall(j => j == k or j.over.first != k.over.first)),
+    tasks.forall(r => tasks.forall(q => q == r or q.until <= r.first or r.until <= q.first)),
+    1.to(MARKERS).forall(vp => vp < target implies or {
+      retired.contains(vp), kept.exists(k => k.over.first == vp), tasks.exists(r => vp >= r.first and vp < r.until),
+    }),
+    1.to(LONGEST).forall(m => m <= coversAt(markers, target) implies or {
+      erased.contains(m), kept.exists(k => span(k.over).contains(m)), tasks.exists(r => span(r).contains(m)),
+    }),
+    retired.forall(vp => vp < target), erased.forall(m => m <= coversAt(markers, target)),
+    locks.forall(m => base(m) >= target or kept.exists(k => k.over.after <= m and m < k.over.through)),
+  }
+  // What is gone was not needed, and never is again.
+  val ended = and {
+    confirmed.forall(l => leases.contains(l) or not(needed(l.strength))),
+    events.indices().forall(i => erased.contains(i + 1) or
+      confirmed.forall(l => inside(events[i].leases, l.strength) implies leases.contains(l))),
+    markers.indices().forall(i => retired.contains(i + 1) or and {
+      confirmed.forall(l => inside(markers[i].leases, l.strength) implies leases.contains(l)),
+      markers[i].roots.intersect(freed) == Set(),
+    }),
+    freed.forall(n => not(retained(n))),
+    (tasks == Set() and not(owed)) implies leases.forall(l => needed(l.strength)),
+  }
+  val inductive = and { typed, divided, ended }
+  action anywhere = {
+    nondet e: List[Event] = apalache::generate(5)
+    nondet m: List[Marker] = apalache::generate(3)
+    // Any choice of what there can be is far easier to solve for than as many of anything.
+    nondet co = tuples(NODES, STRENGTHS).map(l => { node: l._1, strength: l._2 }).powerset().oneOf()
+    nondet le = tuples(NODES, STRENGTHS).map(l => { node: l._1, strength: l._2 }).powerset().oneOf()
+    nondet lo = 0.to(LONGEST).powerset().oneOf()
+    nondet ke: Set[{ over: Range, band: Band }] = apalache::generate(3)
+    nondet ta: Set[Range] = apalache::generate(3)
+    nondet fr = NODES.powerset().oneOf()
+    nondet er = 1.to(LONGEST).powerset().oneOf()
+    nondet re = 1.to(MARKERS).powerset().oneOf()
+    nondet fl = STRENGTHS.oneOf()
+    nondet tg = 0.to(MARKERS).oneOf()
+    nondet ow = Set(true, false).oneOf()
+    all {
+      events' = e, markers' = m, leases' = le, confirmed' = co, locks' = lo, kept' = ke, tasks' = ta,
+      freed' = fr, erased' = er, retired' = re, floor' = fl, target' = tg, owed' = ow, happened' = Set(),
+      inductive,
+    }
+  }
 }

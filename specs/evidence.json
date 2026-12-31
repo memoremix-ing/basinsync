@@ -1,0 +1,1014 @@
+{
+ "epilogue": {
+  "spec": "f0f5d7e93826e93a",
+  "depths": {
+   "listed": "82b5e43e87743f86",
+   "init": {
+    "witnesses": {
+     "witness_conflict": 1,
+     "witness_raceLost": 4,
+     "witness_recovered": 4,
+     "witness_compacted": 5,
+     "witness_twoWriters": 6,
+     "witness_full": 7
+    },
+    "mutants": {
+     "creates over an existing entry": 4,
+     "answers 201 after 412": 4,
+     "counts tombstones as unpublished": 9,
+     "compacts out of order": 61,
+     "compacts the latest marker": 3,
+     "writes at the requested Viewpoint": 1
+    }
+   }
+  },
+  "mutants": {
+   "listed": "82b5e43e87743f86",
+   "seconds": 29
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 94
+  }
+ },
+ "timeline": {
+  "spec": "148bd9d4680e8066",
+  "depths": {
+   "listed": "d951b72c88875228",
+   "init": {
+    "witnesses": {
+     "witness_raceLost": 6,
+     "witness_twoInFlight": 4,
+     "witness_allRejected": 2,
+     "witness_ambiguous": 3,
+     "witness_probeFailed": 2,
+     "witness_caughtUp": 4,
+     "witness_fromAnchor": 7,
+     "witness_replaysBackup": 7,
+     "witness_lateAnchor": null,
+     "witness_repairsAnchor": 6,
+     "witness_repairsBeforeBackup": 8,
+     "witness_batchOfTwo": 4,
+     "witness_twoWriters": 6,
+     "witness_unknownOutcome": 3
+    },
+    "mutants": {
+     "publishes over an event": 46,
+     "acks before durability": 31,
+     "prepares without probing": 31,
+     "checks Viewpoints against the durable prefix": 45,
+     "publishes all-rejected batches": 47,
+     "prepares a third batch": 24,
+     "forgets all-rejected batches in the limit": 24,
+     "backs up behind an anchor": 34,
+     "backs up without repairing anchors": null,
+     "catches up with batches open": 31,
+     "skips the event after the anchor": 17,
+     "anchors unpublished state": null,
+     "anchors at its own event's Milestone": 17,
+     "anchors without publishing its event": 7,
+     "names the durable predecessor": 33,
+     "reports the applied Milestone with 201": 22,
+     "accepts every Viewpoint": 6,
+     "leaves a gap in Milestones": 12
+    }
+   }
+  },
+  "mutants": {
+   "listed": "d951b72c88875228",
+   "seconds": 225
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 461
+  }
+ },
+ "heap": {
+  "spec": "37d3f21954488a3a",
+  "depths": {
+   "listed": "dce6aed4b9e65181",
+   "init": {
+    "witnesses": {
+     "witness_stagedFirst": 3,
+     "witness_recursiveFree": 20,
+     "witness_reclaimed": 8,
+     "witness_idReused": 10,
+     "witness_lateDelete": 11,
+     "witness_staleAck": 8,
+     "witness_orphan": 9,
+     "witness_promoted": 8,
+     "witness_deepPromoted": 31,
+     "witness_signed": 11,
+     "witness_emptySigned": 2,
+     "witness_oldReclaimed": 33,
+     "witness_compactedShared": 25,
+     "witness_taskDone": 13
+    },
+    "mutants": {
+     "frees nodes that are still retained": 9,
+     "never frees": 11,
+     "erases unfreed nodes": 2,
+     "removes rows that hold children": 17,
+     "removes rows by id alone": 11,
+     "deletes every revision": 32,
+     "reserves freed nodes": 4,
+     "reserves over unusable children": 10,
+     "parents do not retain children": 6,
+     "commits without retaining roots": 11,
+     "commits unobserved roots": 4,
+     "commits freed roots": 5,
+     "queues no marking task": 1,
+     "queues no sweeping task": 2,
+     "finishes sweeping early": 4,
+     "marks parents first": 21,
+     "promotes parents first": 32,
+     "promotes unmarked nodes": 10,
+     "deletes young before copying": 15,
+     "records promotion without the copy": 7,
+     "signs before promotion": 10,
+     "completes unsigned tasks": 9,
+     "compacts while nodes are being promoted": 43,
+     "reclaims the young object alone": 39,
+     "removes rows before the old object is gone": 35,
+     "releases a marker's nodes before its sign is gone": 33,
+     "releases the marker that stays": 6,
+     "forgets a marker that still has nodes": 45
+    }
+   }
+  },
+  "mutants": {
+   "listed": "dce6aed4b9e65181",
+   "seconds": 208
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 289
+  }
+ },
+ "rsocket": {
+  "spec": "601a76708fbddf05",
+  "depths": {
+   "listed": "818b8523d8b1c50a",
+   "init": {
+    "witnesses": {
+     "witness_refused": 2,
+     "witness_reassembled": 5,
+     "witness_serverRequest": 4,
+     "witness_halfCancel": null,
+     "witness_lateCancel": 7,
+     "witness_overrun": 7,
+     "witness_strayOnLive": 7,
+     "witness_drainRejected": 9,
+     "witness_channelCompletes": null,
+     "witness_streamRefilled": 33,
+     "witness_quietOpen": 4
+    },
+    "mutants": {
+     "handles requests before accepting the SETUP": 4,
+     "sends without credit": 3,
+     "charges credit per fragment": null,
+     "replaces credit instead of adding to it": 18,
+     "delivers a payload's first fragment": 23,
+     "a requester keeps sending after its CANCEL": 6,
+     "a responder's CANCEL ends the whole channel": null,
+     "ignores a requester's CANCEL once it completed": 7,
+     "an ERROR ends only the peer's side": null,
+     "accepts payloads after COMPLETE": null,
+     "accepts a request on a stream in use": 23,
+     "accepts a request on its own stream number": 18,
+     "a refusal closes an accepted connection": 11,
+     "processes a request it rejects": 23,
+     "leaks a fire-and-forget stream": 30,
+     "never answers a PING": 18,
+     "forgets streams still live when it closes": 6
+    }
+   },
+   "start_valid": {
+    "witnesses": {
+     "witness_refused": 3,
+     "witness_reassembled": 5,
+     "witness_serverRequest": 4,
+     "witness_halfCancel": null,
+     "witness_lateCancel": 7,
+     "witness_overrun": 9,
+     "witness_strayOnLive": 5,
+     "witness_drainRejected": 6,
+     "witness_channelCompletes": 35,
+     "witness_streamRefilled": 28,
+     "witness_quietOpen": 4
+    },
+    "mutants": {
+     "handles requests before accepting the SETUP": 4,
+     "sends without credit": 2,
+     "charges credit per fragment": null,
+     "replaces credit instead of adding to it": 17,
+     "delivers a payload's first fragment": 32,
+     "a requester keeps sending after its CANCEL": 7,
+     "a responder's CANCEL ends the whole channel": null,
+     "ignores a requester's CANCEL once it completed": 6,
+     "an ERROR ends only the peer's side": 26,
+     "accepts payloads after COMPLETE": 10,
+     "accepts a request on a stream in use": 14,
+     "accepts a request on its own stream number": 12,
+     "a refusal closes an accepted connection": 18,
+     "processes a request it rejects": 17,
+     "leaks a fire-and-forget stream": 30,
+     "never answers a PING": 38,
+     "forgets streams still live when it closes": 19
+    }
+   },
+   "start_channel": {
+    "witnesses": {
+     "witness_refused": null,
+     "witness_reassembled": 3,
+     "witness_serverRequest": 2,
+     "witness_halfCancel": 2,
+     "witness_lateCancel": 3,
+     "witness_overrun": 3,
+     "witness_strayOnLive": 1,
+     "witness_drainRejected": 3,
+     "witness_channelCompletes": 5,
+     "witness_streamRefilled": 29,
+     "witness_quietOpen": 0
+    },
+    "mutants": {
+     "handles requests before accepting the SETUP": null,
+     "sends without credit": 5,
+     "charges credit per fragment": 7,
+     "replaces credit instead of adding to it": 4,
+     "delivers a payload's first fragment": 12,
+     "a requester keeps sending after its CANCEL": 7,
+     "a responder's CANCEL ends the whole channel": 2,
+     "ignores a requester's CANCEL once it completed": 6,
+     "an ERROR ends only the peer's side": 2,
+     "accepts payloads after COMPLETE": 3,
+     "accepts a request on a stream in use": 15,
+     "accepts a request on its own stream number": 14,
+     "a refusal closes an accepted connection": 24,
+     "processes a request it rejects": 24,
+     "leaks a fire-and-forget stream": 2,
+     "never answers a PING": 19,
+     "forgets streams still live when it closes": 9
+    }
+   }
+  },
+  "mutants": {
+   "listed": "818b8523d8b1c50a",
+   "seconds": 384
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 292
+  }
+ },
+ "deltaflow": {
+  "spec": "79ce4d308bb934e5",
+  "depths": {
+   "listed": "2a22e043589c6a9d",
+   "init": {
+    "witnesses": {
+     "witness_pipelined": 29,
+     "witness_twoInFlight": 14,
+     "witness_batchOfTwo": 9,
+     "witness_together": 4,
+     "witness_raceLost": 54,
+     "witness_wrongId": 37,
+     "witness_partialMatch": 30,
+     "witness_mixed": 37,
+     "witness_confirmed": 18,
+     "witness_landedUnknown": 9,
+     "witness_confirmRefused": 61,
+     "witness_unknownSuccess": 5,
+     "witness_resolved": 19,
+     "witness_backedUp": null,
+     "witness_resumed": 53,
+     "witness_secondOrder": 45,
+     "witness_wholeDelta": 44,
+     "witness_tail": null
+    },
+    "mutants": {
+     "checks Milestones without update ids": 34,
+     "decides against the published prefix": 19,
+     "publishes over an event": 69,
+     "answers before publication": 18,
+     "answers null feeds from a stale server": 15,
+     "answers null feeds behind an open batch": 20,
+     "publishes null feeds": 12,
+     "prepares a third batch": 52,
+     "catches up with batches open": 13,
+     "a conflict reports the Milestone alone": 29,
+     "counts planned BulkOrders as uploaded": 54,
+     "uploads before the plan is published": 33,
+     "plans while another plan is open": null,
+     "plans from the last uploaded BulkOrder": 41,
+     "records BulkOrders it has not found": 17,
+     "appends to the Flows that match": 3,
+     "covers an event that isn't there": 7,
+     "commits a backup before its BulkOrders are recorded": 53,
+     "a backup covers part of a BulkOrder": null,
+     "ends a BulkOrder inside a delta": 39,
+     "plans events that are not published": 3,
+     "gives a BulkOrder its first update id": 39
+    }
+   }
+  },
+  "mutants": {
+   "listed": "2a22e043589c6a9d",
+   "seconds": 671
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 1096
+  }
+ },
+ "follower": {
+  "spec": "59dfb6b047ada252",
+  "depths": {
+   "listed": "4df50434787d4ab7",
+   "init": {
+    "witnesses": {
+     "witness_lostBatch": 6,
+     "witness_proxied": null,
+     "witness_updated": 15,
+     "witness_handedBack": null,
+     "witness_redirected": 5,
+     "witness_askedFollower": null,
+     "witness_tookOver": 3,
+     "witness_unknownSuccess": 4,
+     "witness_twoLeaders": 6,
+     "witness_filledGap": 20,
+     "witness_newLeader": 22
+    },
+    "mutants": {
+     "overwrites an event": 14,
+     "answers before the event is written": 18,
+     "takes another server's event for its own": 6,
+     "hands back a batch that was written": 8,
+     "forwards again after losing contact": null,
+     "hands back requests it still holds": null,
+     "keeps unpublished state": 14,
+     "leads without rebuilding": 25,
+     "applies updates across a gap": null,
+     "applies updates it already has": 14,
+     "keeps followers after losing": null,
+     "follows a server that only follows": 17
+    }
+   },
+   "start_following": {
+    "witnesses": {
+     "witness_lostBatch": 3,
+     "witness_proxied": 3,
+     "witness_updated": 4,
+     "witness_handedBack": 2,
+     "witness_redirected": 3,
+     "witness_askedFollower": null,
+     "witness_tookOver": 2,
+     "witness_unknownSuccess": 2,
+     "witness_twoLeaders": 0,
+     "witness_filledGap": 5,
+     "witness_newLeader": 4
+    },
+    "mutants": {
+     "overwrites an event": 8,
+     "answers before the event is written": 1,
+     "takes another server's event for its own": 4,
+     "hands back a batch that was written": 3,
+     "forwards again after losing contact": 3,
+     "hands back requests it still holds": 8,
+     "keeps unpublished state": 6,
+     "leads without rebuilding": 7,
+     "applies updates across a gap": null,
+     "applies updates it already has": 7,
+     "keeps followers after losing": 2,
+     "follows a server that only follows": 7
+    }
+   },
+   "start_behind": {
+    "witnesses": {
+     "witness_lostBatch": null,
+     "witness_proxied": 14,
+     "witness_updated": 1,
+     "witness_handedBack": null,
+     "witness_redirected": 8,
+     "witness_askedFollower": null,
+     "witness_tookOver": 2,
+     "witness_unknownSuccess": 4,
+     "witness_twoLeaders": 1,
+     "witness_filledGap": 3,
+     "witness_newLeader": 8
+    },
+    "mutants": {
+     "overwrites an event": null,
+     "answers before the event is written": 25,
+     "takes another server's event for its own": null,
+     "hands back a batch that was written": 8,
+     "forwards again after losing contact": null,
+     "hands back requests it still holds": null,
+     "keeps unpublished state": null,
+     "leads without rebuilding": 9,
+     "applies updates across a gap": 2,
+     "applies updates it already has": 3,
+     "keeps followers after losing": null,
+     "follows a server that only follows": 7
+    }
+   },
+   "start_outdated": {
+    "witnesses": {
+     "witness_lostBatch": null,
+     "witness_proxied": null,
+     "witness_updated": null,
+     "witness_handedBack": null,
+     "witness_redirected": 2,
+     "witness_askedFollower": 1,
+     "witness_tookOver": 2,
+     "witness_unknownSuccess": null,
+     "witness_twoLeaders": 2,
+     "witness_filledGap": null,
+     "witness_newLeader": 3
+    },
+    "mutants": {
+     "overwrites an event": null,
+     "answers before the event is written": null,
+     "takes another server's event for its own": null,
+     "hands back a batch that was written": null,
+     "forwards again after losing contact": null,
+     "hands back requests it still holds": null,
+     "keeps unpublished state": null,
+     "leads without rebuilding": 5,
+     "applies updates across a gap": null,
+     "applies updates it already has": null,
+     "keeps followers after losing": null,
+     "follows a server that only follows": 5
+    }
+   }
+  },
+  "mutants": {
+   "listed": "4df50434787d4ab7",
+   "seconds": 644
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 694
+  }
+ },
+ "auth": {
+  "spec": "ee3d635a949c9e90",
+  "depths": {
+   "listed": "636ce7a5219292fe",
+   "init": {
+    "witnesses": {
+     "witness_revoked": 10,
+     "witness_statusFromBefore": 11,
+     "witness_forgotten": 4,
+     "witness_severalMade": 15
+    },
+    "mutants": {
+     "decides without a probe": 5,
+     "refuses a status without a probe": 5,
+     "a status shows more than its grants cover": 5,
+     "ignores the changes before it": 3,
+     "changes from behind": 2
+    }
+   }
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 115
+  },
+  "mutants": {
+   "listed": "636ce7a5219292fe",
+   "seconds": 16
+  }
+ },
+ "reads": {
+  "spec": "1fcd405602f836e8",
+  "depths": {
+   "listed": "30e2a232295e84a1",
+   "init": {
+    "witnesses": {
+     "witness_linkThenDisk": 25,
+     "witness_midway": 59,
+     "witness_diskOverPlanned": 5,
+     "witness_moved": 18,
+     "witness_behind": 8,
+     "witness_cutOff": 7,
+     "witness_conflict": 4,
+     "witness_done": 6,
+     "witness_through": 7,
+     "witness_recovered": 17
+    },
+    "mutants": {
+     "links to a BulkOrder that may not be there": 7,
+     "refuses from before the request": 3,
+     "ends from before the request": 5,
+     "reuses the last request's probe": 6,
+     "shows events without checking the grant again": 3,
+     "a backup forgets events that it doesn't cover": 3,
+     "backs up before every event has a BulkOrder": 2,
+     "serves from a backup before the event that makes it one": 19,
+     "links to a whole BulkOrder from its middle": 21,
+     "gives more than was asked for": 5,
+     "a tail ends once caught up": 4
+    }
+   }
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 162
+  },
+  "mutants": {
+   "listed": "30e2a232295e84a1",
+   "seconds": 78
+  }
+ },
+ "leases": {
+  "spec": "2ece952866563495",
+  "depths": {
+   "listed": "58f947f32f850bb3",
+   "init": {
+    "witnesses": {
+     "witness_freed": 32,
+     "witness_later": null,
+     "witness_kept": null,
+     "witness_released": 12,
+     "witness_midDelta": 7,
+     "witness_leasedAgain": 34,
+     "witness_abandoned": 29,
+     "witness_left": null,
+     "witness_owed": 11
+    },
+    "mutants": {
+     "releases what later events rely on": 10,
+     "releases leases as strong as the floor": 1,
+     "a delta's first event raises the strength": null,
+     "ignores the weakest lease that a delta relies on": null,
+     "ignores a strength below the Flow's": 2,
+     "reserves by a lease that is too weak": 50,
+     "covers less than the marker before": 11,
+     "ends the last task with leases left": 47,
+     "frees a node that is still leased": 39,
+     "releases leases before the events are erased": null,
+     "releases leases that another task's events rely on": null,
+     "releases leases that a marker to be retired relies on": null,
+     "keeps a marker without the leases that it relies on": null,
+     "ignores the weakest lease that a marker relies on": 14,
+     "releases what a kept event relies on": null,
+     "keeps only the weakest leases of a range": null,
+     "releases the marker that stays": 3
+    }
+   },
+   "start_locked": {
+    "witnesses": {
+     "witness_freed": 5,
+     "witness_later": 3,
+     "witness_kept": null,
+     "witness_released": 11,
+     "witness_midDelta": null,
+     "witness_leasedAgain": 6,
+     "witness_abandoned": null,
+     "witness_left": null,
+     "witness_owed": 3
+    },
+    "mutants": {
+     "releases what later events rely on": 4,
+     "releases leases as strong as the floor": 0,
+     "a delta's first event raises the strength": null,
+     "ignores the weakest lease that a delta relies on": 4,
+     "ignores a strength below the Flow's": 1,
+     "reserves by a lease that is too weak": 10,
+     "covers less than the marker before": null,
+     "ends the last task with leases left": 3,
+     "frees a node that is still leased": 6,
+     "releases leases before the events are erased": 2,
+     "releases leases that another task's events rely on": 5,
+     "releases leases that a marker to be retired relies on": null,
+     "keeps a marker without the leases that it relies on": null,
+     "ignores the weakest lease that a marker relies on": null,
+     "releases what a kept event relies on": 3,
+     "keeps only the weakest leases of a range": 5,
+     "releases the marker that stays": 2
+    }
+   },
+   "start_left": {
+    "witnesses": {
+     "witness_freed": 15,
+     "witness_later": 13,
+     "witness_kept": null,
+     "witness_released": 11,
+     "witness_midDelta": 4,
+     "witness_leasedAgain": 11,
+     "witness_abandoned": 8,
+     "witness_left": 2,
+     "witness_owed": 3
+    },
+    "mutants": {
+     "releases what later events rely on": 3,
+     "releases leases as strong as the floor": 0,
+     "a delta's first event raises the strength": null,
+     "ignores the weakest lease that a delta relies on": 35,
+     "ignores a strength below the Flow's": 1,
+     "reserves by a lease that is too weak": 24,
+     "covers less than the marker before": 3,
+     "ends the last task with leases left": 9,
+     "frees a node that is still leased": 7,
+     "releases leases before the events are erased": 4,
+     "releases leases that another task's events rely on": 7,
+     "releases leases that a marker to be retired relies on": 13,
+     "keeps a marker without the leases that it relies on": 3,
+     "ignores the weakest lease that a marker relies on": 19,
+     "releases what a kept event relies on": 4,
+     "keeps only the weakest leases of a range": null,
+     "releases the marker that stays": 3
+    }
+   }
+  },
+  "mutants": {
+   "listed": "58f947f32f850bb3",
+   "seconds": 860
+  },
+  "proof": {
+   "seconds": 537
+  },
+  "simulation": {
+   "samples": 2000,
+   "seconds": 404
+  },
+  "proof mutants": {
+   "listed": "58f947f32f850bb3",
+   "seconds": 1646
+  }
+ },
+ "compaction": {
+  "spec": "fc4f78eaaa1643cc",
+  "depths": {
+   "listed": "6e80c9d240e73068",
+   "init": {
+    "witnesses": {
+     "witness_finished": 72,
+     "witness_split": null,
+     "witness_emptied": 23,
+     "witness_late": 43,
+     "witness_again": 31,
+     "witness_released": 50,
+     "witness_kept": 41,
+     "witness_noEvents": 35,
+     "witness_overlap": 22
+    },
+    "mutants": {
+     "deletes a BulkOrder that isn't shortened yet": 26,
+     "begins before BulkOrders have what the marker covers": null,
+     "begins before the marker that stays is in the Epilogue": 4,
+     "begins with promotions under way": 4,
+     "shortens a BulkOrder that was shortened since": 22,
+     "starts the next BulkOrder after what is kept, not after what is erased": 60,
+     "loses the events before the range": 41,
+     "the last LIST takes what is kept too": 64,
+     "retires markers before the events after them": 30,
+     "forgets a marker that still has a sign": 22,
+     "a task ends with markers left": 23,
+     "a task ends with BulkOrders left": 44,
+     "erases what a lock keeps": 32,
+     "locks what a round went past": 30,
+     "replaces a tombstone": 17
+    }
+   },
+   "start_shared": {
+    "witnesses": {
+     "witness_finished": 58,
+     "witness_split": 63,
+     "witness_emptied": null,
+     "witness_late": null,
+     "witness_again": null,
+     "witness_released": null,
+     "witness_kept": null,
+     "witness_noEvents": null,
+     "witness_overlap": 2
+    },
+    "mutants": {
+     "deletes a BulkOrder that isn't shortened yet": 2,
+     "begins before BulkOrders have what the marker covers": null,
+     "begins before the marker that stays is in the Epilogue": null,
+     "begins with promotions under way": null,
+     "shortens a BulkOrder that was shortened since": 1,
+     "starts the next BulkOrder after what is kept, not after what is erased": null,
+     "loses the events before the range": 3,
+     "the last LIST takes what is kept too": 13,
+     "retires markers before the events after them": 1,
+     "forgets a marker that still has a sign": 50,
+     "a task ends with markers left": 67,
+     "a task ends with BulkOrders left": 12,
+     "erases what a lock keeps": 13,
+     "locks what a round went past": 15,
+     "replaces a tombstone": 22
+    }
+   },
+   "start_unarchived": {
+    "witnesses": {
+     "witness_finished": 26,
+     "witness_split": null,
+     "witness_emptied": 8,
+     "witness_late": 23,
+     "witness_again": 22,
+     "witness_released": 32,
+     "witness_kept": 12,
+     "witness_noEvents": null,
+     "witness_overlap": 11
+    },
+    "mutants": {
+     "deletes a BulkOrder that isn't shortened yet": 8,
+     "begins before BulkOrders have what the marker covers": 2,
+     "begins before the marker that stays is in the Epilogue": null,
+     "begins with promotions under way": null,
+     "shortens a BulkOrder that was shortened since": 6,
+     "starts the next BulkOrder after what is kept, not after what is erased": 21,
+     "loses the events before the range": 13,
+     "the last LIST takes what is kept too": 36,
+     "retires markers before the events after them": 6,
+     "forgets a marker that still has a sign": 50,
+     "a task ends with markers left": 35,
+     "a task ends with BulkOrders left": 5,
+     "erases what a lock keeps": 17,
+     "locks what a round went past": 23,
+     "replaces a tombstone": 48
+    }
+   }
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 768
+  },
+  "mutants": {
+   "listed": "6e80c9d240e73068",
+   "seconds": 135
+  }
+ },
+ "branching": {
+  "spec": "9bfe70bfb269840f",
+  "depths": {
+   "listed": "97a550636491fe08",
+   "init": {
+    "witnesses": {
+     "witness_chain": 3,
+     "witness_parent": 7,
+     "witness_moved": 8,
+     "witness_settled": 6,
+     "witness_released": 10,
+     "witness_late": 7,
+     "witness_again": 9,
+     "witness_several": null,
+     "witness_around": 12,
+     "witness_unmarked": 6
+    },
+    "mutants": {
+     "keeps what a branch was first to be read from": 5,
+     "begins by locks that have changed": 10,
+     "leaves a kept range behind its last lock": 8,
+     "forgets that a kept range has another lock": 14,
+     "lets a first marker cover the branch's own events": 4,
+     "branches from what is erased": 12,
+     "keeps a marker that covers later events": 3,
+     "branches at the end of a kept range": null,
+     "erases from a stretch's first marker on, not after it": 11,
+     "keeps no lock for a branch": 1
+    }
+   },
+   "start_kept": {
+    "witnesses": {
+     "witness_chain": 2,
+     "witness_parent": 2,
+     "witness_moved": 9,
+     "witness_settled": 0,
+     "witness_released": 4,
+     "witness_late": 1,
+     "witness_again": 7,
+     "witness_several": null,
+     "witness_around": 13,
+     "witness_unmarked": null
+    },
+    "mutants": {
+     "keeps what a branch was first to be read from": 5,
+     "begins by locks that have changed": 15,
+     "leaves a kept range behind its last lock": 1,
+     "forgets that a kept range has another lock": 3,
+     "lets a first marker cover the branch's own events": 3,
+     "branches from what is erased": 2,
+     "keeps a marker that covers later events": 0,
+     "branches at the end of a kept range": 2,
+     "erases from a stretch's first marker on, not after it": 20,
+     "keeps no lock for a branch": 1
+    }
+   },
+   "start_two": {
+    "witnesses": {
+     "witness_chain": null,
+     "witness_parent": null,
+     "witness_moved": null,
+     "witness_settled": 2,
+     "witness_released": 5,
+     "witness_late": null,
+     "witness_again": 5,
+     "witness_several": 2,
+     "witness_around": 3,
+     "witness_unmarked": null
+    },
+    "mutants": {
+     "keeps what a branch was first to be read from": null,
+     "begins by locks that have changed": 3,
+     "leaves a kept range behind its last lock": 3,
+     "forgets that a kept range has another lock": null,
+     "lets a first marker cover the branch's own events": null,
+     "branches from what is erased": null,
+     "keeps a marker that covers later events": 0,
+     "branches at the end of a kept range": null,
+     "erases from a stretch's first marker on, not after it": 3,
+     "keeps no lock for a branch": null
+    }
+   }
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 367
+  },
+  "mutants": {
+   "listed": "97a550636491fe08",
+   "seconds": 193
+  }
+ },
+ "branch_leases": {
+  "spec": "d7105eb5b435d048",
+  "depths": {
+   "listed": "ae65536e7ae3125c",
+   "init": {
+    "witnesses": {
+     "witness_left": null,
+     "witness_owned": 62,
+     "witness_unleased": 15,
+     "witness_chain": 31,
+     "witness_freed": null
+    },
+    "mutants": {
+     "keeps a marker without the leases that it leaves nodes to": null,
+     "a marker leaves a node to a lease that its Flow has passed": 19,
+     "a marker leaves a node to a lease that it does not state": null,
+     "an event relies on another Flow's lease": null,
+     "a marker leaves a node to another Flow's lease": null,
+     "the first marker of a branch leaves out what it inherited": null,
+     "an event relies on a lease that it does not declare": null,
+     "an event refers to a node that was dropped before": null,
+     "a branch starts no stronger than its source": 2,
+     "compacting a Flow releases another's leases": 30,
+     "releases what the kept events rely on": null,
+     "erases the events that a branch goes on from": 25,
+     "forgets a branch of a branch": 21
+    }
+   },
+   "start_left": {
+    "witnesses": {
+     "witness_left": 2,
+     "witness_owned": 6,
+     "witness_unleased": 6,
+     "witness_chain": 10,
+     "witness_freed": null
+    },
+    "mutants": {
+     "keeps a marker without the leases that it leaves nodes to": 2,
+     "a marker leaves a node to a lease that its Flow has passed": null,
+     "a marker leaves a node to a lease that it does not state": 2,
+     "an event relies on another Flow's lease": 16,
+     "a marker leaves a node to another Flow's lease": null,
+     "the first marker of a branch leaves out what it inherited": 3,
+     "an event relies on a lease that it does not declare": null,
+     "an event refers to a node that was dropped before": null,
+     "a branch starts no stronger than its source": 2,
+     "compacting a Flow releases another's leases": 15,
+     "releases what the kept events rely on": 2,
+     "erases the events that a branch goes on from": null,
+     "forgets a branch of a branch": 11
+    }
+   },
+   "start_chain": {
+    "witnesses": {
+     "witness_left": null,
+     "witness_owned": 8,
+     "witness_unleased": 6,
+     "witness_chain": 23,
+     "witness_freed": null
+    },
+    "mutants": {
+     "keeps a marker without the leases that it leaves nodes to": 2,
+     "a marker leaves a node to a lease that its Flow has passed": null,
+     "a marker leaves a node to a lease that it does not state": null,
+     "an event relies on another Flow's lease": null,
+     "a marker leaves a node to another Flow's lease": null,
+     "the first marker of a branch leaves out what it inherited": 3,
+     "an event relies on a lease that it does not declare": null,
+     "an event refers to a node that was dropped before": null,
+     "a branch starts no stronger than its source": null,
+     "compacting a Flow releases another's leases": 21,
+     "releases what the kept events rely on": 2,
+     "erases the events that a branch goes on from": 15,
+     "forgets a branch of a branch": 17
+    }
+   }
+  },
+  "mutants": {
+   "listed": "ae65536e7ae3125c",
+   "seconds": 3753
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 1369
+  }
+ },
+ "kernel": {
+  "spec": "27c45fd36a5def3a",
+  "depths": {
+   "listed": "6800e8b036db4162",
+   "init": {
+    "witnesses": {
+     "witness_unsure": null,
+     "witness_lost": 4,
+     "witness_late": 58,
+     "witness_straddles": null,
+     "witness_reloads": null,
+     "witness_overtaken": 33,
+     "witness_twice": 65
+    },
+    "mutants": {
+     "an evicted Milestone is left empty": null,
+     "everything asked for is evicted, whatever is backed up": 4,
+     "a round trusts a backup's images": 10,
+     "whoever finds a tombstone has its request made again": null,
+     "images go before their root": 22,
+     "the backup that a round is for is retired too": 10,
+     "BulkOrders that end later stay": null,
+     "a round ends with events left": 7
+    }
+   },
+   "start_unsure": {
+    "witnesses": {
+     "witness_unsure": 3,
+     "witness_lost": 3,
+     "witness_late": 16,
+     "witness_straddles": 17,
+     "witness_reloads": null,
+     "witness_overtaken": 7,
+     "witness_twice": 43
+    },
+    "mutants": {
+     "an evicted Milestone is left empty": 3,
+     "everything asked for is evicted, whatever is backed up": 6,
+     "a round trusts a backup's images": 13,
+     "whoever finds a tombstone has its request made again": 30,
+     "images go before their root": 2,
+     "the backup that a round is for is retired too": 3,
+     "BulkOrders that end later stay": 6,
+     "a round ends with events left": 2
+    }
+   },
+   "start_loading": {
+    "witnesses": {
+     "witness_unsure": null,
+     "witness_lost": 55,
+     "witness_late": 38,
+     "witness_straddles": null,
+     "witness_reloads": 5,
+     "witness_overtaken": 11,
+     "witness_twice": 23
+    },
+    "mutants": {
+     "an evicted Milestone is left empty": 8,
+     "everything asked for is evicted, whatever is backed up": 4,
+     "a round trusts a backup's images": 7,
+     "whoever finds a tombstone has its request made again": null,
+     "images go before their root": 2,
+     "the backup that a round is for is retired too": 3,
+     "BulkOrders that end later stay": null,
+     "a round ends with events left": 4
+    }
+   }
+  },
+  "simulation": {
+   "samples": 20000,
+   "seconds": 233
+  },
+  "mutants": {
+   "listed": "6800e8b036db4162",
+   "seconds": 173
+  }
+ },
+ "orders": {
+  "spec": "3a54a18fcab613b3",
+  "simulation": {
+   "samples": 20000,
+   "seconds": 10
+  },
+  "live": {
+   "seconds": 67
+  },
+  "mutants": {
+   "listed": "01ba0164aeba7a96",
+   "seconds": 776
+  }
+ }
+}

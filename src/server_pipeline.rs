@@ -109,6 +109,8 @@ macro_rules! progress {
 #[cfg(test)]
 mod mbt;
 #[cfg(test)]
+pub(crate) use mbt::backup_waits;
+#[cfg(test)]
 mod tests;
 fn submission_outcome<T>(
     result: &std::result::Result<T, Failure>,

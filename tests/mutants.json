@@ -423,7 +423,7 @@
   },
   {
     "name": "follower: strangers are served",
-    "edits": [["src/server_role.rs", "            EndpointRecord::exists(&self.bucket, &follower).await?,", "            true || EndpointRecord::exists(&self.bucket, &follower).await?,"]],
+    "edits": [["src/server_role.rs", "ensure!(self.knows(&follower).await?,", "ensure!(self.knows(&follower).await? || true,"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::strangers_are_refused"]
   },
   {
@@ -1318,7 +1318,7 @@
   {
     "name": "compaction: a round does not raise its Flow's strength",
     "edits": [["src/turso/compaction.rs", "floor=max(floor,excluded.floor)", "floor=floor"]],
-    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"]
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::every_round_ends_leases"]
   },
   {
     "name": "compaction: a repeated request is recorded again",
@@ -1689,5 +1689,61 @@
     "name": "branching: leases go before the markers that rely on them",
     "edits": [["src/turso/compaction.rs", " || !markers(conn, flow, &erasure, 1)?.is_empty() {", " {"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::leases_wait_for_the_markers_that_rely_on_them"]
+  },
+  {
+    "name": "pipeline: a write that failed is answered as published",
+    "edits": [["src/server_pipeline.rs", "batch.finish(false, &prefix);\n                                return Err(error);", "batch.finish(true, &prefix);\n                                return Err(error);"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::a_lost_race_only_changes_who_answers"]
+  },
+  {
+    "name": "pipeline: a status looks at nothing first",
+    "edits": [["src/server_pipeline.rs", ".is_none_or(|last| started.duration_since(last)", ".is_some_and(|last| started.duration_since(last)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_state_a_milestone_that_has_what_they_say"]
+  },
+  {
+    "name": "pipeline: a server that has published all looks for no other's events",
+    "edits": [["src/server_pipeline.rs", "if before_write\n            ||", "if (before_write && self.last_probe.is_none())\n            ||"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_account_for_other_servers"]
+  },
+  {
+    "name": "pipeline: a backup has what is not published",
+    "edits": [["src/server_pipeline.rs", "let mut update = None;\n                    let next = match", "let mut update = None;\n                    if let Some(snapshot) = &snapshot { backups.send_replace(Some(snapshot.clone())); }\n                    let next = match"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::backups_leave_out_what_is_not_published"]
+  },
+  {
+    "name": "pipeline: a refusal needs no look at what others published",
+    "edits": [["src/server_pipeline.rs", "if draft.commands().is_empty() && !fresh {", "if draft.commands().is_empty() && !fresh && batch.is_empty() {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_account_for_other_servers"]
+  },
+  {
+    "name": "pipeline: an answer has the Milestone before its event",
+    "edits": [["src/server_pipeline.rs", "let advanced = next != prefix;", "let advanced = next != prefix;\n                    let before = prefix.clone();"],
+      ["src/server_pipeline.rs", "batch.finish(true, &prefix);", "batch.finish(true, &before);"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_state_a_milestone_that_has_what_they_say"]
+  },
+  {
+    "name": "replay: the first of a page's writes stays",
+    "edits": [["src/turso/wal.rs", "transaction.insert(fw(0) as u64, frame[24..].to_vec());", "transaction.entry(fw(0) as u64).or_insert(frame[24..].to_vec());"]],
+    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+  },
+  {
+    "name": "replay: pages past a file's end stay",
+    "edits": [["src/turso/wal.rs", "pages.retain(|&number, _| number <= fw(4) as u64);", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+  },
+  {
+    "name": "replay: a damaged page is taken",
+    "edits": [["src/turso/wal.rs", "ensure!(crc == (fw(16), fw(20)), \"WAL frame checksum\");", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+  },
+  {
+    "name": "replay: pages that were not committed are taken",
+    "edits": [["src/turso/wal.rs", "ensure!(committed && transaction.is_empty(), \"uncommitted WAL tail\");", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
+  },
+  {
+    "name": "replay: only the first of a log's segments is read",
+    "edits": [["src/turso/wal.rs", "for segment in &self.segments {", "for segment in self.segments.iter().take(1) {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::wal::tests::pages_are_the_last_committed_ones"]
   }
 ]

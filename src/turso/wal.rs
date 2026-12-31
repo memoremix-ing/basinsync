@@ -542,3 +542,87 @@ impl Writer {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A page's number and what fills it, and the file's pages if it ends a transaction.
+    type Write = (u32, u8, Option<u32>);
+    /// A WAL segment with these writes, as SQLite's file format describes it.
+    fn segment(salt: u64, writes: &[Write]) -> Vec<u8> {
+        let mut bytes = vec![];
+        for word in [0x377f0683u32, 3007000, PAGE_SIZE as u32, 0] {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.extend(salt.to_be_bytes());
+        let mut crc = checksum(&bytes, (0, 0), false);
+        bytes.extend([crc.0, crc.1].map(u32::to_be_bytes).concat());
+        for (page, filler, ends) in writes {
+            let head = [*page, ends.unwrap_or(0)].map(u32::to_be_bytes).concat();
+            let data = [*filler; PAGE_SIZE];
+            crc = checksum(&data, checksum(&head, crc, false), false);
+            bytes.extend(head);
+            bytes.extend(salt.to_be_bytes());
+            bytes.extend([crc.0, crc.1].map(u32::to_be_bytes).concat());
+            bytes.extend(data);
+        }
+        bytes
+    }
+    fn frames(segments: Vec<Vec<u8>>) -> Frames {
+        Frames {
+            format: "sqlite-wal/1".into(),
+            base: "1".into(),
+            milestone: "2".into(),
+            parent: None,
+            base_sha384: None,
+            segments: segments.into_iter().map(Blob).collect(),
+        }
+    }
+    fn transaction() -> impl Strategy<Value = Vec<Write>> {
+        (prop::collection::vec((1u32..6, any::<u8>()), 1..5), 1u32..6).prop_map(|(writes, size)| {
+            let last = writes.len() - 1;
+            let writes = writes.into_iter().enumerate();
+            writes
+                .map(|(n, (page, filler))| (page, filler, (n == last).then_some(size)))
+                .collect()
+        })
+    }
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(64)))]
+        /// The last write of each page stands, but for those past where a later commit ends the
+        /// file. Whatever is damaged, cut short, or not committed is refused whole.
+        #[test]
+        fn pages_are_the_last_committed_ones(
+            segments in prop::collection::vec(prop::collection::vec(transaction(), 1..4), 1..4),
+            damaged in any::<prop::sample::Index>(),
+            bit in 0u8..8,
+            tail in transaction(),
+        ) {
+            let mut expected = BTreeMap::new();
+            let mut size = 0;
+            for (page, filler, ends) in segments.iter().flatten().flatten() {
+                expected.insert(u64::from(*page), vec![*filler; PAGE_SIZE]);
+                if let Some(ends) = ends {
+                    size = *ends as usize;
+                    expected.retain(|page, _| *page <= size as u64);
+                }
+            }
+            let bytes: Vec<_> = (1..).zip(&segments).map(|(salt, s)| segment(salt, &s.concat())).collect();
+            prop_assert_eq!(frames(bytes.clone()).pages().unwrap(), (size * PAGE_SIZE, expected));
+
+            let mut last = bytes.last().unwrap().clone();
+            let at = damaged.index(last.len());
+            last[at] ^= 1 << bit;
+            prop_assert!(frames(vec![last.clone()]).pages().is_err(), "damage at byte {}", at);
+            last[at] ^= 1 << bit;
+            last.truncate(at);
+            prop_assert!(frames(vec![last]).pages().is_err(), "cut at byte {}", at);
+
+            let mut writes = segments[0].concat();
+            writes.extend(tail.into_iter().map(|(page, filler, _)| (page, filler, None)));
+            prop_assert!(frames(vec![segment(1, &writes)]).pages().is_err());
+        }
+    }
+}

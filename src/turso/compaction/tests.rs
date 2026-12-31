@@ -953,6 +953,33 @@ fn leases_wait_for_the_markers_that_rely_on_them() -> Result<()> {
     }
     model.finish()
 }
+/// Each round ends the leases weaker than its Flow was by the marker that stays, a later one more
+/// than the first.
+#[test]
+fn every_round_ends_leases() -> Result<()> {
+    let mut model = Model::new()?;
+    for (n, by) in (1..4).zip(0..) {
+        model.lease(0, &[n].into(), (None, by), false)?;
+    }
+    for round in 1..=2 {
+        model.feed(0, &[(1, None)])?;
+        model.commit(0, &BTreeSet::new(), [(Covers::All, None)])?;
+        model.world.settle()?;
+        model.ask(0, round)?;
+        while model.round(0, 1, false)? {
+            model.check()?;
+        }
+        model.world.settle()?;
+        for n in 1..4 {
+            assert_eq!(
+                model.live(n)?,
+                usize::from(n) > round,
+                "node {n}, round {round}"
+            );
+        }
+    }
+    model.finish()
+}
 /// Of the leases weaker than its Flow is by now, a kept range has those from the weakest that
 /// its events rely on to the strongest.
 #[test]

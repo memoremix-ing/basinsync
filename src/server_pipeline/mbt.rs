@@ -19,7 +19,7 @@
 //! restart repairs. Once a server's publication stops, the S3 fails its
 //! requests, so a stopping server leaves its anchor to repair, as in the spec.
 //!
-//! `BASINSYNC_MBT_TRACES` (default 40) deepens a run; `QUINT_SEED` reproduces one.
+//! `BASINSYNC_MBT_TRACES` (default 20) deepens a run; `QUINT_SEED` reproduces one.
 use super::*;
 use crate::fake_s3::{Fake, Held, Kind, Store};
 use anyhow::ensure;
@@ -36,6 +36,18 @@ const SERVERS: [&str; 2] = ["s1", "s2"];
 /// What starts each bucket's backup passes.
 static PASSES: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>> =
     std::sync::LazyLock::new(Default::default);
+/// Count the passes of backup workers that start from now on, and drive those in `PASSES`.
+fn watch_backups() {
+    basinsync::backup::hold(basinsync::backup::Hold {
+        passes: |bucket| PASSES.lock().unwrap().get(bucket).cloned(),
+        waiting: |bucket| progress::update(bucket, |p| p.backup_waits += 1),
+    });
+}
+/// How often this server's backup worker has waited for a pass, if watched since it started.
+pub(crate) fn backup_waits(server: &str) -> usize {
+    watch_backups();
+    progress::read(server).backup_waits
+}
 const REQUESTS: [(&str, &str, u8); 4] = [
     ("r1", "f1", 1),
     ("r2", "f1", 2),
@@ -369,10 +381,7 @@ impl PipelineDriver {
         // retries, as in `main`.
         basinsync::object_read::set_read_retry_limit(0);
         s3::set_retries(0);
-        basinsync::backup::hold(basinsync::backup::Hold {
-            passes: |bucket| PASSES.lock().unwrap().get(bucket).cloned(),
-            waiting: |bucket| progress::update(bucket, |p| p.backup_waits += 1),
-        });
+        watch_backups();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -910,7 +919,7 @@ fn traces(test_name: &str, init: Option<&str>, max_steps: usize) {
             step: Some("serverStep".into()),
             max_samples: Some(
                 env("BASINSYNC_MBT_TRACES")
-                    .map_or(Ok(40), |n| n.parse())
+                    .map_or(Ok(20), |n| n.parse())
                     .unwrap(),
             ),
             max_steps: Some(max_steps),

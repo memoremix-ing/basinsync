@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Each lint_tests.py rule fires on a seeded violation and passes clean trees."""
+import hashlib
 import json
 import tempfile
 import unittest
@@ -50,6 +51,29 @@ class Rules(unittest.TestCase):
         found = self.errors(**{"tests/clients/integration.ts": "await s3.send(new ListObjectsV2Command({}));\n"})
         self.assertIn("integration.ts:1: LIST outside listing.ts", found)
         self.assertIn("LIST outside", self.errors(**{"tests/clients/run-benchmark.ts": "paginateListObjectsV2({})\n"}))
+
+    def test_evidence(self):
+        spec = "module a {\n  val x = 1 // one\n}\n"
+        found = json.dumps({"a": {"spec": hashlib.sha256(b"module a { val x = 1 }").hexdigest()[:16]}})
+        self.assertEqual(self.errors(**{"specs/a.qnt": spec, "specs/evidence.json": found}), "")
+        changed = self.errors(**{"specs/a.qnt": spec.replace("= 1", "= 2"), "specs/evidence.json": found})
+        self.assertIn("a has changed since", changed)
+
+    def test_mutants(self):
+        def found(old="fn main", test="keeps_order", label="recovers"):
+            mutants = [{"name": "a", "edits": [["src/main.rs", old, ""]], "cargo": ["test", "--lib", f"x::{test}"]},
+                       {"name": "b", "edits": [], "scenarios": ["integration", label]}]
+            return self.errors(**{
+                "src/main.rs": "fn main() {}\nfn keeps_order() {}\n",
+                "tests/clients/integration.ts": 'import { committedKeys } from "./listing";\nscenario("it recovers");\nscenario(`it ${does} well`);\n',
+                "tests/mutants.json": json.dumps(mutants)})
+
+        self.assertEqual(found(), "")
+        self.assertEqual(found(label="it does well"), "")
+        self.assertIn("a: an edit matches src/main.rs 0 times", found(old="fn start"))
+        self.assertIn("a: an edit matches src/main.rs 2 times", found(old="fn "))
+        self.assertIn("no Rust test is named gone", found(test="gone"))
+        self.assertIn("no scenario 'halts'", found(label="halts"))
 
     def test_proptest(self):
         weak = "proptest! {\n#![proptest_config(Config::with_cases(8))]\n}\n"

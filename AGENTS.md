@@ -1,6 +1,7 @@
 [.docs/diy/0zg9/261121-durable-test-suites]: <.docs/diy/0zg9/261121-durable-test-suites/README.md>
 [AGENTS]: <docs/AGENTS.md>
 [README]: <.docs/README.md>
+[SKILL]: <.docs/skills/basinsync-test-assessment/SKILL.md>
 [development]: <.docs/development.md>
 [docs/turso-state]: <docs/turso-state.md>
 
@@ -31,8 +32,12 @@ Keep the test suites tight, focused, and durable; the reasons are in
   speed.
 - With each new test, add a mutant to `tests/mutants.json`;
   `scripts/mutants.py` shows the test fails when the behavior it guards breaks.
+- Weigh what a check shows against its cost with the *test assessment
+  skill*[~][SKILL] before adding one, before long or repeated runs, and
+  before reporting what one shows.
 - `scripts/lint_tests.py` checks the rest: both the Rust and TypeScript tests
   read every shared table in `tests/vectors/`, only `tests/clients/listing.ts`
   LISTs (VersityGW lists incomplete PUTs), proptest case counts honor
   `PROPTEST_CASES`, and every client script is a registered suite, a module,
   a benchmark, or a named tool, keeping experiments out of the default suite.
+  It also refuses recorded evidence of a spec that has changed since.

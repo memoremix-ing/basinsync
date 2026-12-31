@@ -7,6 +7,7 @@ python3 docs/skills/basinsync-doc-lint/scripts/check_docs.py docs .docs
 python3 docs/skills/basinsync-doc-lint/scripts/test_check_docs.py
 python3 scripts/lint_tests.py
 python3 scripts/test_lint_tests.py
+python3 scripts/test_mutants.py
 python3 specs/check.py
 mkdir -p .local/bin
 CGO_ENABLED=0 GOBIN="$PWD/.local/bin" go install github.com/versity/versitygw/cmd/versitygw@v1.11.0

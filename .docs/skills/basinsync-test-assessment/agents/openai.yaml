@@ -1,0 +1,4 @@
+interface:
+  display_name: "Test assessment"
+  short_description: "Weigh what a basinsync test, mutant, or spec check shows against what it costs"
+  default_prompt: "Use $basinsync-test-assessment before adding, repeating, or reporting a check."

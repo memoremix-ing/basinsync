@@ -116,6 +116,13 @@ the empty-reference ETag, so an entry is published once its bytes are there.
 The rooms' own proofs and specs are on their branches of the private
 *basinsync-cleanrooms*[~][basinsync-cleanrooms] repository.
 
+## Bounded checks and proofs
+
+Apalache verified most specs to a few steps, which is less than most of their
+witnesses and mutants need, so those results say little. `leases` is proven by
+induction instead, for any number of steps in its model. `specs/SPECS.md` has how
+far each goes, and how to prove another. A proof of a spec is still none of the server.
+
 ## RSocket
 
 The *RSocket*[~][rsocket] crate and its TypeScript client are new, so their evidence is
