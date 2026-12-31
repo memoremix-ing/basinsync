@@ -432,6 +432,7 @@ pub struct Station {
     settings: Settings,
     gate: Gate,
     recovery: basinsync::recovery::Config,
+    snapshots: watch::Sender<Option<timeline::Snapshot>>,
     published: watch::Sender<timeline::Prefix>,
     capacity: usize,
     peers: Option<Peers>,
@@ -444,6 +445,7 @@ impl Station {
         bucket: Site,
         settings: Settings,
         gate: Gate,
+        snapshots: watch::Sender<Option<timeline::Snapshot>>,
         state: &timeline::State,
         peers: Option<Peers>,
     ) -> Self {
@@ -454,6 +456,7 @@ impl Station {
             settings,
             gate,
             recovery: state.recovery.clone(),
+            snapshots,
             published: watch::Sender::new(state.prefix()),
             peers,
             terms: watch::Sender::new(Arc::new(Term {
@@ -554,6 +557,7 @@ impl Station {
         let worker = Worker {
             maintenance: queue.clone(),
             gate: self.gate.clone(),
+            snapshots: self.snapshots.clone(),
             bucket: self.bucket.clone(),
             state,
             settings: self.settings.clone(),
@@ -844,6 +848,7 @@ impl Tracker {
         let recovery = station.recovery.clone();
         let sources = Sources {
             published: station.published.clone(),
+            snapshots: station.snapshots.clone(),
             updates: collected,
             reached: target,
             asks: asked,
@@ -892,6 +897,7 @@ async fn catch_up(bucket: &Site, state: &mut timeline::State) -> Result<()> {
 
 struct Sources {
     published: watch::Sender<timeline::Prefix>,
+    snapshots: watch::Sender<Option<timeline::Snapshot>>,
     updates: mpsc::Receiver<Update>,
     reached: watch::Receiver<BigUint>,
     asks: mpsc::Receiver<CatchUp>,
@@ -905,14 +911,19 @@ async fn track(
 ) -> Result<timeline::State> {
     let Sources {
         published,
+        snapshots,
         mut updates,
         mut reached,
         mut asks,
         mut finish,
     } = sources;
-    let publish = |state: &timeline::State| published.send_replace(state.prefix());
+    let publish = |state: &mut timeline::State| {
+        published.send_replace(state.prefix());
+        snapshots.send_replace(state.snapshot()?);
+        Ok::<_, anyhow::Error>(())
+    };
     loop {
-        publish(&state);
+        publish(&mut state)?;
         let ahead = reached.borrow().clone();
         behind(ahead.max(state.milestone.clone()) - &state.milestone);
         let current = state.milestone.clone();
@@ -920,12 +931,12 @@ async fn track(
             biased;
             _ = &mut finish => {
                 catch_up(&bucket, &mut state).await?;
-                publish(&state);
+                publish(&mut state)?;
                 return Ok(state);
             }
             Some(ask) = asks.recv() => {
                 catch_up(&bucket, &mut state).await?;
-                publish(&state);
+                publish(&mut state)?;
                 let _ = ask.send(());
             }
             Some(update) = updates.recv() => {

@@ -29,6 +29,19 @@ pub async fn presign(bucket: &Bucket, key: &str, offset: u64, length: u64) -> Re
     .await
 }
 
+/// Part of the object that has this ETag.
+pub async fn presign_exact(
+    bucket: &Bucket,
+    key: &str,
+    etag: &str,
+    range: std::ops::Range<usize>,
+) -> Result<Access> {
+    ensure!(!range.is_empty(), "an empty HTTP byte range");
+    let range = format!("bytes={}-{}", range.start, range.end - 1);
+    let headers = BTreeMap::from([("If-Match".into(), etag.into()), ("Range".into(), range)]);
+    signed_get(bucket, key, headers).await
+}
+
 pub async fn presign_whole(bucket: &Bucket, key: &str) -> Result<Access> {
     signed_get(
         bucket,

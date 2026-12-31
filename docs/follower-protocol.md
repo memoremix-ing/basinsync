@@ -10,6 +10,7 @@
 [envbuf]: <glossary/envbuf.md>
 [epilogue-protocol]: <epilogue-protocol.md>
 [flexbuffers]: <glossary/flexbuffers.md>
+[flow-reads]: <flow-reads.md>
 [follower]: <glossary/follower.md>
 [iroh]: <glossary/iroh.md>
 [kernelspace]: <glossary/kernelspace.md>
@@ -228,7 +229,8 @@ API to *followers*[~][follower]. An HTTP request takes one stream: a
 `channel`, then deltaflow tuples one way and a `replied` for each, in order,
 the other; after one `null`, the rest are `null` too. The *leader*[~][leader] treats
 them as its own clients', with the same limits, and the *follower*[~][follower]
-grants its clients only the credit it can hold.
+grants its clients only the credit it can hold. It answers *reads of
+Flows*[~][flow-reads] itself.
 
 The *follower*[~][follower] keeps a request answered `null` for the next
 *leader*[~][leader], which may be itself. It never forwards one for another

@@ -14,6 +14,7 @@ mod fake_s3;
 mod feeds;
 pub mod flexbuffer;
 pub mod flow_orders;
+pub mod flow_reads;
 pub mod follower;
 pub mod heap;
 pub mod json0;

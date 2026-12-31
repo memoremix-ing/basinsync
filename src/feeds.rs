@@ -278,15 +278,18 @@ impl Version {
 pub struct Index(Vec<Arc<Version>>);
 impl Index {
     /// Read the Flow's events after `after`, for as long as `take` returns `true` and
-    /// the next is here.
+    /// the next is here. If the next has more than `most` bytes, and more than any that
+    /// share a row, return its length instead of reading it.
     pub fn walk(
         &self,
         spool: &Spool,
         flow: &str,
         after: &BigUint,
+        most: usize,
         mut take: impl FnMut(Found) -> Result<bool>,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
         let mut last = after.clone();
+        let mut larger = None;
         let mut wanted = true;
         for file in &self.0 {
             if !wanted {
@@ -304,6 +307,11 @@ impl Index {
                     (1..=part.count).map(move |n| (part, ends(n)))
                 });
                 for range in entry.ranges {
+                    if range.len() > most.max(2 * ROW) {
+                        larger = Some(range.len());
+                        wanted = false;
+                        return Ok(false);
+                    }
                     let piece = spool.piece(&(&entry.coordinate + range.start), range.len())?;
                     let bytes = piece.read()?;
                     for event in crate::envbuf::all(&bytes)? {
@@ -332,7 +340,7 @@ impl Index {
                 Ok(true)
             })?;
         }
-        Ok(())
+        Ok(larger)
     }
     /// Every Flow that it has any of, though BulkOrders may have those too.
     pub fn flows(&self) -> Result<BTreeSet<String>> {

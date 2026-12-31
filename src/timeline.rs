@@ -1736,11 +1736,13 @@ mod group_tests {
             let snapshot = state.snapshot()?.context("no snapshot")?;
             let mut found = vec![];
             let zero = BigUint::ZERO;
-            snapshot.feeds.walk(&snapshot.spool, FLOW, &zero, |event| {
-                assert_eq!(event.piece.read()?, event.bytes);
-                found.push(event.update.to_vec());
-                Ok(true)
-            })?;
+            snapshot
+                .feeds
+                .walk(&snapshot.spool, FLOW, &zero, usize::MAX, |event| {
+                    assert_eq!(event.piece.read()?, event.bytes);
+                    found.push(event.update.to_vec());
+                    Ok(true)
+                })?;
             Ok::<_, anyhow::Error>(found)
         };
 

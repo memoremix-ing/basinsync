@@ -9,6 +9,7 @@
 [deltaflow-protocol]: <deltaflow-protocol.md>
 [epilogue-protocol]: <epilogue-protocol.md>
 [flow]: <glossary/flow.md>
+[flow-reads]: <flow-reads.md>
 [follower]: <glossary/follower.md>
 [grant]: <glossary/grant.md>
 [heap-protocol]: <heap-protocol.md>
@@ -98,7 +99,7 @@ and refuse to write one.
 | --- | --- |
 | *Commit*[~][epilogue-protocol] | `writer` on its *Flow*[~][flow] |
 | *Reservation*[~][heap-protocol] | `writer` on the *Flow*[~][flow] of every retainer |
-| *Status*[~][epilogue-protocol] | `reader` on its *Flow*[~][flow] |
+| *Status*[~][epilogue-protocol], *read*[~][flow-reads] | `reader` on its *Flow*[~][flow] |
 | *Deltaflow*[~][deltaflow-protocol] | `appender` on every *Flow*[~][flow] it names, even in a `null` feed |
 | Everything on this page | `admin` on `datashed:default` |
 
@@ -114,8 +115,9 @@ proven as a conflict is: answer it only once the prefix it was decided against i
 *published*[~][publication], and no other server had gone past it when the
 request arrived.
 
-Only a *status*[~][epilogue-protocol], once allowed, may be answered from a prefix that
-another server has gone past, for as long as a *probe*[~][basin-timeline] may be reused. Take the
+Only two requests, once allowed, may be answered from a prefix that another server has
+gone past: a *status*[~][epilogue-protocol], for as long as a *probe*[~][basin-timeline] may
+be reused, and a *read*[~][flow-reads], for as long as its server is behind. Take the
 *grants*[~][grant] and what is shown from the same prefix. A server that hasn't learned of a change then shows nothing that was written after it, so whoever
 lost a *grant*[~][grant] never sees what came later. This avoids what Zanzibar calls
 the *"new enemy" problem*[~][zanzibar].
@@ -130,7 +132,8 @@ Before reading a request's body, or accepting a SETUP, look its key up in the
 up. SETUP is refused with `REJECTED_SETUP`. Share that catching up between requests, so
 that unknown keys can't cause more than one probe at a time.
 
-A connection stays open when its key stops working; its later requests fail.
+A connection stays open when its key stops working; its later requests fail, and its
+*reads*[~][flow-reads] end.
 
 ## Making a change
 
@@ -170,7 +173,7 @@ in `deletes`. Refuse a change that deletes what is not there or writes what is.
 Journal each in an event of its own, whose `ingestturso` makes it in `auth.turso`. It is in
 effect for every request prepared after it, and is answered once *published*[~][publication],
 as a commit is. So a client that hears of a change finds it in effect on every server, except that a
-*status*[~][epilogue-protocol] may still be allowed from before
+*status*[~][epilogue-protocol] or a *read*[~][flow-reads] may still be allowed from before
 it.
 
 Such an event holds no

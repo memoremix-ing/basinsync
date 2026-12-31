@@ -25,6 +25,9 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   journaled, following `../docs/auth-protocol.md`, with servers that are behind or stop.
   It leaves what a key may do to the server's own tests, and has no driver or clean room
   yet;
+- `reads.qnt`: reading a Flow from any server, following `../docs/flow-reads.md`:
+  links and what a server's own disk has, with backups, grants that change, servers
+  that are behind, and recovery. It has no driver or clean room yet;
 - `orders.qnt`: that enough happens, where the others check that nothing wrong does. Once
   servers stop failing, every client event reaches a BulkOrder, and the servers then stop
   journaling too. It follows `../docs/basin-backup.md`;

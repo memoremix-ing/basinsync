@@ -539,6 +539,10 @@ impl Directory {
         let holder = self.known(key)?;
         holder.works(now).then_some(holder.id)
     }
+    /// When `key` expires, if it does.
+    fn expires(&self, key: &Presented) -> Option<OffsetDateTime> {
+        OffsetDateTime::parse(&self.known(key)?.expires?, &Rfc3339).ok()
+    }
     /// Whether key `id` has `relation` to `object`. What can't be decided is refused.
     pub fn allows(&self, id: &str, relation: &'static str, object: &str) -> bool {
         let question = (id.to_owned(), relation, object.to_owned());
@@ -812,6 +816,20 @@ impl Gate {
             }
         }
         Ok(())
+    }
+    /// How long `key` has before it expires, if it does. Until then, only a change to
+    /// `auth` changes what `decide` says.
+    pub fn lasts(&self, auth: &Directory, key: Option<&Presented>) -> Option<std::time::Duration> {
+        if !self.on(auth) || self.root.as_ref() == key {
+            return None;
+        }
+        let expires = auth.expires(key?)?;
+        // It is over if that is negative.
+        Some(
+            (expires - OffsetDateTime::now_utc())
+                .try_into()
+                .unwrap_or_default(),
+        )
     }
 }
 

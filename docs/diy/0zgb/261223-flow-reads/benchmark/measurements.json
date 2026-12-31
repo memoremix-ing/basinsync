@@ -1,0 +1,14 @@
+{
+ "tails": [
+  {"run": {"clients": 1, "depth": 8}, "result": {"events_per_second": 104, "gets": 1, "p50_ms": 76.7, "p99_ms": 85.7, "peak_mib": 51, "requests_per_second": 104, "timeline_bytes": 9239408, "timeline_events": 58}},
+  {"run": {"clients": 1, "depth": 8, "tails": 16}, "result": {"events_per_second": 104, "gets": 1, "p50_ms": 77.0, "p99_ms": 89.1, "peak_mib": 61, "requests_per_second": 104, "tail_events_per_second": 1664, "tail_p50_ms": 84.2, "tail_p99_ms": 164.8, "timeline_bytes": 9101464, "timeline_events": 57}},
+  {"run": {"clients": 1, "depth": 8, "tails": 1024}, "result": {"events_per_second": 109, "gets": 1, "p50_ms": 73.2, "p99_ms": 77.2, "peak_mib": 82, "requests_per_second": 109, "tail_events_per_second": 112130, "tail_p50_ms": 93.6, "tail_p99_ms": 176.1, "timeline_bytes": 9515448, "timeline_events": 60}},
+  {"run": {"depth": 8}, "result": {"events_per_second": 1576, "gets": 1, "p50_ms": 77.5, "p99_ms": 118.0, "peak_mib": 59, "requests_per_second": 1576, "timeline_bytes": 17761208, "timeline_events": 93}},
+  {"run": {"depth": 8, "tails": 1024}, "result": {"events_per_second": 1606, "gets": 1, "p50_ms": 72.1, "p99_ms": 126.6, "peak_mib": 98, "requests_per_second": 1606, "tail_events_per_second": 104512, "tail_p50_ms": 91.1, "tail_p99_ms": 208.4, "timeline_bytes": 19301896, "timeline_events": 104}},
+  {"run": {"clients": 1, "depth": 8, "follower": 1, "tails": 16}, "result": {"events_per_second": 104, "gets": 3, "p50_ms": 78.7, "p99_ms": 88.0, "peak_mib": 58, "requests_per_second": 104, "tail_events_per_second": 1664, "tail_p50_ms": 93.0, "tail_p99_ms": 173.1, "timeline_bytes": 9113344, "timeline_events": 57}}
+ ],
+ "scans": [
+  {"run": {"bytes": 1024, "clients": 1, "depth": 64, "events": 16, "scans": 1, "seconds": 10}, "result": {"backups": 2, "covered": 103, "events_per_second": 10352, "flow_objects": 25, "gets": 1, "p50_ms": 83.7, "p99_ms": 229.0, "peak_mib": 116, "requests_per_second": 647, "scans": {"events": 115312, "events_per_second": 1035721, "links": 25, "replies": 45}, "timeline_bytes": 158525304, "timeline_events": 228}},
+  {"run": {"bytes": 1024, "clients": 1, "depth": 64, "events": 16, "scans": 8, "seconds": 10}, "result": {"backups": 2, "covered": 106, "events_per_second": 10352, "flow_objects": 27, "gets": 1, "p50_ms": 84.1, "p99_ms": 226.7, "peak_mib": 117, "requests_per_second": 647, "scans": {"events": 926592, "events_per_second": 2069027, "links": 192, "replies": 352}, "timeline_bytes": 159512472, "timeline_events": 230}}
+ ]
+}

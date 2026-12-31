@@ -796,7 +796,14 @@ fn a_follower_never_trusts_a_broken_update() -> Result<()> {
             site
         };
         let state = timeline::recover(&site(&two)).await?;
-        let station = Station::new(site(&two), settings(), Default::default(), &state, None);
+        let station = Station::new(
+            site(&two),
+            settings(),
+            Default::default(),
+            watch::Sender::new(None),
+            &state,
+            None,
+        );
         let mut published = station.published();
         let mut tracker = Tracker::start(&station, Some(state));
         let bucket = one.fake.bucket(&one.name);

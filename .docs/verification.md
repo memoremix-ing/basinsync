@@ -118,14 +118,16 @@ The rooms' own proofs and specs are on their branches of the private
 
 ## RSocket
 
-The *RSocket*[~][rsocket] crate is new, so its evidence is separate:
+The *RSocket*[~][rsocket] crate and its TypeScript client are new, so their evidence is
+separate:
 
 | Evidence | Covers | Leaves out |
 | --- | --- | --- |
 | `specs/rsocket.qnt`, simulated | credit, order, single completion, cancellation, agreement of both ends, closing | sizes, encodings, time; no bounded proof: Apalache did not finish 3 steps in 15 minutes |
 | `quint-connect` traces | the Rust connection's state equals the spec's after every step | the Tokio driver |
+| `rsocket/typescript/traces.test.ts` | the TypeScript connection's state equals the spec's after every step | sizes and limits, which its other tests cover; browsers |
 | Kani, `rsocket/src/kani_proofs.rs` | decoding never panics (40 bytes) and is stable (14 bytes, all but SETUP); SETUP and PAYLOAD round-trip; fragments fit and rejoin (6 bytes each of metadata and data) | longer frames, which proptests sample |
-| Interop matrix | every interaction against rsocket-java and rsocket-go | refusals, keepalive, and limits |
+| Interop matrix | every interaction, from Rust and TypeScript, against rsocket-java and rsocket-go | refusals, keepalive, and limits |
 
 The matrix agrees with rsocket-java throughout. As a client, rsocket-go sends one
 channel payload before any is granted, which fails its channels with this server;

@@ -1,5 +1,7 @@
 [basin]: <glossary/basin.md>
 [bulk-order]: <glossary/bulk-order.md>
+[flow]: <glossary/flow.md>
+[flow-reads]: <flow-reads.md>
 [follower]: <glossary/follower.md>
 [leader]: <glossary/leader.md>
 [metric]: <glossary/metric.md>
@@ -37,6 +39,8 @@ resampled from recovered state, approximately once per second.
 | `basinsync_leading` | none | 1 while this server leads, else 0 |
 | `basinsync_followers` | none | Connected *followers*[~][follower] |
 | `basinsync_behind_milestones` | none | Events a *follower*[~][follower] has yet to apply of those its *leader*[~][leader] is known to have published |
+| `basinsync_reads` | none | Open *reads*[~][flow-reads] of *Flows*[~][flow] |
+| `basinsync_read_replies_total` | `outcome` | Their replies: `feed`, `link`, `empty`, or the error's `code` |
 | `basinsync_last_success_timestamp_seconds` | `operation` | Last local Timeline, backup, or archive publication |
 
 Stages include `admission`, `prepare`, `publish` (operation `timeline`, once per

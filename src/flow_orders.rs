@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
-use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroUsize, ops::Range, sync::Arc};
 use turso_core::{Connection, Value};
 use uuid::Uuid;
 
@@ -123,6 +123,68 @@ pub(crate) fn all(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
 /// Every BulkOrder whose object is not known to be there.
 pub fn unfinished(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
     load(conn, "WHERE etag = '' ORDER BY flow, lowest", [])
+}
+
+/// Part of a BulkOrder that is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub key: String,
+    pub etag: String,
+    pub range: Range<usize>,
+    /// Its last event.
+    pub through: BigUint,
+}
+
+/// Where the Flow's events after `after` and up to `through` are, as far as the
+/// BulkOrder that has the first of them goes.
+pub(crate) fn find(
+    rows: &Rows,
+    (flow, revision): (&str, &Uuid),
+    after: &BigUint,
+    through: Option<&BigUint>,
+) -> Result<Option<Part>> {
+    let next = after + 1u8;
+    let sql = "SELECT lowest, highest, etag FROM bulk_orders WHERE flow = ?1 AND lowest <= ?2 ORDER BY lowest DESC LIMIT 1";
+    let found = rows.select(sql, [text(flow), text(positive(&next))], |row| {
+        Ok((
+            row.get::<String>(0)?,
+            row.get::<String>(1)?,
+            row.get::<String>(2)?,
+        ))
+    })?;
+    let Some((lowest, highest, etag)) = found.into_iter().next() else {
+        return Ok(None);
+    };
+    let order = Order {
+        lowest: milestone(&lowest)?,
+        highest: milestone(&highest)?,
+    };
+    if !order.covers(&next) || etag.is_empty() {
+        return Ok(None);
+    }
+    let sql = "SELECT manifest FROM bulk_orders WHERE flow = ?1 AND lowest = ?2";
+    let manifests = rows.select(sql, [text(flow), text(lowest)], |row| {
+        manifest(row.get_value(0))
+    })?;
+    let manifest = manifests.into_iter().next().context("no BulkOrder")?;
+    ensure!(
+        manifest.order() == order,
+        "a BulkOrder of Flow {flow:?} has another's manifest"
+    );
+    let end = match through {
+        Some(through) if *through < order.highest => through + 1u8,
+        _ => order.highest.clone(),
+    };
+    Ok(Some(Part {
+        key: order.key(
+            &prefix(flow, revision),
+            manifest.length(),
+            &manifest.coordinate,
+        )?,
+        etag,
+        range: manifest.range(&next, &end)?,
+        through: end - 1u8,
+    }))
 }
 
 impl Planned {
@@ -250,7 +312,7 @@ impl Source {
         let (start, last) = (planned.start(), planned.end().milestone);
         let after = start.milestone.clone();
         let mut draft = Draft::new(start);
-        (self.feeds).walk(&self.spool, &planned.flow, &after, |event| {
+        (self.feeds).walk(&self.spool, &planned.flow, &after, usize::MAX, |event| {
             let more = *event.milestone < last;
             draft.push(event);
             Ok(more)
@@ -271,7 +333,7 @@ impl Source {
         let mut draft = None;
         if end.milestone < row.at.milestone {
             let after = end.milestone.clone();
-            (self.feeds).walk(&self.spool, flow, &after, |event| {
+            (self.feeds).walk(&self.spool, flow, &after, usize::MAX, |event| {
                 let more = *event.milestone < row.at.milestone;
                 let ends = event.ends;
                 let drafted = draft.get_or_insert_with(|| Draft::new(end.clone()));
@@ -454,9 +516,20 @@ mod tests {
         }
 
         let mut replayed = State::default();
+        let mut shown = vec![];
         for prepared in &journal {
             replayed.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
+            // A reader is shown an object once it is known to be there.
+            let rows = Rows::of(prepared.snapshot().context("no snapshot")?.view.connect()?);
+            let found = find(&rows, ("a", &uuid::Uuid::nil()), &1u8.into(), None)?;
+            shown.push(found.map(|part| part.range));
+            let known = replayed
+                .bulk_orders()?
+                .first()
+                .map(|order| order.etag.len());
+            assert_eq!(shown.last().unwrap().is_some(), known > Some(0));
         }
+        assert_eq!(shown.last().unwrap(), &Some(event.len()..2 * event.len()));
         let done = |order: Planned| Planned {
             etag: "\"e\"".into(),
             ..order
@@ -530,7 +603,7 @@ mod tests {
             assert!(orders == flow.orders, "{name}");
             for after in flow.archived()..=count {
                 let mut found = vec![];
-                (source.feeds).walk(&source.spool, name, &after.into(), |event| {
+                (source.feeds).walk(&source.spool, name, &after.into(), usize::MAX, |event| {
                     assert_eq!(*event.milestone, (after + found.len() + 1).into());
                     assert_eq!(event.piece.read()?, event.bytes);
                     found.push(Event {

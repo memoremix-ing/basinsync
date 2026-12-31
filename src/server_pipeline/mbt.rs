@@ -490,6 +490,7 @@ impl PipelineDriver {
         let worker = Worker {
             maintenance: queue.clone(),
             gate: Gate::default(),
+            snapshots: watch::Sender::new(None),
             lost: watch::Sender::new(None),
             updates: broadcast::Sender::new(1),
             bucket: Site::new(&server.bucket),

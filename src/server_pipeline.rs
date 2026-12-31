@@ -1313,7 +1313,9 @@ impl Worker {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         self.state.open_writers()?;
-        let (targets, snapshots) = watch::channel(self.state.snapshot()?);
+        let targets = self.snapshots;
+        targets.send_replace(self.state.snapshot()?);
+        let snapshots = targets.subscribe();
         let (kernel_queue, mut kernel_requests) = mpsc::channel::<basinsync::kernel::Request>(2);
         let maintenance = self.maintenance.clone();
         #[cfg(test)]

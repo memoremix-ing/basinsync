@@ -35,6 +35,7 @@ const PIPELINE_BATCHES: usize = 2;
 mod fake_s3;
 mod server_auth;
 mod server_pipeline;
+mod server_reads;
 mod server_relay;
 mod server_role;
 mod server_rsocket;
@@ -472,6 +473,8 @@ struct Worker {
     updates: broadcast::Sender<server_role::Update>,
     maintenance: mpsc::Sender<Message>,
     gate: Gate,
+    /// Gets each published state.
+    snapshots: watch::Sender<Option<timeline::Snapshot>>,
     bucket: Site,
     state: timeline::State,
     settings: Settings,
@@ -760,18 +763,26 @@ async fn start(
     if !plan.gate.on(state.prefix().auth()) {
         tracing::warn!("anyone who can reach this server may use it; set BASINSYNC_ADMIN_KEY");
     }
+    let snapshots = watch::Sender::new(None);
+    let recorded = snapshots.subscribe();
     let station = server_role::Station::new(
         site.clone(),
         plan.settings,
         plan.gate.clone(),
+        snapshots,
         &state,
         peers,
     );
     let route = station.route();
     let published = station.published();
     let door = server_auth::Door::new(plan.gate, site, route.clone(), published.clone());
-    let rsocket =
-        server_rsocket::Listener::new(Arc::new(door), route.clone(), plan.origins, capacity);
+    let rsocket = server_rsocket::Listener::new(
+        Arc::new(door),
+        route.clone(),
+        recorded,
+        plan.origins,
+        capacity,
+    );
     let endpoint = rsocket.endpoint.clone();
     let app = Arc::new(App {
         door: endpoint.door.clone(),

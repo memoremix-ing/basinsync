@@ -15,6 +15,7 @@
 [etag]: <glossary/etag.md>
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
+[flow-reads]: <flow-reads.md>
 [heap-reservation]: <glossary/heap-reservation.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
@@ -169,7 +170,7 @@ they did, and another server's event after it.
 
 A connection lost before a reply means the same as `stopped`. Resend the request: a
 conflict whose `latest` holds its own *update id*[~][update-id] means it had
-succeeded. If others have appended since, read the event at the
+succeeded. If others have appended since, *read*[~][flow-reads] the event at the
 *Milestone*[~][milestone] its last would have, and compare its bytes. A client whose
 events may repeat another's puts an identity in them.
 
@@ -216,7 +217,8 @@ there are positive *Lexidecimal*[~][lexidecimal], and coordinates decimal. `coor
 *CRC32C*[~][crc32c]. A `bulk_orders` row has what its *object key*[~][object-keys]
 and metadata need: `lowest` and the exclusive `highest`, the `coordinate` and the
 *CRC32C*[~][crc32c] at its start and exclusive end, and its last *update id*[~][update-id].
-`manifest` is its *BulkManifest*[~][bulk-manifest]. An empty `etag` means that its object may not exist yet.
+`manifest` is its *BulkManifest*[~][bulk-manifest], for
+*readers*[~][flow-reads]. An empty `etag` means that its object may not exist yet.
 
 ## Recent events
 
@@ -272,7 +274,8 @@ object its last *update id*[~][update-id] in metadata.
 
 ## Reading a Flow
 
-A reader of the bucket needs no server, nor any object but these:
+A server *serves ranges and tails*[~][flow-reads]. A reader of the bucket needs none, nor any
+object but these:
 
 1. Take `M` from the metadata of the *Basin's*[~][basin] latest
    *recovery anchor*[~][recovery-anchor], or zero if it has none.

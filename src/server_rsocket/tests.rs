@@ -147,6 +147,9 @@ impl Client {
             .map(|payload| Ok(flexbuffers::from_slice(&payload.data)?))
             .transpose()
     }
+    pub(crate) fn stream(&self, request: Vec<u8>, n: u32) -> Result<Receiver> {
+        Ok(self.socket.request_stream(Payload::new(request), n)?)
+    }
     pub(crate) async fn ask(&mut self, request: Vec<u8>) -> Result<Answer> {
         self.send(request).await?;
         self.answer().await?.context("channel ended")
