@@ -1,8 +1,8 @@
 //! What clients' commands do in one event, each decided against what those before it do.
 use crate::{
-    deltaflow::{Latest, Request, Row},
+    deltaflow::{Latest, Leases, Request, Row},
     event::{Command, FlowCommand, Marker, Place},
-    feeds,
+    feeds, flow_orders,
     lexidecimal::Viewpoint,
     turso,
 };
@@ -17,6 +17,8 @@ pub trait Before {
     fn place(&self, flow: &str) -> Result<Place>;
     /// Where its own events end, or `None` if there is no such Flow.
     fn tail(&self, flow: &str) -> Result<Option<Row>>;
+    /// How strong a Flow was after one of its events, or before the first, for zero.
+    fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>>;
 }
 
 /// Why a deltaflow is not accepted.
@@ -41,6 +43,10 @@ pub enum Refusal {
     /// The Flow has no event after this for it to cover.
     More {
         latest: BigUint,
+    },
+    /// It relies on a lease that the Flow, being this strong at what it covers, has passed.
+    Weak {
+        strength: Vec<u8>,
     },
 }
 
@@ -67,12 +73,43 @@ impl Draft {
         Ok(before.tail(flow)?.or(made))
     }
 
-    /// Why a Flow's marker at `viewpoint` that covers `covers` cannot come next, if so.
+    /// How strong a Flow is after an event that `before` or these commands have.
+    fn strength(&self, flow: &str, event: &BigUint, before: &impl Before) -> Result<Vec<u8>> {
+        // Without its first, the Flow is as strong as it was before them.
+        let mut strength = match self.strengths.get(flow) {
+            Some(strength) => strength.clone(),
+            None => return before.strength(flow, event),
+        };
+        let requests = self.commands.iter().filter_map(|command| match command {
+            Command::Deltaflow(request) => Some(request),
+            Command::Commit(_) => None,
+        });
+        for (name, at, events) in requests.flat_map(Request::appends) {
+            if name != flow {
+                continue;
+            }
+            let mut milestone = at.milestone.clone();
+            if *event < milestone {
+                return before.strength(flow, event);
+            }
+            for appended in events {
+                if milestone == *event {
+                    return Ok(strength);
+                }
+                milestone += 1u8;
+                strength = appended.strength.map_or(strength, <[u8]>::to_vec);
+            }
+        }
+        Ok(strength)
+    }
+
+    /// Why a Flow's marker at `viewpoint` that covers `covers`, and relies on `leases`, cannot
+    /// come next, if so.
     pub fn refuse(
         &self,
         flow: &str,
         viewpoint: &Viewpoint,
-        covers: &BigUint,
+        (covers, leases): (&BigUint, Option<&Leases>),
         before: &impl Before,
     ) -> Result<Option<Refusal>> {
         let place = self.place(flow, before)?;
@@ -84,8 +121,17 @@ impl Draft {
             let covers = place.covers;
             return Ok(Some(Refusal::Less { covers }));
         }
-        let latest = (self.tail(flow, before)?).map_or(BigUint::ZERO, |row| row.at.milestone);
-        Ok((*covers > latest).then_some(Refusal::More { latest }))
+        let tail = self.tail(flow, before)?.unwrap_or_default();
+        let latest = tail.at.milestone;
+        if *covers > latest {
+            return Ok(Some(Refusal::More { latest }));
+        }
+        // Most are as strong as the Flow is by now, and so need no look at what it was.
+        let Some(leases) = leases.filter(|leases| leases.min < tail.strength) else {
+            return Ok(None);
+        };
+        let strength = self.strength(flow, covers, before)?;
+        Ok((leases.min < strength).then_some(Refusal::Weak { strength }))
     }
     /// Accept a commit whose markers nothing refuses.
     pub fn commit(&mut self, command: FlowCommand, before: &impl Before) -> Result<()> {
@@ -94,7 +140,8 @@ impl Draft {
             crate::event::valid_flow(flow)?;
             let viewpoint = marker.validate()?;
             let covers = marker.covers.parse()?;
-            let refusal = self.refuse(flow, &viewpoint, &covers, before)?;
+            let relied = (&covers, marker.leases.as_ref());
+            let refusal = self.refuse(flow, &viewpoint, relied, before)?;
             ensure!(
                 refusal.is_none(),
                 "Flow {flow:?} refuses a marker: {refusal:?}"
@@ -217,6 +264,9 @@ impl Before for turso::State {
     fn tail(&self, flow: &str) -> Result<Option<Row>> {
         Row::load(self.connection(), flow)
     }
+    fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
+        flow_orders::strength_at(self.connection(), &Default::default(), flow, event)
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +284,7 @@ pub(crate) mod tests {
 
     pub(crate) fn marker(viewpoint: &Viewpoint, covers: usize) -> Marker {
         Marker {
+            leases: None,
             covers: covers.to_string(),
             viewpoint: viewpoint.decimal(),
             blob: vec![],
@@ -281,8 +332,14 @@ pub(crate) mod tests {
         events: Vec<Vec<u8>>,
         update: Vec<u8>,
         level: u8,
+        /// What it was before each event.
+        levels: Vec<u8>,
     }
     impl Flow {
+        /// How strong it is after that many of its events.
+        fn after(&self, events: usize) -> u8 {
+            self.levels.get(events).copied().unwrap_or(self.level)
+        }
         fn row(&self) -> Row {
             let bytes = self.events.concat();
             Row {
@@ -306,9 +363,10 @@ pub(crate) mod tests {
     /// much its strength and the weakest of its leases, if any, differ from the Flow's
     /// strength.
     type Fed = (Seen, u32, i8, Option<i8>);
-    /// What a commit gives for one: a Viewpoint so far from the next, and what of the Flow's
-    /// events it covers, which may be one more than it has.
-    type Marked = (i8, prop::sample::Index);
+    /// What a commit gives for one: a Viewpoint so far from the next, what of the Flow's
+    /// events it covers, all it has or up to one more, and by how much the weakest of its
+    /// leases, if any, differs from the Flow's strength there.
+    type Marked = (i8, Option<prop::sample::Index>, Option<i8>);
     #[derive(Clone, Debug)]
     enum Asked {
         Feed(BTreeMap<usize, Fed>),
@@ -329,7 +387,8 @@ pub(crate) mod tests {
         );
         let marked = (
             prop_oneof![8 => Just(0i8), 1 => Just(1i8)],
-            any::<prop::sample::Index>(),
+            prop::option::of(any::<prop::sample::Index>()),
+            prop::option::of(level(3)),
         );
         let flows = || 0..FLOWS.len();
         prop_oneof![
@@ -386,6 +445,7 @@ pub(crate) mod tests {
                 .collect();
             let update = format!("update {made}").into_bytes();
             if count > 0 {
+                flow.levels.extend(events.iter().map(|_| flow.level));
                 flow.events.extend(events.iter().cloned());
                 flow.update.clone_from(&update);
                 flow.level = strength;
@@ -430,12 +490,20 @@ pub(crate) mod tests {
         let mut markers = BTreeMap::new();
         let mut after = model.clone();
         let mut accepted = true;
-        for (index, (by, covers)) in shape {
+        for (index, (by, covers, weakest)) in shape {
             let flow = after.entry(FLOWS[index]).or_default();
             let next = flow.viewpoint.next();
             let viewpoint = if by == 0 { next.clone() } else { next.next() };
-            let covers = covers.index(flow.events.len() + 2);
-            let refusal = draft.refuse(FLOWS[index], &viewpoint, &covers.into(), before)?;
+            let all = flow.events.len();
+            let covers = covers.map_or(all, |covers| covers.index(all + 2));
+            let there = flow.after(covers);
+            let weakest = weakest.map(|by| there.saturating_add_signed(by));
+            let leases = weakest.map(|weakest| Leases {
+                min: level(weakest),
+                max: level(weakest + 1),
+            });
+            let relied = (&covers.into(), leases.as_ref());
+            let refusal = draft.refuse(FLOWS[index], &viewpoint, relied, before)?;
             let expected = if viewpoint != next {
                 Some(Refusal::Viewpoint { next })
             } else if covers < flow.covers {
@@ -446,12 +514,20 @@ pub(crate) mod tests {
                 Some(Refusal::More {
                     latest: flow.events.len().into(),
                 })
+            } else if weakest.is_some_and(|weakest| weakest < there) {
+                Some(Refusal::Weak {
+                    strength: level(there),
+                })
             } else {
                 None
             };
             assert_eq!(refusal, expected);
             accepted &= refusal.is_none();
-            markers.insert(FLOWS[index].to_owned(), marker(&viewpoint, covers));
+            let marker = Marker {
+                leases,
+                ..marker(&viewpoint, covers)
+            };
+            markers.insert(FLOWS[index].to_owned(), marker);
             (flow.viewpoint, flow.covers) = (viewpoint, covers);
         }
         if accepted {
@@ -504,14 +580,23 @@ pub(crate) mod tests {
         #![proptest_config(ProptestConfig::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(32)))]
         /// Each command does all that it asks for or nothing, decided by what those before it
         /// did, whichever batches they fall into, and replay agrees at every prefix. None
-        /// appends to a Flow that is stronger than it allows for, or covers what isn't there.
+        /// appends to a Flow that is stronger than it allows for, covers what isn't there, or
+        /// relies on a lease weaker than the Flow is at what it covers.
         #[test]
         fn batches_are_decided_in_order_and_replay(
             covers in any::<prop::sample::Index>(),
+            stronger in 1..3i8,
+            weakest in prop::option::of(-1..=0i8),
             mut batches in prop::collection::vec(prop::collection::vec(asked(), 1..6), 1..12)
         ) {
-            // One Flow is there from the start, so that more is asked of it.
-            batches[0].insert(0, Asked::Commit(BTreeMap::from([(0, (0, covers))])));
+            // One Flow is there from the start, so that more is asked of it, beginning with a
+            // marker of what is before it in its batch.
+            let opening = [
+                Asked::Commit(BTreeMap::from([(0, (0, Some(covers), None))])),
+                Asked::Feed(BTreeMap::from([(0, (Seen::Latest, 1, stronger, None))])),
+                Asked::Commit(BTreeMap::from([(0, (0, None, weakest))])),
+            ];
+            batches[0].splice(..0, opening);
             play(batches).unwrap();
         }
     }

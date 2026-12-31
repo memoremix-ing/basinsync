@@ -1,4 +1,4 @@
-use crate::{event::Marker, lexidecimal::Viewpoint};
+use crate::{deltaflow::Leases, event::Marker, lexidecimal::Viewpoint};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -28,7 +28,7 @@ mod promotion;
 pub const ID: &str = "default.turso";
 pub const VERSION: &str = "0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88";
 pub const PAGE_SIZE: usize = 16384;
-pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); CREATE TABLE flows (id TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>'')); CREATE TABLE flow_tails (flow TEXT PRIMARY KEY NOT NULL, milestone TEXT NOT NULL, update_id BLOB NOT NULL, strength BLOB NOT NULL, coordinate TEXT NOT NULL, crc32c TEXT NOT NULL); CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, update_id BLOB NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest); CREATE TABLE marker_ranges (flow TEXT NOT NULL, downstream TEXT NOT NULL, upstream TEXT NOT NULL, blob_offset INTEGER NOT NULL CHECK(blob_offset>=0), content_length INTEGER NOT NULL CHECK(content_length>=0), sha384 TEXT NOT NULL, covers TEXT NOT NULL, PRIMARY KEY(flow, downstream)); CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream); CREATE TABLE userspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL, etag TEXT NOT NULL, promoted DATETIME NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}'); CREATE INDEX userspace_nodes_promotion ON userspace_nodes(promoted,marked); CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed,id); CREATE TABLE sweeping_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL, PRIMARY KEY(flow,viewpoint)); CREATE INDEX sweeping_tasks_prioritized ON sweeping_tasks(prioritized,flow,viewpoint); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE userspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node, retainer), CHECK(retainer<node)); CREATE TABLE staging_areas (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, opened DATETIME NOT NULL, heartbeat DATETIME NOT NULL); CREATE INDEX staging_areas_heartbeat ON staging_areas(heartbeat, flow); CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node); INSERT INTO basin VALUES (1, '0');";
+pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); CREATE TABLE flows (id TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>'')); CREATE TABLE flow_tails (flow TEXT PRIMARY KEY NOT NULL, milestone TEXT NOT NULL, update_id BLOB NOT NULL, strength BLOB NOT NULL, coordinate TEXT NOT NULL, crc32c TEXT NOT NULL); CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, update_id BLOB NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest); CREATE TABLE marker_ranges (flow TEXT NOT NULL, downstream TEXT NOT NULL, upstream TEXT NOT NULL, blob_offset INTEGER NOT NULL CHECK(blob_offset>=0), content_length INTEGER NOT NULL CHECK(content_length>=0), sha384 TEXT NOT NULL, covers TEXT NOT NULL, weakest BLOB, strongest BLOB, PRIMARY KEY(flow, downstream)); CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream); CREATE TABLE userspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL, etag TEXT NOT NULL, promoted DATETIME NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}'); CREATE INDEX userspace_nodes_promotion ON userspace_nodes(promoted,marked); CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed,id); CREATE TABLE sweeping_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL, PRIMARY KEY(flow,viewpoint)); CREATE INDEX sweeping_tasks_prioritized ON sweeping_tasks(prioritized,flow,viewpoint); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE userspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node, retainer), CHECK(retainer<node)); CREATE TABLE staging_areas (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, opened DATETIME NOT NULL, heartbeat DATETIME NOT NULL); CREATE INDEX staging_areas_heartbeat ON staging_areas(heartbeat, flow); CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node); INSERT INTO basin VALUES (1, '0');";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Blob(#[serde(with = "serde_bytes")] pub Vec<u8>);
@@ -187,6 +187,26 @@ pub struct Location {
     pub length: u64,
     pub sha384: String,
     pub covers: num_bigint::BigUint,
+    /// What its state relies on where it has no edge.
+    pub leases: Option<Leases>,
+}
+
+/// The band in these two columns, unless they are null.
+pub(crate) fn band(row: &turso_core::Row, column: usize) -> Result<Option<Leases>> {
+    Ok(match (row.get_value(column), row.get_value(column + 1)) {
+        (Value::Blob(min), Value::Blob(max)) => Some(Leases {
+            min: min.clone(),
+            max: max.clone(),
+        }),
+        (Value::Null, Value::Null) => None,
+        _ => anyhow::bail!("a band must be two blobs"),
+    })
+}
+/// What `band` reads.
+pub(crate) fn ends(band: Option<&Leases>) -> [Value; 2] {
+    band.map_or([Value::Null, Value::Null], |band| {
+        [&band.min, &band.max].map(|end| Value::from_blob(end.clone()))
+    })
 }
 
 /// Where a Flow's marker is.
@@ -195,7 +215,7 @@ pub(crate) fn location(
     flow: &str,
     viewpoint: &Viewpoint,
 ) -> Result<Option<Location>> {
-    let sql = "SELECT upstream, blob_offset, content_length, sha384, covers FROM marker_ranges WHERE flow=?1 AND downstream=?2";
+    let sql = "SELECT upstream, blob_offset, content_length, sha384, covers, weakest, strongest FROM marker_ranges WHERE flow=?1 AND downstream=?2";
     let place = [flow.to_owned(), viewpoint.lexidecimal()].map(Value::build_text);
     let found = Rows::of(conn.clone()).select(sql, place, |row| {
         let milestone = |column| {
@@ -209,6 +229,7 @@ pub(crate) fn location(
             length: u64::try_from(row.get::<i64>(2)?)?,
             sha384: row.get(3)?,
             covers: milestone(4)?,
+            leases: band(row, 5)?,
         })
     })?;
     Ok(found.into_iter().next())
@@ -233,7 +254,8 @@ pub(crate) fn commit<'a>(
         cleanup::end_staging(conn, flow, &marker.viewpoint, &now)?;
     }
     for range in ranges {
-        let mut stmt = conn.prepare("INSERT INTO marker_ranges(flow,downstream,upstream,blob_offset,content_length,sha384,covers) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+        let [weakest, strongest] = ends(range.leases.as_ref());
+        let mut stmt = conn.prepare("INSERT INTO marker_ranges(flow,downstream,upstream,blob_offset,content_length,sha384,covers,weakest,strongest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
         for (index, value) in [
             Value::build_text(range.flow.clone()),
             Value::build_text(range.viewpoint.lexidecimal()),
@@ -242,6 +264,8 @@ pub(crate) fn commit<'a>(
             Value::from_i64(i64::try_from(range.length)?),
             Value::build_text(range.sha384.clone()),
             Value::build_text(crate::lexidecimal::encode(&range.covers.clone().into())),
+            weakest,
+            strongest,
         ]
         .into_iter()
         .enumerate()
@@ -870,6 +894,7 @@ mod tests {
     fn flow_revisions_are_stable_unique_and_recovered_from_frames() -> Result<()> {
         let genesis = State::genesis()?;
         let make = |vp: &str| Marker {
+            leases: None,
             covers: "0".into(),
             context: Default::default(),
             edges: Default::default(),
@@ -902,6 +927,7 @@ mod tests {
     fn logical_recovery_reproduces_physical_database() -> Result<()> {
         let state = State::genesis()?;
         let marker = Marker {
+            leases: None,
             covers: "0".into(),
             context: Default::default(),
             edges: Default::default(),
@@ -949,6 +975,7 @@ mod tests {
                             "x".repeat(if n == 1 { 20000 } else { 150 })
                         ),
                         Marker {
+                            leases: None,
                             covers: "0".into(),
                             context: Default::default(),
                             edges: Default::default(),
@@ -980,6 +1007,7 @@ mod tests {
                 (
                     format!("{n:04}/{}", "x".repeat(200)),
                     Marker {
+                        leases: None,
                         covers: "0".into(),
                         context: Default::default(),
                         edges: Default::default(),
@@ -1027,7 +1055,7 @@ mod tests {
                 for id in batch {
                     let flow = format!("{id}/\"/雪/{}", "z".repeat(id as usize));
                     let viewpoint = expected.get(&flow).map_or_else(Viewpoint::first, Viewpoint::next);
-                    markers.insert(flow.clone(), Marker { covers: "0".into(), context: Default::default(),
+                    markers.insert(flow.clone(), Marker { leases: None, covers: "0".into(), context: Default::default(),
             edges: Default::default(), verified: Default::default(), viewpoint: viewpoint.decimal(), sha384: hash(&[]), blob: vec![] });
                 }
                 for (flow, marker) in &markers { expected.insert(flow.clone(), marker.validate().unwrap()); }
@@ -1045,6 +1073,7 @@ mod tests {
         let markers = BTreeMap::from([(
             "flow".into(),
             Marker {
+                leases: None,
                 covers: "0".into(),
                 context: Default::default(),
                 edges: Default::default(),

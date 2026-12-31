@@ -342,6 +342,36 @@ impl Index {
         }
         Ok(larger)
     }
+    /// Tell what the Flow's events after `after` and through `through` leave it at, and what
+    /// they rely on, for those that it has. It reads none of them.
+    pub(crate) fn describe(
+        &self,
+        flow: &str,
+        after: &BigUint,
+        through: &BigUint,
+        mut take: impl FnMut(&[u8], Option<&Leases>),
+    ) -> Result<()> {
+        for file in &self.0 {
+            each(file.rows()?, flow, after, |entry| {
+                let mut at = entry.after;
+                let mut strength = entry.strength;
+                for part in entry.parts {
+                    let last = &at + part.count;
+                    // All but the last leave it as it was.
+                    if (&at).max(after) < (&(&last - 1u8)).min(through) {
+                        take(&strength, part.leases.as_ref());
+                    }
+                    strength = part.strength.unwrap_or(strength);
+                    if last > *after && last <= *through {
+                        take(&strength, part.leases.as_ref());
+                    }
+                    at = last;
+                }
+                Ok(at < *through)
+            })?;
+        }
+        Ok(())
+    }
     /// Every Flow that it has any of, though BulkOrders may have those too.
     pub fn flows(&self) -> Result<BTreeSet<String>> {
         let mut flows = BTreeSet::new();

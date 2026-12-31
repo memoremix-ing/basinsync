@@ -61,6 +61,7 @@ impl World {
             markers: BTreeMap::from([(
                 flow.into(),
                 event::Marker {
+                    leases: None,
                     covers: "0".into(),
                     context: Default::default(),
                     edges: Default::default(),
@@ -105,7 +106,7 @@ impl World {
 pub(super) fn node(height: u64, token: u8, edges: &[&heap::Node]) -> heap::Node {
     heap::Node {
         context: Default::default(),
-        id: heap::node_id(height, 0, &[token]),
+        id: heap::node_id(height, 0, &[token], 1),
         length: 1,
         edges: edges.iter().map(|n| n.id.clone()).collect(),
     }
@@ -255,7 +256,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     w.apply(signed)?;
     let leaf = |name: &str| heap::Node {
         context: Default::default(),
-        id: heap::node_id(0, 0, name.as_bytes()),
+        id: heap::node_id(0, 0, name.as_bytes(), 1),
         length: 1,
         edges: BTreeSet::new(),
     };
@@ -269,7 +270,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     );
     let parent = heap::Node {
         context: Default::default(),
-        id: heap::node_id(1, 0, b"marked-parent"),
+        id: heap::node_id(1, 0, b"marked-parent", 1),
         length: 1,
         edges: BTreeSet::from([a.id.clone(), b.id.clone()]),
     };
@@ -277,7 +278,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     let middle = parent;
     let parent = heap::Node {
         context: Default::default(),
-        id: heap::node_id(2, 0, b"marked-root"),
+        id: heap::node_id(2, 0, b"marked-root", 1),
         length: 1,
         edges: BTreeSet::from([middle.id.clone(), b.id.clone()]),
     };
@@ -293,6 +294,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         markers: BTreeMap::from([(
             "graph".into(),
             event::Marker {
+                leases: None,
                 covers: "0".into(),
                 context: Default::default(),
                 viewpoint: "2".into(),
@@ -425,6 +427,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         markers: BTreeMap::from([(
             "other".into(),
             event::Marker {
+                leases: None,
                 covers: "0".into(),
                 context: Default::default(),
                 viewpoint: "1".into(),

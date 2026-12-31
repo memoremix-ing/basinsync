@@ -293,6 +293,7 @@ impl Server {
         let details = serde_json::json!({
             "flow": flow, "viewpoint": format!("0x{viewpoint:x}"), "edges": [],
             "sha384": format!("0%{digest}"), "covers": format!("0x{covers:x}"),
+            "leases": null,
         });
         let part = |name, body: &str| {
             format!("--X\r\ncontent-disposition: form-data; name=\"{name}\"\r\n\r\n{body}\r\n")

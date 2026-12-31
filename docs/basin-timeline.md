@@ -14,6 +14,7 @@
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
 [follower-protocol]: <follower-protocol.md>
+[lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
 [message-schemas]: <message-schemas.md>
@@ -24,6 +25,7 @@
 [range-manifest]: <glossary/range-manifest.md>
 [recovery-anchor]: <glossary/recovery-anchor.md>
 [sha384]: <glossary/sha384.md>
+[strength]: <glossary/strength.md>
 [timeline]: <glossary/timeline.md>
 [tombstone]: <glossary/tombstone.md>
 [turso-state]: <turso-state.md>
@@ -57,7 +59,7 @@ Commitflow tuples begin with `Symbol.species`, using the
 *FlexBuffers*[~][flexbuffers] extension encoding, and carry a `markers` map
 keyed by *Flow*[~][flow] id.
 Each entry contains decimal `viewpoint`, hexadecimal *SHA-384*[~][sha384] in
-`sha384`, binary `blob`, *context*[~][context] as `Record<string, string>`, required `edges` (`[]` for an empty graph) containing derived child *node*[~][node] ids, and `covers`, the decimal *Milestone*[~][milestone] of the *Flow*[~][flow] that it *covers*[~][epilogue-protocol], or `0`.
+`sha384`, binary `blob`, *context*[~][context] as `Record<string, string>`, required `edges` (`[]` for an empty graph) containing derived child *node*[~][node] ids, `covers`, the decimal *Milestone*[~][milestone] of the *Flow*[~][flow] that it *covers*[~][lease-protocol], or `0`, and `leases`, the *strengths*[~][strength] of the weakest and the strongest *lease*[~][lease-protocol] of the *Flow*[~][flow] that its state relies on, one if they are the same, or null.
 Write one commitflow tuple per accepted commit, with a single-entry `markers`
 map; readers accept any grouping that keeps each *Flow's*[~][flow]
 *Viewpoints*[~][viewpoint] in order. *Conditional creation*[~][conditional-write] of a

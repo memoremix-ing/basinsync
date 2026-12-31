@@ -10,6 +10,7 @@
 [flow]: <glossary/flow.md>
 [heap-protocol]: <heap-protocol.md>
 [json0]: <glossary/json0.md>
+[lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [milestone]: <glossary/milestone.md>
 [node]: <glossary/node.md>
@@ -18,6 +19,7 @@
 [range-get]: <glossary/range-get.md>
 [reservoir]: <glossary/reservoir.md>
 [sha384]: <glossary/sha384.md>
+[strength]: <glossary/strength.md>
 [viewpoint]: <glossary/viewpoint.md>
 
 # Epilogue protocol
@@ -28,15 +30,18 @@
 *encoded keys*[~][lexidecimal] decrease lexicographically.
 
 `PUT /api/v0/epilogue` accepts multipart `details` (*JSON0*[~][json0]) and
-`blob` (raw bytes). `details` contains `viewpoint: bigint`, `covers: bigint`, and
-`sha384: Uint8Array`, optional `context: Record<string, string>` (default `{}`),
+`blob` (raw bytes). `details` contains `viewpoint: bigint`, `covers: bigint`,
+`leases: Leases | null`, and `sha384: Uint8Array`, optional `context: Record<string, string>` (default `{}`),
 and a required `edges` array (`[]` for an empty graph), using the
 *reservation API's*[~][heap-protocol] authenticated child descriptors.
 `covers` is the *Milestone*[~][milestone] of the last of the *Flow's*[~][flow] events that
 the *marker's*[~][commit-marker] state includes, zero if it includes none, and below 2^2048.
-It never falls from one *Viewpoint*[~][viewpoint] to the next. The *Flow*[~][flow] must have that
-event. Unknown `details` fields, and a `context`, `edges`, or `covers` of
-the wrong JSON type, are malformed.
+It never falls from one *Viewpoint*[~][viewpoint] to the next, and
+*tells which leases to release*[~][lease-protocol] later. The *Flow*[~][flow] must have that
+event. `leases`, in the form that a *delta*[~][deltaflow-protocol] has, are those of the
+*Flow*[~][flow] that the state *relies on*[~][lease-protocol] for *nodes*[~][node] with no edge.
+Unknown `details` fields, a `context`, `edges`, `covers`, or `leases` of
+the wrong JSON type, and `leases` of another *Flow*[~][flow], are malformed.
 Accept request bodies up to 8 MiB, answering larger ones with 413 and the usual failure body, with the two parts in either order; a missing,
 repeated, unnamed, or unknown part is malformed, and part content types are ignored.
 
@@ -56,6 +61,9 @@ After the *viewpoint*[~][viewpoint] matches, a `covers` below that of the
 *marker*[~][commit-marker] before returns 422 `covers_too_low`, with that one's in `covers`.
 One past the *Flow's*[~][flow] last event, counting those *appended*[~][deltaflow-protocol] by
 requests prepared before it, returns 422 `covers_too_high`, with that event in `latest`.
+After `covers`, a `min` of `leases` below the
+*Flow's*[~][flow] *strength*[~][strength] after the event in `covers`, or before its first for zero,
+returns 422 `lease_too_weak`, with that *strength*[~][strength] in `strength`.
 Then preparation rechecks each edge's live
 allocation, so a child that changed since can still return 422.
 *Authorization*[~][auth-protocol] refuses a request without a known key before all

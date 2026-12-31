@@ -459,6 +459,7 @@ mod tests {
         let bucket = fake.bucket(&gates["s"].0);
         let revision = uuid::Uuid::nil();
         let marker = |covers: &str, blob: &[u8], owner: &str| event::Marker {
+            leases: None,
             covers: covers.into(),
             context: [("owner".into(), owner.into())].into(),
             edges: Default::default(),

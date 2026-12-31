@@ -1,10 +1,10 @@
 [bulk-order]: <bulk-order.md>
 [byte-coordinate]: <byte-coordinate.md>
 [delta-event]: <delta-event.md>
-[deltaflow-protocol]: <../deltaflow-protocol.md>
 [envbuf]: <envbuf.md>
 [flexbuffers]: <flexbuffers.md>
 [flow]: <flow.md>
+[lease-protocol]: <../lease-protocol.md>
 [margin]: <margin.md>
 [message-schemas]: <../message-schemas.md>
 [milestone]: <milestone.md>
@@ -54,7 +54,7 @@ run has, together as many as `ends`; `shared`, how many leading bytes its
 zero for the first; and `suffixes`, the rest of it. Each run is stronger than the last.
 For example, *strengths*[~][strength] `0a01`, `0a01`, and `0a02` are
 `{ counts: [2, 1], shared: [0, 1], suffixes: [0a01, 02] }`.
-`leases`, there exactly when `strengths` is, likewise has the `leases` of the *deltaflow*[~][deltaflow-protocol] that each event relies on.
+`leases`, there exactly when `strengths` is, likewise has the *leases*[~][lease-protocol] that each event relies on.
 Each of its runs has two entries in `shared` and `suffixes`, for the `min` and then the `max`: the
 `min` shares bytes with that of the last run before that has one, and the `max` with its own `min`. A
 run of events that rely on none has two zeros and two nulls.

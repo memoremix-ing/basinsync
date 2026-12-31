@@ -98,7 +98,7 @@ and refuse to write one.
 | Request | Needs |
 | --- | --- |
 | *Commit*[~][epilogue-protocol] | `writer` on its *Flow*[~][flow] |
-| *Reservation*[~][heap-protocol] | `writer` on the *Flow*[~][flow] of every retainer |
+| *Reservation*[~][heap-protocol] | `writer` on the *Flow*[~][flow] of every `stage` retainer, and `appender` on that of every `lease` |
 | *Status*[~][epilogue-protocol], *read*[~][flow-reads] | `reader` on its *Flow*[~][flow] |
 | *Deltaflow*[~][deltaflow-protocol] | `appender` on every *Flow*[~][flow] it names, even in a `null` feed |
 | Everything on this page | `admin` on `datashed:default` |

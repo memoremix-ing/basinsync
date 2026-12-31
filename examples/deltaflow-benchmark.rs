@@ -153,6 +153,7 @@ fn flow(client: u64, index: u64) -> String {
 /// Create every client's Flows in one Basin event.
 async fn create_flows(bucket: &s3::Bucket, names: Vec<String>) -> Result<()> {
     let marker = event::Marker {
+        leases: None,
         covers: "0".into(),
         context: Default::default(),
         edges: Default::default(),

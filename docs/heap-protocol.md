@@ -8,6 +8,8 @@
 [flow]: <glossary/flow.md>
 [heap-reservation]: <glossary/heap-reservation.md>
 [json0]: <glossary/json0.md>
+[lease-protocol]: <lease-protocol.md>
+[leasing-window]: <glossary/leasing-window.md>
 [node]: <glossary/node.md>
 [node-height]: <glossary/node-height.md>
 [node-promotion]: <glossary/node-promotion.md>
@@ -16,6 +18,7 @@
 [publication]: <glossary/publication.md>
 [retainer]: <glossary/retainer.md>
 [revision]: <glossary/revision.md>
+[strength]: <glossary/strength.md>
 [userspace]: <glossary/userspace.md>
 [viewpoint]: <glossary/viewpoint.md>
 [young-generation]: <glossary/young-generation.md>
@@ -26,7 +29,9 @@
 *retainers*[~][retainer] that are to hold them:
 
 ```ts
-type Retainer = [version: 0, kind: "stage", { flow: string; viewpoint: bigint }];
+type Retainer =
+  | [version: 0, kind: "stage", { flow: string; viewpoint: bigint }]
+  | [version: 0, kind: "lease", { flow: string; strength: Uint8Array }];
 {
   retainers: Retainer[];
   nodes: Array<{
@@ -34,29 +39,45 @@ type Retainer = [version: 0, kind: "stage", { flow: string; viewpoint: bigint }]
     auth: [height: number, version: number, token: Uint8Array];
     length: number;          // a JSON integer, not a bigint
     context?: Record<string, string>;
-    edges: Array<{ auth: [height: number, version: number, token: Uint8Array] }>;
+    edges: Array<{ auth: [height: number, version: number, token: Uint8Array]; length: number }>
+      | null;                // for a node that is there already
   }>;
 }
 ```
 
+A *node's*[~][node] `auth` and `length` make up its *id*[~][object-keys], so an edge gives both of its
+child's. The same token with another length is another *node*[~][node].
+
 A `stage` retainer is a *Flow's*[~][flow] `_a_` staging area, valid only for its expected
-next *Viewpoint*[~][viewpoint]. Each accepted
+next *Viewpoint*[~][viewpoint]. A `lease` retainer is a
+*leasing window*[~][leasing-window], valid only in a *Flow*[~][flow] that exists; the
+*lease protocol*[~][lease-protocol] says when to use one. Each accepted
 *node*[~][node] gets an edge from every one of its `roots`. If any of them is invalid, the
 *node*[~][node] is refused. A retainer that no accepted *node*[~][node] names does nothing,
 and naming one twice is the same as once.
 
 Edges identify a child set: each child has lower *height*[~][node-height] and a
 verified stored allocation in either generation; a child first reserved in the same
-request has none yet (`child_unknown`). Existing *nodes*[~][node] require matching content
-length, *context*[~][context], and child-id set, even when already referenced by other *nodes*[~][node];
+request has none yet (`child_unknown`). Existing *nodes*[~][node] require matching
+*context*[~][context] and child-id set, even when already referenced by other *nodes*[~][node];
 their children are not checked again, and `write` repeats the same revision until
-its *etag*[~][etag] is cached. Only these child checks and commit edge checks cache *etags*[~][etag].
+its *etag*[~][etag] is cached.
+
+Whoever knows only the `auth` and `length` of a *node*[~][node], as a commit's edge gives them,
+gives null `edges` and no *context*[~][context]. That holds an existing *node*[~][node] and
+allocates nothing: it must pass the checks of a child, and gets a null `write`. The
+*id*[~][object-keys] that a *marker*[~][commit-marker] has isn't enough: it has only the token's
+digest, and the token is what gives access to the *node*[~][node]. Use this to *lease again*[~][lease-protocol] what a
+*Flow's*[~][flow] state has, without uploading that. Only this check, those of children, and those
+of commit edges cache *etags*[~][etag].
 
 *Authorization*[~][auth-protocol] comes first, for every *Flow*[~][flow] in `retainers`:
-one refused refuses the whole request. A malformed retainer gets 400. The rest is decided when the reservation is
+one refused refuses the whole request. A malformed retainer gets 400, as does a
+*strength*[~][strength] over 64 bytes. The rest is decided when the reservation is
 prepared, as for a commit. A *Flow*[~][flow] without a *marker*[~][commit-marker],
 or that does not exist, expects *Viewpoint*[~][viewpoint] one. There, a `stage` retainer
-of an accepted *node*[~][node] creates the *Flow*[~][flow] if it does not exist.
+of an accepted *node*[~][node] creates the *Flow*[~][flow] if it does not exist. A lease
+never does, even beside one that would.
 Return HTTP 200 with maps indexed by input position, keyed by its decimal
 string and `null` when empty:
 
@@ -64,7 +85,7 @@ string and `null` when empty:
 type Action = { url: string; headers: Record<string, string> };
 {
   retainers: Record<number, { code: string; message: string;  // the invalid ones
-    next?: { viewpoint: bigint } }> | null;
+    next?: { viewpoint: bigint }; strength?: Uint8Array }> | null;
   errors: Record<number, { code: string; message: string }> | null;  // by node
   results: Record<number, { actions: {
     write: Action | null; preview: Action | null; read: Action;
@@ -96,6 +117,7 @@ Codes of invalid retainers:
 | `code` | Meaning |
 | --- | --- |
 | `viewpoint_mismatch` | A `stage` retainer's *Viewpoint*[~][viewpoint] isn't the expected one, which `next` gives |
+| `flow_not_found` | A `lease` retainer's *Flow*[~][flow] doesn't exist |
 
 Codes of refused *nodes*[~][node]:
 
@@ -103,29 +125,30 @@ Codes of refused *nodes*[~][node]:
 | --- | --- |
 | `no_roots` | The *node*[~][node] names no retainer |
 | `invalid_root` | It names one that is invalid, or not in `retainers` |
-| `invalid_node` | Malformed node fields, edges, or authentication |
+| `invalid_node` | Malformed node fields, edges, or authentication, or *context*[~][context] beside null `edges` |
 | `invalid_context` | Invalid S3 *context*[~][context] metadata |
 | `invalid_length` | Content length beyond the database integer range |
 | `invalid_height` | An edge's *height*[~][node-height] is not below its parent's |
 | `unsupported_version` | Authentication version other than zero |
 | `height_limit`, `token_limit`, `degree_limit` | A configured service limit is exceeded |
 | `node_freed` | The *node*[~][node] awaits reclamation; retry afterward |
-| `length_collision`, `edges_collision`, `context_collision` | The existing *node*[~][node] differs |
+| `edges_collision`, `context_collision` | The existing *node*[~][node] differs |
 | `child_unknown` | A child has no reserved allocation |
 | `child_freed` | A child awaits reclamation |
 | `child_missing` | A child's object is absent from both generations |
-| `child_length_mismatch` | A child's young object has the wrong length, and none is in the old generation |
+| `child_length_mismatch` | A child's young object hasn't the length its id says, and none is in the old generation |
 | `child_unavailable` | A child's object could not be verified, such as on a denied or failed read, or a transport failure |
 | `child_unverified` | No HEAD of this child's object completed for this request; retry |
 | `child_changed` | A child's allocation changed during verification; retry |
 
-Commit edges that fail the same checks return 422 with these `child_*` codes.
+A *node*[~][node] with null `edges` gets `node_unknown`, `node_missing`, and so on, for each
+`child_*` code. Commit edges that fail the same checks return 422 with these `child_*` codes.
 A failed check caches no *etag*[~][etag], so the child's presence stays unverified.
 Once an *etag*[~][etag] is cached, its length is not checked again.
 
 A commit's edges may name any live *node*[~][node], one with an allocation that is
 not freed, of any height within the limits, whether or
-not it was reserved at that *Viewpoint*[~][viewpoint].
+not it was reserved at that *Viewpoint*[~][viewpoint], or only leased.
 
 Presigned URLs, here and in status responses, expire in five minutes; request
 new ones rather than caching them.

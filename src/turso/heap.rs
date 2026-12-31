@@ -1,7 +1,7 @@
 use super::*;
 use crate::heap::{
     Allocation, Child, Command, NodeError, Outcome, Position, Refusal, Request, Reserved, Retainer,
-    invalid_root,
+    invalid_root, of_itself,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,8 +113,13 @@ impl State {
         Ok(children)
     }
     pub(crate) fn inspect_heap(&self, request: &mut Request) -> Result<()> {
-        for parent in request.nodes.iter().filter_map(|n| n.as_ref().ok()) {
-            let parent = &parent.node;
+        for rooted in request.nodes.iter().filter_map(|n| n.as_ref().ok()) {
+            let parent = &rooted.node;
+            if rooted.known {
+                let itself = [parent.id.clone()].into();
+                self.inspect_children(&itself, &mut request.proofs)?;
+                continue;
+            }
             if self.heap_node(&parent.id)?.is_some() {
                 continue;
             }
@@ -208,6 +213,9 @@ impl State {
                     next: Position { viewpoint: next },
                 })
             }
+            Retainer::Lease { flow, .. } => {
+                (self.flow_revision(flow)?.is_none()).then_some(Refusal::Missing {})
+            }
         })
     }
 
@@ -226,8 +234,8 @@ impl State {
         // A repeat of a durable reservation changes nothing and publishes no event.
         let mut changed = false;
         for (index, node) in request.nodes.iter().enumerate() {
-            let (node, roots) = match node {
-                Ok(rooted) => (&rooted.node, &rooted.roots),
+            let (node, roots, known) = match node {
+                Ok(rooted) => (&rooted.node, &rooted.roots, rooted.known),
                 Err(error) => {
                     outcome.errors.insert(index, error.clone());
                     continue;
@@ -247,16 +255,25 @@ impl State {
                 None
             };
             let mut verified = BTreeMap::new();
-            let error = if let Some((row, edges)) = &current {
+            // One that is only named is as it was reserved.
+            let mut node = node.clone();
+            let error = if known {
+                let itself = [node.id.clone()].into();
+                let error = self.check_children(&itself, &request.proofs)?;
+                if let (None, Some((row, edges))) = (&error, &current) {
+                    (node.context, node.edges) = (row.context.clone(), edges.clone());
+                    if let (true, Some(Ok(proof))) =
+                        (row.etag.is_empty(), request.proofs.get(&node.id))
+                    {
+                        verified.insert(node.id.clone(), proof.clone());
+                    }
+                }
+                error.map(of_itself)
+            } else if let Some((row, edges)) = &current {
                 if !row.freed.is_empty() {
                     Some(NodeError {
                         code: "node_freed",
                         message: "node is awaiting cleanup; retry after reclamation",
-                    })
-                } else if row.length != node.length {
-                    Some(NodeError {
-                        code: "length_collision",
-                        message: "node already has a different content length",
                     })
                 } else if *edges != node.edges {
                     Some(NodeError {
@@ -319,8 +336,9 @@ impl State {
                 let key = retainer.key();
                 changed |= !self.heap_edge(&node.id, &key)?;
                 retainers.insert(key);
-                let Retainer::Stage { flow, viewpoint } = retainer;
-                stages.insert(flow.clone(), viewpoint.clone());
+                if let Retainer::Stage { flow, viewpoint } = retainer {
+                    stages.insert(flow.clone(), viewpoint.clone());
+                }
             }
             let current = current.map(|(row, _)| row).unwrap_or_else(|| HeapNode {
                 context: node.context.clone(),
@@ -542,6 +560,7 @@ mod tests {
             Ok(crate::heap::Rooted {
                 roots: [0].into(),
                 node: node.clone(),
+                known: false,
             })
         };
         first.nodes.extend([rooted(&changed), rooted(&matching)]);
@@ -641,10 +660,11 @@ mod tests {
         state.transact_heap("3", &command.unwrap())?;
         assert_eq!(state.heap_node(id)?.unwrap(), original);
         assert!(state.plan_heap(&elsewhere)?.0.is_none());
+        // A blob of another length is another node, whoever has the token.
         let longer = super::tests::request("g", b"node-access-token", 5);
-        let (command, outcome) = state.plan_heap(&longer)?;
-        assert!(command.is_none());
-        assert_eq!(outcome.errors[&0].code, "length_collision");
+        assert_ne!(longer.nodes[0].as_ref().unwrap().node.id, *id);
+        let (_, outcome) = state.plan_heap(&longer)?;
+        assert!(outcome.errors.is_empty() && outcome.results[&0].write);
         state.native.conn.execute(format!(
             "UPDATE userspace_nodes SET etag='\"etag\"', promoted='not-a-date' WHERE id='{id}'"
         ))?;
@@ -655,7 +675,7 @@ mod tests {
         ))?;
         let (_, outcome) = state.plan_heap(&request)?;
         assert!(!outcome.results[&0].write && !outcome.results[&0].preview);
-        let parent = crate::heap::node_id(1, 0, b"parent");
+        let parent = crate::heap::node_id(1, 0, b"parent", 1);
         state.native.conn.execute(format!(
             "INSERT INTO userspace_edges VALUES('{id}','{parent}')"
         ))?;

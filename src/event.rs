@@ -1,4 +1,5 @@
 use crate::{
+    deltaflow::Leases,
     flexbuffer::{self, Extension},
     lexidecimal::Viewpoint,
 };
@@ -20,6 +21,8 @@ pub struct Marker {
     /// The Flow's last Milestone that its state includes, in decimal, or zero.
     pub covers: String,
     pub edges: std::collections::BTreeSet<String>,
+    /// The Flow's leases that its state relies on, where it has no edge.
+    pub leases: Option<Leases>,
     #[serde(skip)]
     pub verified: BTreeMap<String, crate::heap::Child>,
     pub viewpoint: String,
@@ -38,7 +41,7 @@ impl Marker {
             "invalid covered Milestone"
         );
         for id in &self.edges {
-            crate::heap::valid_node_id(id)?;
+            crate::heap::node_length(id)?;
         }
         ensure!(
             self.sha384 == format!("{:x}", Sha384::digest(&self.blob)),
@@ -169,6 +172,7 @@ mod tests {
     fn unary_batch_and_binary_blob() {
         let blob = vec![0, 255, 0, 128];
         let marker = Marker {
+            leases: None,
             covers: "0".into(),
             context: Default::default(),
             edges: Default::default(),
@@ -410,6 +414,7 @@ pub struct BlobRange {
     pub length: u64,
     pub sha384: String,
     pub covers: BigUint,
+    pub leases: Option<Leases>,
 }
 
 type CommandPrefix = (Vec<u8>, String, String);
@@ -597,6 +602,7 @@ fn ranges_from(
             length: blob.len() as u64,
             sha384,
             covers: marker.index("covers")?.get_str()?.parse()?,
+            leases: Option::deserialize(marker.index("leases")?)?,
         });
     }
     Ok(ranges)
@@ -914,6 +920,7 @@ mod envelope_tests {
                     markers: BTreeMap::from([(
                         format!("{i}-snow"),
                         Marker {
+                            leases: None,
                             covers: "0".into(),
                             context: Default::default(),
                             edges: Default::default(),

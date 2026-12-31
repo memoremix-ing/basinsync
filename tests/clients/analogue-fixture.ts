@@ -66,7 +66,7 @@ export async function fixture(label="analogue"){
     }
     const databases:Record<string,{id:string;revision:string;length:number;sha384:string}>={};
     for(const [name,image] of Object.entries(images)){
-      const token=crypto.getRandomValues(new Uint8Array(16)),node={id:`n-${lex(-1n)}/v.${lex(0n)}/t.${lex(16n)}/d_${sha384(token)}`,revision:crypto.randomUUID(),length:image.length,sha384:sha384(image)};databases[name]=node;
+      const token=crypto.getRandomValues(new Uint8Array(16)),node={id:`n-${lex(-1n)}/v.${lex(0n)}/t.${lex(16n)}/d_${sha384(token)}/b.${lex(BigInt(image.length))}`,revision:crypto.randomUUID(),length:image.length,sha384:sha384(image)};databases[name]=node;
       await s3.send(new PutObjectCommand({Bucket,Key:`${objectKeys.kernelHeap}young/${node.id}/${node.revision}`,Body:image,Metadata:{sha384:node.sha384}}));
     }
     assert.deepEqual(Object.keys(databases).sort(),["default.turso","kernel.turso"]);

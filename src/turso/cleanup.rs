@@ -268,7 +268,7 @@ mod tests {
     fn reserve(flow: &str, nodes: &[u8]) -> heap::Request {
         let nodes = nodes.iter().map(|n| heap::Node {
             context: Default::default(),
-            id: heap::node_id(0, 0, &[*n]),
+            id: heap::node_id(0, 0, &[*n], 1),
             length: 1,
             edges: Default::default(),
         });
@@ -280,6 +280,7 @@ mod tests {
             markers: BTreeMap::from([(
                 flow.into(),
                 event::Marker {
+                    leases: None,
                     covers: "0".into(),
                     context: Default::default(),
                     edges: Default::default(),
@@ -418,6 +419,32 @@ mod tests {
             "stale acknowledgments cannot remove the new allocation"
         );
         assert!(replay.database.as_ref().unwrap().heap_node(id)?.is_some());
+        Ok(())
+    }
+    /// A sweep releases what was staged, but not what is leased.
+    #[test]
+    fn sweeps_leave_leased_nodes() -> Result<()> {
+        let mut writer = timeline::State::default().into_stager();
+        let mut replay = timeline::State::default();
+        initialize(&mut writer, &mut replay, &["f"])?;
+        let lease = heap::Retainer::Lease {
+            flow: "f".into(),
+            strength: b"strong".into(),
+        };
+        let window = lease.key();
+        let mut request = reserve("f", &[1, 2]);
+        request.retainers.push(lease);
+        request.nodes[0].as_mut().unwrap().roots.insert(1);
+        apply(&mut replay, writer.prepare_heap(&request)?.0.unwrap())?;
+        apply(&mut replay, writer.prepare(vec![commit("f", "2")])?)?;
+        let prepared = writer.prepare_cleanup(sweep(vec![task("f", "2")], 4))?;
+        apply(&mut replay, prepared.unwrap())?;
+        let db = replay.database.as_ref().unwrap();
+        for (node, leased) in request.nodes.iter().zip([true, false]) {
+            let id = &node.as_ref().unwrap().node.id;
+            assert_eq!(db.heap_edge(id, &window)?, leased);
+            assert_eq!(db.heap_node(id)?.unwrap().freed.is_empty(), leased);
+        }
         Ok(())
     }
     /// Commits that share an event end what was staged for the first of them, and a

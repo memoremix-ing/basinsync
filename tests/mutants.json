@@ -30,6 +30,11 @@
     "scenarios": ["integration", "a reservation creates its Flow"]
   },
   {
+    "name": "heap: a node's length is not part of its id",
+    "edits": [["src/heap.rs", "lexidecimal::encode(&BigInt::from(length))", "lexidecimal::encode(&BigInt::from(length * 0))"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::ordered_node_ids_and_per_node_validation"]
+  },
+  {
     "name": "a Flow without a CommitMarker has one at Viewpoint zero",
     "edits": [["src/turso.rs", "Ok((!viewpoint.is_none()).then_some(viewpoint))", "Ok(Some(viewpoint))"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_reservation_creates_its_flow"]
@@ -1131,9 +1136,24 @@
     "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
   },
   {
+    "name": "leases: any strength is short enough",
+    "edits": [["src/heap.rs", "strength.len() <= crate::deltaflow::MAX_STRENGTH,\n                    \"strength exceeds its limit\"\n                );\n                let flow", "true,\n                    \"strength exceeds its limit\"\n                );\n                let flow"]],
+    "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
+  },
+  {
+    "name": "leases: a lease needs the right to commit",
+    "edits": [["src/heap.rs", "Self::Lease { .. } => \"appender\",", "Self::Lease { .. } => \"writer\","]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_auth::tests::an_answered_change_holds_at_every_server"]
+  },
+  {
     "name": "reads: a BulkOrder that ends before an event is taken to have it",
     "edits": [["src/flow_orders.rs", "if !order.covers(&next) || etag.is_empty() {", "if etag.is_empty() {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
+  },
+  {
+    "name": "leases: a sweep takes every edge there is",
+    "edits": [["src/turso/cleanup.rs", "            let edges = held(conn, &owner, budget)?;\n", "            let mut edges = held(conn, &owner, budget)?;\n            for (node, _) in edges.clone() {\n                let sql = \"SELECT retainer FROM userspace_edges WHERE node=?1 AND retainer>='_w_'\";\n                let others = strings(conn, sql, &[&node])?;\n                edges.extend(others.into_iter().map(|other| (node.clone(), other)));\n            }\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::sweeps_leave_leased_nodes"]
   },
   {
     "name": "covers: a later marker may cover less",
@@ -1157,12 +1177,12 @@
   },
   {
     "name": "covers: a marker may cover events that are not there",
-    "edits": [["src/batch.rs", "(*covers > latest).then_some", "(*covers > latest && false).then_some"]],
+    "edits": [["src/batch.rs", "if *covers > latest {", "if *covers > latest && false {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_pipeline::tests::a_marker_covers_what_its_flow_has"]
   },
   {
     "name": "covers: a commit does not see the deltaflows before it in a batch",
-    "edits": [["src/batch.rs", "let latest = (self.tail(flow, before)?)", "let latest = (before.tail(flow)?)"]],
+    "edits": [["src/batch.rs", "let latest = tail.at.milestone;", "let latest = before.tail(flow)?.unwrap_or_default().at.milestone;"]],
     "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
   },
   {
@@ -1236,13 +1256,43 @@
     "cargo": ["test", "--locked", "--lib", "recovery_cache::tests::unavailable_cache"]
   },
   {
+    "name": "leases: a marker may rely on a lease that its Flow has passed",
+    "edits": [["src/batch.rs", "Ok((leases.min < strength).then_some", "Ok((leases.min < strength && false).then_some"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "leases: a marker needs leases as strong as its Flow is by now",
+    "edits": [["src/batch.rs", "let strength = self.strength(flow, covers, before)?;", "let strength = tail.strength;"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
+    "name": "leases: a commit does not see how strong the deltaflows before it leave a Flow",
+    "edits": [["src/batch.rs", "let mut strength = match self.strengths.get(flow) {", "let mut strength = match self.strengths.get(flow).filter(|_| false) {"]],
+    "cargo": ["test", "--locked", "--lib", "batch::tests::batches_are_decided_in_order_and_replay"]
+  },
+  {
     "name": "leases: a delta may rely on another Flow's",
     "edits": [["src/deltaflow.rs", "                leases.index(0)?.get_str()? == flow,\n", "                !flow.is_empty(),\n"]],
     "cargo": ["test", "--locked", "--lib", "deltaflow::tests::leases_name_their_flow_and_one_strength_or_two"]
   },
   {
+    "name": "leases: a marker may rely on another Flow's",
+    "edits": [["src/details.rs", "crate::event::normalize_flow(&named)? == flow,", "crate::event::normalize_flow(&named)?.is_empty() || !flow.is_empty(),"]],
+    "cargo": ["test", "--locked", "--lib", "details::tests::leases_name_their_flow_and_one_strength_or_two"]
+  },
+  {
     "name": "leases: the same strength is written twice",
     "edits": [["src/deltaflow.rs", "Some(&self.min).filter(|min| **min != self.max)", "Some(&self.min)"]],
     "cargo": ["test", "--locked", "--lib", "deltaflow::tests::leases_name_their_flow_and_one_strength_or_two"]
+  },
+  {
+    "name": "leases: a node that is only named may be a new one",
+    "edits": [["src/turso/heap.rs", "            let error = if known {\n", "            let error = if known && current.is_some() {\n"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_id_alone"]
+  },
+  {
+    "name": "leases: a HEAD of a named node is forgotten",
+    "edits": [["src/turso/heap.rs", "(row.etag.is_empty(), request.proofs.get(&node.id))", "(row.etag.is_empty() && !known, request.proofs.get(&node.id))"]],
+    "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_id_alone"]
   }
 ]

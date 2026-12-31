@@ -17,6 +17,7 @@
 [flow]: <glossary/flow.md>
 [flow-reads]: <flow-reads.md>
 [heap-reservation]: <glossary/heap-reservation.md>
+[lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
 [message-schemas]: <message-schemas.md>
@@ -81,7 +82,7 @@ event in the feed takes the next *Milestone*[~][milestone], and the second of `u
 there exactly when the feed is, is the *update id*[~][update-id] that the next delta must
 name. A `null` feed appends nothing, only requiring that the *Flow*[~][flow]
 has not progressed. `leases` has the *strengths*[~][strength] of the weakest and the
-strongest *lease* that the events rely on, with `min` no stronger than
+strongest *lease*[~][lease-protocol] that the events rely on, with `min` no stronger than
 `max`; a `null` feed has none. One *strength*[~][strength] stands for both. Accept either form,
 and write the shorter. The *Flow*[~][flow] that the leases are of must be the delta's own, so
 a client that sends another's events by mistake is told at once.
@@ -95,7 +96,7 @@ that builds on one still unanswered, and it fails if the earlier one does.
 
 The last event of a delta raises its *Flow's*[~][flow] *strength*[~][strength] to
 `strength`; those before it leave it, since a *marker*[~][commit-marker] may
-*cover*[~][epilogue-protocol] only some of them. A `null` feed is checked too, but raises
+*cover*[~][lease-protocol] only some of them. A `null` feed is checked too, but raises
 nothing.
 
 *Flow ids*[~][object-keys] must already be lowercase. A feed has at least one event. Each is one nested *EnvBuf*[~][envbuf] with
@@ -229,7 +230,7 @@ that it writes as it prepares or replays one:
   *byte coordinates*[~][byte-coordinate] find them, for both kinds of *BulkOrder*[~][bulk-order];
 - `recent.turso`, an index of them: for each *Flow*[~][flow] that an event appends to, which
   *Milestones*[~][milestone] it has, where in the event they are, the *update
-  id*[~][update-id] and `leases` of each delta, and the
+  id*[~][update-id] and *leases*[~][lease-protocol] of each delta, and the
   *strength*[~][strength] after each event.
 
 No event or backup has the index. Journaling it in `default.turso` would add to every event of

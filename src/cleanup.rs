@@ -57,7 +57,7 @@ impl Command {
         }
         let mut ids = std::collections::BTreeSet::new();
         for node in self.erased.iter().chain(&self.detaching) {
-            crate::heap::valid_node_id(&node.id)?;
+            crate::heap::node_length(&node.id)?;
             crate::heap::valid_revision(&node.revision)?;
             time::OffsetDateTime::parse(
                 &node.freed,

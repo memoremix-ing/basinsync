@@ -6,7 +6,7 @@ import { spawn } from "bun";
 import { DeleteObjectCommand, HeadObjectCommand, CopyObjectCommand, CreateBucketCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { encode as flexEncode } from "flatbuffers/js/flexbuffers.js";
 import { toObject, encode as extensionEncode } from "./flexbuffer";
-import { commit, form, epilogueStatus as fullStatus, latestBlob, sha384, sha384Bytes, type ApiError, type CommitResponse, type Timelines, type ViewpointMismatch, reserveHeap, type HeapResponse, type HeapNode } from "./client";
+import { commit, form, epilogueStatus as fullStatus, latestBlob, leases, sha384, sha384Bytes, type ApiError, type CommitResponse, type Timelines, type ViewpointMismatch, reserveHeap, type HeapResponse, type HeapNode } from "./client";
 import { parse, stringify } from "./json0";
 import { key, fromKey } from "./timeline";
 import { decodeBulkOrder } from "./bulkorder";
@@ -186,7 +186,7 @@ async function assertManifestRange(bucket:string,milestone:bigint,stored?:Uint8A
   assert.equal(selected.$metadata.httpStatusCode,206);
   assert.deepEqual(await selected.Body!.transformToByteArray(),stored.slice(frame.start,frame.end));
 }
-const marker = (blob: Uint8Array, viewpoint="1"): Marker => ({blob,viewpoint,sha384:sha384(blob),edges:[],context:{},covers:"0"});
+const marker = (blob: Uint8Array, viewpoint="1"): Marker => ({blob,viewpoint,sha384:sha384(blob),edges:[],context:{},covers:"0",leases:null});
 async function seed(bucket: string, milestone: bigint, payload: Uint8Array) {
   await s3.send(new PutObjectCommand({Bucket:bucket,Key:key(milestone),Body:payload}));
 }
@@ -423,9 +423,9 @@ try {
   });
   assert.deepEqual(await epilogueStatus(writer.url,flowA),{latest:null});
   await mismatch(await commit(writer.url,flowA,a,2n),1n);
-  for (const kind of ["missing-details","missing-covers","null-covers","duplicate-details","missing-flow","nul-flow","long-flow","missing-blob","duplicate-blob","unknown-part","legacy-part","unknown-details","decimal","number","negative","missing-viewpoint","missing-digest","missing-edges","hex-digest","array-digest","wrong-digest","short-digest","long-digest","malformed-json","duplicate-property","unescaped-flow","invalid-base64"]) {
+  for (const kind of ["missing-details","missing-covers","null-covers","missing-leases","unnamed-leases","another-leases","duplicate-details","missing-flow","nul-flow","long-flow","missing-blob","duplicate-blob","unknown-part","legacy-part","unknown-details","decimal","number","negative","missing-viewpoint","missing-digest","missing-edges","hex-digest","array-digest","wrong-digest","short-digest","long-digest","malformed-json","duplicate-property","unescaped-flow","invalid-base64"]) {
     const data = form(flowA,a,1n);
-    const details: Record<string,unknown> = {flow:flowA,viewpoint:1n,covers:0n,sha384:sha384Bytes(a),edges:[]};
+    const details: Record<string,unknown> = {flow:flowA,viewpoint:1n,covers:0n,leases:null,sha384:sha384Bytes(a),edges:[]};
     if(kind==="missing-flow")delete details.flow;
     if(kind==="nul-flow")details.flow="x\0y";
     if(kind==="long-flow")details.flow="x".repeat(600);
@@ -438,6 +438,9 @@ try {
     if(kind==="missing-edges")delete details.edges;
     if(kind==="missing-covers")delete details.covers;
     if(kind==="null-covers")details.covers=null;
+    if(kind==="missing-leases")delete details.leases;
+    if(kind==="unnamed-leases")details.leases=[new Uint8Array()];
+    if(kind==="another-leases")details.leases=leases("another",new Uint8Array());
     if(kind==="hex-digest")details.sha384=sha384(a);
     if(kind==="array-digest")details.sha384=Array.from(sha384Bytes(a));
     if(kind==="wrong-digest")details.sha384=new Uint8Array(48).fill(255);
@@ -461,7 +464,7 @@ try {
   // JSON0 accepts standard base64 too; multipart part ordering is immaterial.
   const alternate = new FormData();
   alternate.set("blob",new Blob([a]));
-  const wire = JSON.parse(stringify({flow:flowA,viewpoint:2n,covers:0n,sha384:sha384Bytes(a),edges:[]}));
+  const wire = JSON.parse(stringify({flow:flowA,viewpoint:2n,covers:0n,leases:null,sha384:sha384Bytes(a),edges:[]}));
   wire.sha384=`0%${Buffer.from(sha384Bytes(a)).toString("base64")}`;
   alternate.set("details",JSON.stringify(wire));
   await mismatch(await fetch(`${writer.url}/api/v0/epilogue`,{method:"PUT",body:alternate}),1n);
@@ -1064,7 +1067,7 @@ try {
     const b=await bucket(),stateDir=`${artifacts}/heap-state`;
     const app=await server(b,endpoint,{BASINSYNC_SCRATCH_DIR:stateDir});
     const flow="0x-staging",secret=bytes("client-only-heap-secret-44b5317c76db0c09"),emptySecret=bytes("client-only-empty-node-secret-d9a812f"),oversize=bytes("oversized-client-token-"+"x".repeat(64));
-    const id=(token:Uint8Array)=>`n-${lex(-1n)}/v.${lex(0n)}/t.${lex(BigInt(token.length))}/d_${sha384(token)}`;
+    const id=(token:Uint8Array,length=7)=>`n-${lex(-1n)}/v.${lex(0n)}/t.${lex(BigInt(token.length))}/d_${sha384(token)}/b.${lex(BigInt(length))}`;
     const owner=(f:string,v:bigint)=>`_a_${f}/v.${lex(0n)}/e.${lex(v)}`;
     const node=(token=secret,length=7):HeapNode=>({auth:[0,0,token],length,edges:[]});
     async function reserved(response:Response){await status(response.clone(),200);return parse<HeapResponse>(await response.text());}
@@ -1082,9 +1085,9 @@ try {
     await createFlows(app.url,flow);
     const response=await reserved(await reserveHeap(app.url,flow,2n,input));
     assert.equal(response.timelines.basin.milestone,2n);
-    assert.deepEqual(Object.keys(response.results!),["0","5","7"]);
-    assert.deepEqual(Object.keys(response.errors!),["1","2","3","4","6"]);
-    assert.deepEqual(Object.values(response.errors!).map(e=>e.code),["height_limit","unsupported_version","invalid_node","token_limit","length_collision"]);
+    assert.deepEqual(Object.keys(response.results!),["0","5","6","7"],"a token with another length names another node");
+    assert.deepEqual(Object.keys(response.errors!),["1","2","3","4"]);
+    assert.deepEqual(Object.values(response.errors!).map(e=>e.code),["height_limit","unsupported_version","invalid_node","token_limit"]);
     const actions=response.results![0].actions,zero=response.results![7].actions;
     assert(actions.write&&actions.preview&&zero.write&&zero.preview);
     const revision = new URL(actions.write.url).pathname.split("/").at(-1)!;
@@ -1175,7 +1178,7 @@ try {
     assert.deepEqual(await epilogueStatus(app.url,flow),{latest:null},"a recovered Flow still has no CommitMarker");
     const write=result.results![0].actions.write!;
     const put=await fetch(write.url,{method:"PUT",headers:write.headers,body:bytes("staged")});assert(put.ok,await put.text());
-    await status(await commit(app.url,flow,bytes("first"),1n,undefined,[{auth:input.auth}]),201);
+    await status(await commit(app.url,flow,bytes("first"),1n,undefined,[{auth:input.auth,length:input.length}]),201);
     assert.deepEqual(await epilogueStatus(app.url,flow),{latest:{viewpoint:1n}});
     assert.equal((await materializedRevisions(b))[flow],revision,"committing keeps the Flow's revision");
     await stop(app.process);
@@ -1323,7 +1326,7 @@ try {
     const app=await server(b,proxy.url);
     const token=(name:string)=>bytes(`deep-node-auth-private-${name}`);
     const leaf=(name:string):HeapNode=>({auth:[0,0,token(name)],length:1,edges:[]});
-    const parent=(height:number,name:string,children:HeapNode[]):HeapNode=>({auth:[height,0,token(name)],length:1,edges:children.map(n=>({auth:n.auth}))});
+    const parent=(height:number,name:string,children:HeapNode[]):HeapNode=>({auth:[height,0,token(name)],length:1,edges:children.map(n=>({auth:n.auth,length:n.length}))});
     await createFlows(app.url,"leaves","deep","sharing");
     const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,nodes);await status(r.clone(),200);const body=parse<HeapResponse>(await r.text());if(body.results)flows.add(flow);return body;};
     const upload=async(a:NonNullable<HeapResponse["results"]>[number]["actions"])=>{assert(a.write);const r=await fetch(a.write.url,{method:"PUT",headers:a.write.headers,body:bytes("x")});assert(r.ok,await r.text());};
@@ -1336,7 +1339,7 @@ try {
     const rootNode=parent(2,"root",[left,right]),rootResult=await reserve("deep",[rootNode]);await upload(rootResult.results![0].actions);
     const rootPath=new URL(rootResult.results![0].actions.preview!.url).pathname;rootId=rootPath.split(`/${objectKeys.userHeap}young/`)[1].split("/").slice(0,-1).join("/");
     const repeat=await reserve("sharing",[{...left,edges:[...left.edges].reverse().concat(left.edges[0])}]);assert(repeat.results);assert.equal(new URL(repeat.results![0].actions.preview!.url).pathname,new URL(leftResult.results![0].actions.preview!.url).pathname);
-    assert.equal((await reserve("deep",[{...left,length:2}])).errors![0].code,"length_collision");
+    const longer=await reserve("sharing",[{...left,length:2}]);assert(longer.results![0].actions.write,"another length is another node");
     assert.equal((await reserve("deep",[{...left,edges:[left.edges[0]]}])).errors![0].code,"edges_collision");
     assert.equal((await reserve("deep",[parent(1,"bad-height",[left])])).errors![0].code,"invalid_height");
     assert.equal((await reserve("deep",[parent(1,"unknown",[leaf("unknown-child")])])).errors![0].code,"child_unknown");
@@ -1381,7 +1384,7 @@ try {
     const b=await bucket(),gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>();let held=false,target="";
     const proxy=relay(async(request,response)=>{if(!held&&request.method==="HEAD"&&new URL(request.url).pathname===target&&response.status===200){held=true;entered.resolve();await gate.promise;}return response;});
     const app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"15"});
-    const child:HeapNode={auth:[0,0,bytes("verification-race-child")],length:1,edges:[]},parent:HeapNode={auth:[1,0,bytes("verification-race-parent")],length:1,edges:[{auth:child.auth}]};
+    const child:HeapNode={auth:[0,0,bytes("verification-race-child")],length:1,edges:[]},parent:HeapNode={auth:[1,0,bytes("verification-race-parent")],length:1,edges:[{auth:child.auth,length:child.length}]};
     await createFlows(app.url,"old","parent","replacement");
     const reserve=async(flow:string,nodes:HeapNode[])=>{const r=await reserveHeap(app.url,flow,2n,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
     const first=(await reserve("old",[child])).results![0].actions;assert(first.write);const put=await fetch(first.write.url,{method:"PUT",headers:first.write.headers,body:bytes("x")});assert(put.ok);target=new URL(first.preview!.url).pathname;
@@ -1431,24 +1434,24 @@ try {
     const reserve=async(flow:string,nodes:HeapNode[],vp=2n)=>{const r=await reserveHeap(app.url,flow,vp,nodes);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
     const upload=async(action:NonNullable<HeapResponse["results"]>[number]["actions"]["write"],body=bytes("x"))=>{assert(action);const r=await fetch(action.url,{method:"PUT",headers:action.headers,body});assert(r.ok,await r.text());};
     const leaves=await reserve("stage",[leaf,orphan]);await upload(leaves.results![0].actions.write);await upload(leaves.results![1].actions.write);
-    const parent:HeapNode={auth:auth(1,"parent"),length:1,edges:[{auth:leaf.auth}],context:{kind:"parent"}};
+    const parent:HeapNode={auth:auth(1,"parent"),length:1,edges:[{auth:leaf.auth,length:leaf.length}],context:{kind:"parent"}};
     const parentActions=(await reserve("stage",[parent])).results![0].actions;assert(parentActions.preview);
     const parentId=new URL(parentActions.preview.url).pathname.split(`/${objectKeys.userHeap}young/`)[1]!.split("/").slice(0,-1).join("/");
-    const missing=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth}]);await status(missing.clone(),422);assert.equal(parse<ApiError>(await missing.text()).error,"child_missing");
+    const missing=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length}]);await status(missing.clone(),422);assert.equal(parse<ApiError>(await missing.text()).error,"child_missing");
     assert.deepEqual(await epilogueStatus(app.url,"graph"),{latest:null});
-    const unknown=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:auth(0,"unknown")}]);await status(unknown.clone(),422);assert.equal(parse<ApiError>(await unknown.text()).error,"child_unknown");
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth},{auth:leaf.auth}]),422);
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[129,0,bytes("too-high")]}]),422);
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[0,1,bytes("wrong-version")]}]),422);
+    const unknown=await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:auth(0,"unknown"),length:1}]);await status(unknown.clone(),422);assert.equal(parse<ApiError>(await unknown.text()).error,"child_unknown");
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length},{auth:leaf.auth,length:leaf.length}]),422);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[129,0,bytes("too-high")],length:1}]),422);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:[0,1,bytes("wrong-version")],length:1}]),422);
     await upload(parentActions.write);
     rootPath=new URL(parentActions.read.url).pathname;rootYoung=new URL(parentActions.preview.url).pathname;
-    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth},{auth:parent.auth}]),201);
+    await status(await commit(app.url,"graph",bytes("marker"),1n,undefined,[{auth:parent.auth,length:parent.length},{auth:parent.auth,length:parent.length}]),201);
     const markerImage=await image();const owner=`_m_graph/v.${lex(0n)}/e.${lex(1n)}`;
     assert((await inspect(parentId,owner,markerImage)).retained);
     const markerEvent=await get(b,(await committedKeys(s3,b,objectKeys.timeline)).map(fromKey).reduce((a,b)=>a>b?a:b));
     assert.equal((eventTuples(markerEvent)[0]![3] as {markers:Record<string,{edges:string[]}>}).markers.graph!.edges.length,1,"marker edge IDs are deduplicated");
     assert(!Buffer.from(markerEvent).includes(bytes("marker-edge-private-")),"marker auth tokens never persist");
-    await mismatch(await commit(app.url,"graph",bytes("wrong"),1n,undefined,[{auth:parent.auth}]),2n);
+    await mismatch(await commit(app.url,"graph",bytes("wrong"),1n,undefined,[{auth:parent.auth,length:parent.length}]),2n);
     await status(await commit(app.url,"stage",bytes("release"),2n),201);
     await stop(app.process);
     holdCopies=true;
@@ -1470,9 +1473,9 @@ try {
     }
     await eventually(async()=>{const r=await fetch(leaves.results![1].actions.preview!.url,{headers:leaves.results![1].actions.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
     const repeated=(await reserve("graph",[parent],2n)).results![0].actions;assert.equal(repeated.write,null);assert.equal(repeated.preview,null);assert.equal(new URL(repeated.read.url).pathname,rootPath);
-    const newParent:HeapNode={auth:auth(2,"new-parent"),length:1,edges:[{auth:parent.auth}]};
+    const newParent:HeapNode={auth:auth(2,"new-parent"),length:1,edges:[{auth:parent.auth,length:parent.length}]};
     assert((await reserve("next",[newParent])).results);
-    await status(await commit(app.url,"other",bytes("old-node-edge"),1n,undefined,[{auth:parent.auth}]),201);
+    await status(await commit(app.url,"other",bytes("old-node-edge"),1n,undefined,[{auth:parent.auth,length:parent.length}]),201);
     const node=(await inspect(parentId,owner));assert(node.promoted&&node.marked&&!node.freed);
     await stop(app.process);
     app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_BACKUP_INTERVAL_MS:"10"});
@@ -1502,7 +1505,7 @@ try {
     await createFlows(app.url,"f");
     const r=await reserveHeap(app.url,"f",2n,[input]);await status(r.clone(),200);const actions=parse<HeapResponse>(await r.text()).results![0].actions;assert(actions.write&&actions.preview);
     const p=await fetch(actions.write.url,{method:"PUT",headers:actions.write.headers,body:data});assert(p.ok);
-    await status(await commit(app.url,"f",bytes("marker"),2n,undefined,[{auth:input.auth}]),201);
+    await status(await commit(app.url,"f",bytes("marker"),2n,undefined,[{auth:input.auth,length:input.length}]),201);
     await timeout(copyRejected.promise);await Bun.sleep(40);assert.equal(sourceReads,0,"COPY failure cannot silently relay bytes");
     await stop(app.process);
     unsupported=false;
@@ -1528,14 +1531,14 @@ try {
     const reserve=async(flow:string)=>{const r=await reserveHeap(app.url,flow,2n,[node]);await status(r.clone(),200);return parse<HeapResponse>(await r.text());};
     const first=(await reserve("stage")).results![0].actions;assert(first.write&&first.preview);
     let r=await fetch(first.write.url,{method:"PUT",headers:first.write.headers,body:bytes("x")});assert(r.ok);target=new URL(first.preview.url).pathname;
-    const pending=commit(app.url,"marker",bytes("marker"),1n,undefined,[{auth:node.auth}]);await timeout(entered.promise);
+    const pending=commit(app.url,"marker",bytes("marker"),1n,undefined,[{auth:node.auth,length:node.length}]);await timeout(entered.promise);
     await status(await commit(app.url,"stage",bytes("release"),2n),201);
     await eventually(async()=>{const r=await fetch(first.preview!.url,{headers:first.preview!.headers});await r.arrayBuffer();return r.status;},s=>s===404||s===412);
     const next=(await eventually(()=>reserve("replacement"),r=>!!r.results)).results![0].actions;assert(next.write);assert.notEqual(new URL(next.write.url).pathname,target);
     r=await fetch(next.write.url,{method:"PUT",headers:next.write.headers,body:bytes("x")});assert(r.ok);gate.resolve();
     const rejected=await pending;await status(rejected.clone(),422);assert.equal(parse<ApiError>(await rejected.text()).error,"child_changed");
     assert.deepEqual(await epilogueStatus(app.url,"marker"),{latest:null});
-    await status(await commit(app.url,"marker",bytes("retry"),1n,undefined,[{auth:node.auth}]),201);
+    await status(await commit(app.url,"marker",bytes("retry"),1n,undefined,[{auth:node.auth,length:node.length}]),201);
     await stop(app.process);
   });
 

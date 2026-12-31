@@ -860,6 +860,7 @@ impl Preparation {
                         length: range.length,
                         sha384: range.sha384,
                         covers: range.covers,
+                        leases: range.leases,
                     });
                     break;
                 }
@@ -1128,7 +1129,8 @@ fn decide_commit(
     if let Err(refusal) = gate.decide(stager.auth(), queued.key.as_ref(), needs) {
         return Ok(Err(refusal.into()));
     }
-    if let Some(refusal) = draft.refuse(flow, viewpoint, covers, stager)? {
+    let relied = (&*covers, marker.leases.as_ref());
+    if let Some(refusal) = draft.refuse(flow, viewpoint, relied, stager)? {
         return Ok(Err(refusal.into()));
     }
     if let Some(error) = stager.check_children(&marker.edges, proofs)? {
@@ -1239,6 +1241,13 @@ impl From<Refusal> for Failure {
             Refusal::More { latest } => Self::Beyond(MilestoneTooHigh {
                 error: error("covers_too_high", "the Flow has no such event to cover"),
                 latest,
+            }),
+            Refusal::Weak { strength } => Self::Weak(LeaseTooWeak {
+                error: error(
+                    "lease_too_weak",
+                    "the Flow, at what the marker covers, is stronger than a lease",
+                ),
+                strength,
             }),
         }
     }

@@ -1119,6 +1119,13 @@ impl Before for State {
     fn tail(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
         self.flow(flow)
     }
+    fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
+        let recent = self.recent.index();
+        self.connection()?.map_or_else(
+            || Ok(vec![]),
+            |conn| crate::flow_orders::strength_at(conn, &recent, flow, event),
+        )
+    }
 }
 impl Before for Stager {
     fn place(&self, flow: &str) -> Result<event::Place> {
@@ -1126,6 +1133,9 @@ impl Before for Stager {
     }
     fn tail(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
         self.state.flow(flow)
+    }
+    fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
+        self.state.strength(flow, event)
     }
 }
 
@@ -1167,6 +1177,7 @@ fn validate_locations(
                         length: range.length,
                         sha384: range.sha384.clone(),
                         covers: range.covers.clone(),
+                        leases: range.leases.clone(),
                     }),
                 "recovered marker location disagrees with encoded blob"
             );
@@ -1337,6 +1348,7 @@ mod tests {
     fn marker(viewpoint: &str) -> event::Marker {
         use sha2::{Digest, Sha384};
         event::Marker {
+            leases: None,
             covers: "0".into(),
             context: Default::default(),
             edges: Default::default(),
@@ -1597,6 +1609,7 @@ mod group_tests {
             markers: BTreeMap::from([(
                 "group".into(),
                 event::Marker {
+                    leases: None,
                     covers: "0".into(),
                     context: Default::default(),
                     edges: Default::default(),
@@ -2067,6 +2080,7 @@ mod auth_tests {
             markers: BTreeMap::from([(
                 "flow".into(),
                 event::Marker {
+                    leases: None,
                     covers: "0".into(),
                     context: Default::default(),
                     edges: Default::default(),

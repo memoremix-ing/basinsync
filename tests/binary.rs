@@ -131,6 +131,7 @@ async fn seed(site: &Site) -> Result<()> {
     let state = timeline::State::default();
     let prefix = state.prefix();
     let marker = event::Marker {
+        leases: None,
         covers: "0".into(),
         context: Default::default(),
         edges: Default::default(),

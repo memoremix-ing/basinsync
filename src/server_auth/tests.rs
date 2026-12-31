@@ -86,6 +86,16 @@ async fn reserve(server: &Server, retainers: Value) -> Result<u16> {
     let asked = server.ask("POST", path, "application/json", body.into());
     Ok(asked.await??.0)
 }
+/// The status of a reservation that leases nodes, and of one that stages them too.
+async fn leases(server: &mut Server, key: Option<&str>, flow: &str) -> Result<(u16, u16)> {
+    let before = std::mem::replace(&mut server.key, key.map(Into::into));
+    let lease = json!([0, "lease", { "flow": flow, "strength": "0*" }]);
+    let stage = json!([0, "stage", { "flow": flow, "viewpoint": "0x1" }]);
+    let leased = reserve(server, json!([lease])).await;
+    let both = reserve(server, json!([lease, stage])).await;
+    server.key = before;
+    Ok((leased?, both?))
+}
 fn all(status: u16, commit: u16, append: &str) -> (u16, u16, String) {
     (status, commit, append.into())
 }
@@ -110,6 +120,10 @@ fn an_answered_change_holds_at_every_server() -> Result<()> {
             assert_eq!(asks(server, key, "a").await?, all(200, 409, "conflict"));
             assert_eq!(asks(server, key, "b").await?, all(403, 403, "conflict"));
             assert_eq!(asks(server, key, "c").await?, all(403, 403, "forbidden"));
+            // Whoever may append may lease nodes, but one refusal refuses the request.
+            for (flow, expected) in [("a", (200, 200)), ("b", (200, 403)), ("c", (403, 403))] {
+                assert_eq!(leases(server, key, flow).await?, expected, "{flow}");
+            }
             for other in [None, Some("bsk_0"), Some("")] {
                 let refused = all(401, 401, "refused");
                 assert_eq!(asks(server, other, "a").await?, refused);

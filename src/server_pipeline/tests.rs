@@ -6,15 +6,38 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+/// Reserve one node with one retainer. The path of its object, or why there is none.
+async fn reserve(server: &Server, retainer: Value) -> Result<Result<String, String>> {
+    let node = json!({ "roots": [0], "auth": [0, 0, "0*"], "length": 0, "edges": [] });
+    let body = json!({ "retainers": [retainer], "nodes": [node] }).to_string();
+    let path = "/api/v0/userspace/heap/reserve";
+    let asked = server.ask("POST", path, "application/json", body.into());
+    let (status, body) = asked.await??;
+    anyhow::ensure!(status == 200, "{status} {body}");
+    let url = body["results"]["0"]["actions"]["read"]["url"].as_str();
+    Ok(match url {
+        Some(url) => Ok(url.split('?').next().unwrap().to_owned()),
+        None => {
+            let refused = body["retainers"]["0"]["code"].as_str();
+            let refused = refused.or(body["errors"]["0"]["code"].as_str());
+            Err(refused.context("no answer for the node")?.to_owned())
+        }
+    })
+}
+
 /// A commit covers only events that its Flow has, archived or not, and no fewer than the
-/// marker before it.
+/// marker before it. It ends no lease.
 #[test]
 fn a_marker_covers_what_its_flow_has_and_no_less_than_the_one_before() -> Result<()> {
     with_servers(async |[mut one, mut two, _]| {
+        one.settings.cleanup.interval = Duration::from_millis(5);
         one.start().await?;
         one.commits("first").await?;
         two.start().await?;
         until("a follower", || two.follows()).await?;
+        let lease = json!([0, "lease", { "flow": "a", "strength": "0*" }]);
+        let leased = reserve(&one, lease.clone()).await?;
+        assert!(leased.is_ok(), "{leased:?}");
         let refused = async |covers: u64, error: &str, latest: &str| -> Result<()> {
             let (status, body) = two.commit_covering("a", 2, "", covers).await??;
             assert_eq!((status, &body["error"]), (422, &json!(error)));
@@ -46,6 +69,9 @@ fn a_marker_covers_what_its_flow_has_and_no_less_than_the_one_before() -> Result
         let (status, body) = one.commit_covering("a", 3, "", 2).await??;
         assert_eq!(status, 201, "{body}");
         assert_eq!(latest(&one).await?, json!(["0x3", "0x2"]));
+        let committed = one.milestone();
+        until("a sweep", || one.milestone() > committed).await?;
+        assert_eq!(reserve(&one, lease).await?, leased);
         Ok(())
     })
 }

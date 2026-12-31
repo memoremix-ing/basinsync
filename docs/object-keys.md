@@ -12,6 +12,7 @@
 [follower-protocol]: <follower-protocol.md>
 [heap]: <glossary/heap.md>
 [kernelspace]: <glossary/kernelspace.md>
+[leasing-window]: <glossary/leasing-window.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
 [milestone]: <glossary/milestone.md>
@@ -22,6 +23,7 @@
 [retainer]: <glossary/retainer.md>
 [revision]: <glossary/revision.md>
 [sha384]: <glossary/sha384.md>
+[strength]: <glossary/strength.md>
 [tombstone]: <glossary/tombstone.md>
 [userspace]: <glossary/userspace.md>
 [viewpoint]: <glossary/viewpoint.md>
@@ -64,11 +66,12 @@ Reject `/` and every other character outside that subset.
 ## Node ids
 
 ```text
-n-${lex(~height)}/v.${lex(version)}/t.${lex(token.length)}/d_${sha384(token)}
+n-${lex(~height)}/v.${lex(version)}/t.${lex(token.length)}/d_${sha384(token)}/b.${lex(blob.length)}
 ```
 
 `height` is the *node height*[~][node-height]; `version` is currently zero.
-`token.length` counts *access-token*[~][access-token] bytes. The *derived
+`token.length` counts *access-token*[~][access-token] bytes, and `blob.length` those of the
+object. The *derived
 subkey*[~][derived-subkey] is lowercase hexadecimal *SHA-384*[~][sha384]; never
 persist the token itself.
 
@@ -79,13 +82,15 @@ These are *retainer*[~][retainer] identifiers, not additional S3 objects:
 ```text
 _a_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # staging area
 _m_${flow}/v.${lex(version)}/e.${lex(viewpoint)}   # CommitMarker
+_w_${flow}/v.${lex(version)}/s.${hex(strength)}    # leasing window
 ```
 
 For *KernelSpace*[~][kernelspace], replace `${flow}` with the internal owner,
-`basin`.
+`basin`. It has no *leasing windows*[~][leasing-window]. Lowercase hexadecimal
+orders them as their *strengths*[~][strength] are.
 
 An outgoing *node*[~][node] edge uses the parent's `node_id` as its
-*retainer*[~][retainer]. Require `retainer < node`; `_a_`/`_m_` precede `n-`,
+*retainer*[~][retainer]. Require `retainer < node`; `_a_`/`_m_`/`_w_` precede `n-`,
 and complemented *heights*[~][node-height] order parents before children.
 
 ## Object bodies

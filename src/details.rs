@@ -12,10 +12,41 @@ pub struct CommitDetails {
     pub edges: Vec<crate::heap::WireEdge>,
     #[serde(deserialize_with = "crate::json0::deserialize_text")]
     pub flow: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub leases: Option<WireLeases>,
     #[serde(deserialize_with = "crate::json0::deserialize_viewpoint")]
     pub viewpoint: Viewpoint,
     #[serde(deserialize_with = "crate::json0::deserialize_bytes")]
     pub sha384: Vec<u8>,
+}
+
+/// The Flow that some leases are of, and how strong they are, or the weakest and the strongest.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum WireLeases {
+    One(
+        #[serde(deserialize_with = "crate::json0::deserialize_text")] String,
+        #[serde(deserialize_with = "crate::json0::deserialize_bytes")] Vec<u8>,
+    ),
+    Ends(
+        #[serde(deserialize_with = "crate::json0::deserialize_text")] String,
+        #[serde(deserialize_with = "crate::json0::deserialize_bytes")] Vec<u8>,
+        #[serde(deserialize_with = "crate::json0::deserialize_bytes")] Vec<u8>,
+    ),
+}
+impl WireLeases {
+    /// Those that something in `flow` relies on, which must be its own.
+    pub fn of(self, flow: &str) -> anyhow::Result<crate::deltaflow::Leases> {
+        let (named, ends) = match self {
+            Self::One(named, strength) => (named, vec![strength]),
+            Self::Ends(named, min, max) => (named, vec![min, max]),
+        };
+        anyhow::ensure!(
+            crate::event::normalize_flow(&named)? == flow,
+            "a marker relies only on leases of its own Flow"
+        );
+        crate::deltaflow::Leases::given(ends)
+    }
 }
 
 /// Validate before journal publication: S3 metadata names are case-insensitive,
@@ -55,6 +86,7 @@ pub fn context_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deltaflow::Leases;
     use base64::Engine;
     use num_bigint::BigUint;
     use proptest::prelude::*;
@@ -62,7 +94,7 @@ mod tests {
     #[test]
     fn context_is_json0_text_and_valid_s3_metadata() {
         let details: CommitDetails = serde_json::from_value(serde_json::json!({
-            "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*", "covers":"0x0",
+            "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*", "covers":"0x0","leases":null,
             "context":{"Kind":"00x-literal", "empty":"", "0-key":"00"}
         }))
         .unwrap();
@@ -78,7 +110,7 @@ mod tests {
         ] {
             assert!(
                 serde_json::from_value::<CommitDetails>(serde_json::json!({
-                    "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*", "covers":"0x0", "context":context
+                    "flow":"f", "viewpoint":"0x0", "edges":[], "sha384":"0*", "covers":"0x0","leases":null, "context":context
                 }))
                 .is_err()
             );
@@ -115,7 +147,7 @@ mod tests {
     #[test]
     fn covers_is_a_milestone_or_zero() {
         let details = serde_json::json!({
-            "flow":"f", "viewpoint":"0x1", "edges":[], "sha384":"0*"
+            "flow":"f", "viewpoint":"0x1", "edges":[], "sha384":"0*", "leases":null
         });
         assert!(serde_json::from_value::<CommitDetails>(details.clone()).is_err());
         let parse = |covers: serde_json::Value| {
@@ -137,7 +169,7 @@ mod tests {
     #[test]
     fn json0_types_escaping_and_duplicate_rejection() {
         let details: CommitDetails = serde_json::from_str(
-            r#"{"flow":"00x1","viewpoint":"0x100000000000000000000000000000000","edges":[],"covers":"0x0","sha384":"0*AP8"}"#,
+            r#"{"flow":"00x1","viewpoint":"0x100000000000000000000000000000000","edges":[],"covers":"0x0","leases":null,"sha384":"0*AP8"}"#,
         )
         .unwrap();
         assert_eq!(details.flow, "0x1");
@@ -148,23 +180,23 @@ mod tests {
         assert_eq!(details.sha384, [0, 255]);
         for wire in ["0*AP8", "0*AP8=", "0%AP8=", "0%AP8"] {
             let details: CommitDetails = serde_json::from_value(serde_json::json!({
-                "flow": "00", "viewpoint": "0x0", "edges":[],"covers":"0x0","sha384": wire,
+                "flow": "00", "viewpoint": "0x0", "edges":[],"covers":"0x0","leases":null,"sha384": wire,
             }))
             .unwrap();
             assert_eq!(details.flow, "0");
             assert_eq!(details.sha384, [0, 255]);
         }
         for wire in [
-            r#"{"flow":"0x1","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0~0","edges":[],"covers":"0x0","sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0","edges":[],"covers":"0x0","sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":0,"edges":[],"covers":"0x0","sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"00*"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*?"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0* AP8"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*AP9"}"#,
-            r#"{"flow":"f","flow":"g","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*"}"#,
-            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","sha384":"0*","extra":0}"#,
+            r#"{"flow":"0x1","viewpoint":"0x0","edges":[],"covers":"0x0","leases":null,"sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0~0","edges":[],"covers":"0x0","leases":null,"sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0","edges":[],"covers":"0x0","leases":null,"sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":0,"edges":[],"covers":"0x0","leases":null,"sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","leases":null,"sha384":"00*"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","leases":null,"sha384":"0*?"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","leases":null,"sha384":"0* AP8"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","leases":null,"sha384":"0*AP9"}"#,
+            r#"{"flow":"f","flow":"g","viewpoint":"0x0","edges":[],"covers":"0x0","leases":null,"sha384":"0*"}"#,
+            r#"{"flow":"f","viewpoint":"0x0","edges":[],"covers":"0x0","leases":null,"sha384":"0*","extra":0}"#,
         ] {
             assert!(
                 serde_json::from_str::<CommitDetails>(wire).is_err(),
@@ -181,13 +213,45 @@ mod tests {
             Some(serde_json::json!({})),
             Some(serde_json::json!("[]")),
         ] {
-            let mut value =
-                serde_json::json!({"flow":"f","viewpoint":"0x0","covers":"0x0","sha384":"0*"});
+            let mut value = serde_json::json!({"flow":"f","viewpoint":"0x0","covers":"0x0","leases":null,"sha384":"0*"});
             if let Some(edges) = edges {
                 value["edges"] = edges;
             }
             assert!(serde_json::from_value::<CommitDetails>(value).is_err());
         }
+    }
+
+    #[test]
+    fn leases_name_their_flow_and_one_strength_or_two() -> anyhow::Result<()> {
+        #[derive(Deserialize)]
+        struct Vectors {
+            valid: Vec<crate::deltaflow::tests::GivenLeases>,
+            invalid: Vec<serde_json::Value>,
+        }
+        let commit = |leases: &serde_json::Value| -> anyhow::Result<_> {
+            let details: CommitDetails = serde_json::from_value(serde_json::json!({
+                "flow":"f", "viewpoint":"0x1", "edges":[], "sha384":"0*", "covers":"0x0",
+                "context":{}, "leases":leases
+            }))?;
+            Ok(details.leases)
+        };
+        let vectors: Vectors = serde_json::from_str(include_str!("../tests/vectors/leases.json"))?;
+        for valid in vectors.valid {
+            let leases = Leases::new(valid.min, valid.max)?;
+            for given in valid.read.iter().chain([&valid.written]) {
+                let given = commit(given)?.expect("some leases");
+                assert_eq!(given.of(&valid.flow)?, leases);
+                assert!(commit(&valid.written)?.unwrap().of("another").is_err());
+            }
+            // A journaled marker has them too.
+            let journaled = flexbuffers::to_vec(&leases)?;
+            assert_eq!(flexbuffers::from_slice::<Leases>(&journaled)?, leases);
+        }
+        for leases in vectors.invalid {
+            let given = commit(&leases).and_then(|given| given.unwrap().of("f"));
+            assert!(given.is_err(), "{leases}");
+        }
+        Ok(())
     }
 
     proptest! {
@@ -196,7 +260,7 @@ mod tests {
             let integer = BigUint::from_bytes_be(&value);
             let wire = serde_json::json!({
                 "flow": "f", "viewpoint": format!("0x{integer:x}"),
-                "edges":[],"covers":"0x0","sha384": format!("0*{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&value)),
+                "edges":[],"covers":"0x0","leases":null,"sha384": format!("0*{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&value)),
             });
             let details: CommitDetails = serde_json::from_value(wire).unwrap();
             prop_assert_eq!(details.sha384, value);

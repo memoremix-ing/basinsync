@@ -125,6 +125,31 @@ pub fn unfinished(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
     load(conn, "WHERE etag = '' ORDER BY flow, lowest", [])
 }
 
+/// What an event left its Flow at, whether a BulkOrder or only `recent` has it, or what the
+/// Flow began with, for zero.
+pub(crate) fn strength_at(
+    conn: &Arc<Connection>,
+    recent: &feeds::Index,
+    flow: &str,
+    event: &BigUint,
+) -> Result<Vec<u8>> {
+    if *event == BigUint::ZERO {
+        return Ok(vec![]);
+    }
+    let nearest = "WHERE flow = ?1 AND lowest <= ?2 ORDER BY lowest DESC LIMIT 1";
+    let order = load(conn, nearest, [text(flow), text(positive(event))])?;
+    let order = order.first().map(|order| &order.manifest);
+    if let Some(order) = order.filter(|order| *event < order.order().highest) {
+        let strength = order.strength_at(event);
+        return Ok(strength.context("a manifest without strengths")?.to_vec());
+    }
+    let mut strength = None;
+    recent.describe(flow, &(event - 1u8), event, |after, _| {
+        strength = Some(after.to_vec());
+    })?;
+    strength.with_context(|| format!("no event {event} of Flow {flow:?} to be found"))
+}
+
 /// Part of a BulkOrder that is there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {

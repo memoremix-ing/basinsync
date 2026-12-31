@@ -30,6 +30,7 @@ fn events() -> Result<Vec<Vec<u8>>> {
                     markers: BTreeMap::from([(
                         "f".into(),
                         Marker {
+                            leases: None,
                             covers: "0".into(),
                             viewpoint: (n + 1).to_string(),
                             sha384: event::digest(&blob),

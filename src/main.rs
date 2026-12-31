@@ -73,6 +73,7 @@ enum Failure {
     Error(StatusCode, ApiError),
     Mismatch(ViewpointMismatch),
     Covers(CoversTooLow),
+    Weak(LeaseTooWeak),
     Beyond(MilestoneTooHigh),
 }
 
@@ -88,6 +89,15 @@ struct CoversTooLow {
     error: ApiError,
     #[serde(serialize_with = "basinsync::json0::serialize_biguint")]
     covers: num_bigint::BigUint,
+}
+
+/// Refuses a marker that relies on a lease which its Flow has passed, being this strong.
+#[derive(Clone, Serialize)]
+struct LeaseTooWeak {
+    #[serde(flatten)]
+    error: ApiError,
+    #[serde(serialize_with = "basinsync::json0::serialize_bytes")]
+    strength: Vec<u8>,
 }
 
 /// Refuses a Milestone that is past what there is, which ends at this one.
@@ -177,6 +187,10 @@ impl IntoResponse for ApiFailure {
                 let status = StatusCode::UNPROCESSABLE_ENTITY;
                 (status, Json(ApiResponse { body, timelines })).into_response()
             }
+            Failure::Weak(body) => {
+                let status = StatusCode::UNPROCESSABLE_ENTITY;
+                (status, Json(ApiResponse { body, timelines })).into_response()
+            }
             Failure::Beyond(body) => {
                 let status = StatusCode::UNPROCESSABLE_ENTITY;
                 (status, Json(ApiResponse { body, timelines })).into_response()
@@ -242,6 +256,7 @@ impl Commit {
             context,
             covers,
             flow,
+            leases,
             viewpoint,
             sha384,
             edges,
@@ -249,6 +264,8 @@ impl Commit {
             .map_err(|_| Failure::bad("invalid commit details"))?;
         let flow = event::normalize_flow(&flow).map_err(Failure::bad)?;
         basinsync::epilogue::check_flow_key(&flow, &viewpoint).map_err(Failure::bad)?;
+        let leases = leases.map(|leases| leases.of(&flow)).transpose();
+        let leases = leases.map_err(Failure::bad)?;
         let blob = blob.ok_or_else(|| Failure::bad("missing blob"))?;
         // Structure (400) is settled above; content failures below are 422.
         basinsync::details::context_headers(&context)
@@ -268,6 +285,7 @@ impl Commit {
             covers: covers.clone(),
             flow,
             marker: Marker {
+                leases,
                 context,
                 covers: covers.to_string(),
                 edges,
@@ -546,12 +564,7 @@ async fn heap_reserve(
         })?;
         let mut request = heap::Request::parse(&body, &app.heap_limits)
             .map_err(|_| Failure::bad("invalid heap request"))?;
-        if request
-            .nodes
-            .iter()
-            .filter_map(|n| n.as_ref().ok())
-            .any(|n| !n.node.edges.is_empty())
-        {
+        if request.rests() {
             let (reply, inspected) = oneshot::channel();
             term.queue()?
                 .send(Message::InspectHeap { request, reply })
@@ -568,8 +581,9 @@ async fn heap_reserve(
         // The first of its retainers stands for them all.
         if let Some(retainer) = request.retainers.first() {
             tracing::Span::current().record("flow", retainer.flow());
-            let heap::Retainer::Stage { viewpoint, .. } = retainer;
-            tracing::Span::current().record("viewpoint", viewpoint.decimal());
+            if let heap::Retainer::Stage { viewpoint, .. } = retainer {
+                tracing::Span::current().record("viewpoint", viewpoint.decimal());
+            }
         }
         let (reply, result) = oneshot::channel();
         term.queue()?

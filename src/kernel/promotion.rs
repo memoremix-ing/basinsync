@@ -439,6 +439,7 @@ mod tests {
             markers: BTreeMap::from([(
                 "kernel-test".into(),
                 event::Marker {
+                    leases: None,
                     covers: "0".into(),
                     viewpoint: "1".into(),
                     context: Default::default(),

@@ -73,7 +73,7 @@ impl HeapDriver {
         // Server ids sort complemented heights first (d, c, then a and b); pick
         // leaf tokens that keep a before b, as heap_server.qnt's ORDER assumes.
         let mut tokens = [b"a".to_vec(), b"b".to_vec()];
-        if heap::node_id(0, 0, &tokens[0]) > heap::node_id(0, 0, &tokens[1]) {
+        if heap::node_id(0, 0, &tokens[0], 1) > heap::node_id(0, 0, &tokens[1], 1) {
             tokens.swap(0, 1);
         }
         let ids = NAMES
@@ -84,7 +84,7 @@ impl HeapDriver {
                     "b" => tokens[1].clone(),
                     other => other.as_bytes().to_vec(),
                 };
-                (name, heap::node_id(height(name), 0, &token))
+                (name, heap::node_id(height(name), 0, &token, 1))
             })
             .collect::<BTreeMap<_, _>>();
         let order: Vec<_> = ["d", "c", "a", "b"].iter().map(|n| &ids[n]).collect();
@@ -213,6 +213,7 @@ impl HeapDriver {
             );
         }
         let marker = event::Marker {
+            leases: None,
             covers: "0".into(),
             context: Default::default(),
             edges: roots.iter().map(|r| self.id(r)).collect(),

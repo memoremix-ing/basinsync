@@ -26,6 +26,11 @@ pub fn serialize_biguint<S: Serializer>(value: &BigUint, serializer: S) -> Resul
     serializer.serialize_str(&format!("0x{value:x}"))
 }
 
+pub fn serialize_bytes<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    let wire = encode_scalar(&Scalar::Bytes(value.to_vec())).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_str(&wire)
+}
+
 pub fn deserialize_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let wire = String::deserialize(deserializer)?;
     if let Some(value) = wire.strip_prefix("00") {

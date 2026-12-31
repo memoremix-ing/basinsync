@@ -35,7 +35,7 @@ prerequisites:
 
 Extend *commit details*[~][epilogue-protocol] with a required `edges` array;
 use `[]` for an empty graph. Use the *reservation API's*[~][heap-protocol]
-`{ auth: [height, version, token] }` shape, authentication, limits, and stored-target checks.
+`{ auth: [height, version, token], length }` shape, authentication, limits, and stored-target checks.
 Targets may exist in either the *young*[~][young-generation] or *old*[~][old-generation]
 generation. Never persist *access tokens*[~][access-token].
 

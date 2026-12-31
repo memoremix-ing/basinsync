@@ -4,7 +4,7 @@ import { encode, toReference, type Reference } from "./flexbuffer";
 import { all, at, readable, before, wrap, concat, nestedMessage, NESTED, MARGIN } from "./envbuf";
 import { encode as lex } from "./lexidecimal";
 
-export type Marker={viewpoint:string;sha384:string;blob:Uint8Array;edges:string[];context:Record<string,string>;covers:string};
+export type Marker={viewpoint:string;sha384:string;blob:Uint8Array;edges:string[];context:Record<string,string>;covers:string;leases:Uint8Array[]|null};
 export type FlowMarker={flow:string;marker:Marker};
 export type BlobRange=FlowMarker&{offset:number;length:number};
 const namespace="sync.memoremix.com",command="sts/0/databasin/commitflow",ingest="sts/0/databasin/ingestturso";
@@ -69,7 +69,8 @@ export function rangesAt(bytes:Uint8Array):BlobRange[] {
       const edges=marker.get("edges").toObject();assert(Array.isArray(edges)&&edges.every(e=>typeof e==="string"));
       const context=marker.get("context").toObject() as Record<string,string>;assert(context&&typeof context==="object"&&!Array.isArray(context)&&Object.values(context).every(v=>typeof v==="string"));
       const covers=marker.get("covers").stringValue();assert(covers!==null);
-      entries.push({flow,marker:{viewpoint,sha384,blob:new Uint8Array(blob),edges,context,covers},offset:base+blob.byteOffset,length:blob.length});
+      const leases=marker.get("leases").toObject() as Uint8Array[]|null;assert(leases===null||[1,2].includes(leases.length));
+      entries.push({flow,marker:{viewpoint,sha384,blob:new Uint8Array(blob),edges,context,covers,leases},offset:base+blob.byteOffset,length:blob.length});
     }
   }
   return entries;

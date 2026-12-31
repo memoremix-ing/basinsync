@@ -61,7 +61,7 @@ try{
     assert.equal((await commit(server.url,"f",new Uint8Array(),1n)).status,201);
     const reservation=await reserveHeap(server.url,"f",2n,[node]);assert.equal(reservation.status,200);const actions=(await parseResponse<HeapResponse>(reservation)).results![0].actions;
     const put=await fetch(actions.write!.url,{method:"PUT",headers:actions.write!.headers,body:data});assert(put.ok);
-    assert.equal((await commit(server.url,"f",bytes("marker"),2n,undefined,[{auth:node.auth}])).status,201);
+    assert.equal((await commit(server.url,"f",bytes("marker"),2n,undefined,[{auth:node.auth,length:node.length}])).status,201);
     await deadline(entered.promise);server.process.kill("SIGINT");await Bun.sleep(100);assert.equal(server.process.exitCode,null,"shutdown awaits the active COPY");
     release.resolve();assert.equal(await deadline(server.process.exited),0);assert.equal(copies,1);assert.equal(sourceReads,0);
     if(fault==="rejected"){

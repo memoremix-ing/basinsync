@@ -35,7 +35,7 @@ pub struct Latest {
     pub strength: Vec<u8>,
 }
 
-/// How strong the weakest and the strongest leases are that some events rely on.
+/// How strong the weakest and the strongest leases are that something relies on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leases {
     pub min: Vec<u8>,
@@ -54,7 +54,7 @@ impl Leases {
         Ok(Self { min, max })
     }
     /// What a client gives: one strength, or the weakest and the strongest.
-    fn given(mut ends: Vec<Vec<u8>>) -> Result<Self> {
+    pub(crate) fn given(mut ends: Vec<Vec<u8>>) -> Result<Self> {
         let max = ends.pop().context("no strength")?;
         let min = ends.pop().unwrap_or_else(|| max.clone());
         ensure!(ends.is_empty(), "more than two strengths");
@@ -72,6 +72,19 @@ impl Leases {
             min: self.min.min(other.min),
             max: self.max.max(other.max),
         }
+    }
+}
+
+impl Serialize for Leases {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.ends())
+    }
+}
+impl<'de> serde::Deserialize<'de> for Leases {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let ends = Vec::<serde_bytes::ByteBuf>::deserialize(deserializer)?;
+        let ends = ends.into_iter().map(serde_bytes::ByteBuf::into_vec);
+        Self::given(ends.collect()).map_err(serde::de::Error::custom)
     }
 }
 
@@ -575,7 +588,7 @@ pub fn encode(appends: &BTreeMap<String, Append>) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::json0;
     fn event(n: u32) -> Vec<u8> {
@@ -725,14 +738,14 @@ mod tests {
     }
 
     #[derive(serde::Deserialize)]
-    struct GivenLeases {
-        flow: String,
-        min: Vec<u8>,
-        max: Vec<u8>,
+    pub(crate) struct GivenLeases {
+        pub(crate) flow: String,
+        pub(crate) min: Vec<u8>,
+        pub(crate) max: Vec<u8>,
         /// As JSON0. This is the short form, and those in `read` say the same.
-        written: serde_json::Value,
+        pub(crate) written: serde_json::Value,
         #[serde(default)]
-        read: Vec<serde_json::Value>,
+        pub(crate) read: Vec<serde_json::Value>,
     }
     /// JSON0 as a FlexBuffer.
     struct Flex<'a>(&'a serde_json::Value);

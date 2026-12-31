@@ -1,3 +1,4 @@
+[commit-marker]: <glossary/commit-marker.md>
 [diy/0zg0/261022-shallow-epilogue-commits]: <diy/0zg0/261022-shallow-epilogue-commits/README.md>
 [diy/0zg0/261222-rsocket-over-websockets]: <diy/0zg0/261222-rsocket-over-websockets/README.md>
 [diy/0zg1/261023-basin-timeline-race]: <diy/0zg1/261023-basin-timeline-race/README.md>
@@ -14,6 +15,7 @@
 [diy/0zg9/261223-iroh-followers]: <diy/0zg9/261223-iroh-followers/README.md>
 [diy/0zga/261223-api-keys]: <diy/0zga/261223-api-keys/README.md>
 [diy/0zgb/261223-flow-reads]: <diy/0zgb/261223-flow-reads/README.md>
+[diy/0zgc/261225-heap-leases]: <diy/0zgc/261225-heap-leases/README.md>
 [flow]: <glossary/flow.md>
 [follower]: <glossary/follower.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -69,6 +71,9 @@ Keep servers that lose a race serving as *followers*[~][follower] with
 Say who may do what with *API keys*[~][diy/0zga/261223-api-keys].
 Serve ranges and tails of *Flows*[~][flow] with
 *Flow reads*[~][diy/0zgb/261223-flow-reads].
+
+Let events refer to uploads that no *marker*[~][commit-marker] has yet with
+*Heap leases*[~][diy/0zgc/261225-heap-leases].
 
 Audit storage layouts in the *object-key reference*[~][object-keys], and stored
 messages against the *message schemas*[~][message-schemas].

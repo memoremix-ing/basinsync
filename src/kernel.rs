@@ -37,7 +37,7 @@ impl Node {
     pub fn new(length: u64, sha384: String) -> Self {
         let token = uuid::Uuid::new_v4();
         Self {
-            id: heap::node_id(0, 0, token.as_bytes()),
+            id: heap::node_id(0, 0, token.as_bytes(), length),
             revision: uuid::Uuid::new_v4().to_string(),
             length,
             sha384,

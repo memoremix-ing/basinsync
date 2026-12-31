@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import {PutObjectCommand} from "@aws-sdk/client-s3";
 import {RSocket,type Payload} from "../../rsocket/typescript/socket";
 import {eventually,fixture,within} from "./analogue-fixture";
-import {commit,form,leases} from "./client";
+import {fromKey} from "./bulkorder";
+import {commit,epilogueStatus,form,leases,parseResponse,reserve,type ApiError,type CommitResponse,type Edge,type HeapResponse,type Retainer,type Rooted} from "./client";
 import {all,concat,nestedMessage,wrap,NESTED} from "./envbuf";
 import {encode,toObject} from "./flexbuffer";
 import {decode as unlex,encode as lex} from "./lexidecimal";
@@ -54,6 +55,11 @@ async function served(environment:Record<string,string>={}){
   const bucket=await f.bucket();
   return {...await f.server(bucket,{BASINSYNC_BACKUP_INTERVAL_MS:"50",BASINSYNC_BULK_TARGET_BYTES:"3000",...environment}),bucket};
 }
+/** Commit a marker that covers events of its Flow. */
+async function covering(url:string,flow:string,blob:Uint8Array,viewpoint:bigint,covers:bigint,edges:Edge[]=[]):Promise<Response>{
+  const response=await commit(url,flow,blob,viewpoint,undefined,edges,{},covers);
+  assert.equal(response.status,201,await response.clone().text());return response;
+}
 try{
   await scenario(tag,"ranges come from links and feeds alike",async()=>{
     const app=await served();
@@ -100,6 +106,45 @@ try{
     assert.equal((await within(last,"the refusal",15000)).value!.error?.code,"forbidden");
     assert.equal((await tail.next()).done,true);
     writer.close();reader.close();await f.stop(app.process);
+  });
+  await scenario("0zgc heap leases","leases keep nodes, whatever later markers cover",async()=>{
+    const app=await served({BASINSYNC_CLEANUP_INTERVAL_MS:"20"});
+    assert.equal((await commit(app.url,"flow",new Uint8Array(),1n)).status,201);
+    const nodes=["used","kept"].map(name=>({roots:[0],auth:[0,0,text.encode(name)] as [number,number,Uint8Array],length:name.length,edges:[]}));
+    const lease=(n:number):Retainer=>[0,"lease",{flow:"flow",strength:level(n)}];
+    const reserved=async(retainer:Retainer,wanted:Rooted[]=nodes)=>{
+      const response=await reserve(app.url,[retainer],wanted);assert.equal(response.status,200);
+      return parseResponse<HeapResponse>(response);
+    };
+    const {results}=await reserved(lease(7));
+    const stored=await Promise.all(nodes.map(async(_,at)=>{
+      const {write,preview,read}=results![at].actions;
+      const put=await fetch(write!.url,{method:"PUT",headers:write!.headers,body:["used","kept"][at]!});assert(put.ok);
+      return async()=>(await Promise.all([preview!,read].map(async link=>(await get(link)).status))).includes(200);
+    }));
+    const [used,kept]=[stored[0]!,stored[1]!],socket=await connect(app.url);
+    await append(socket,"flow",1,2);
+    await append(socket,"flow",3,3,1000,level(8));
+    // Neither a marker that covers what relied on both, nor its sweep, ends the lease.
+    assert((await used())&&(await kept()));
+    const second=await covering(app.url,"flow",new Uint8Array(),2n,3n,[{auth:nodes[1]!.auth,length:nodes[1]!.length}]);
+    const committed=(await parseResponse<CommitResponse>(second)).timelines.basin.milestone;
+    await eventually(()=>epilogueStatus(app.url,"flow"),status=>status.timelines.basin.milestone>committed);
+    assert.equal((await epilogueStatus(app.url,"flow")).latest!.covers,3n);
+    for(const [covers,error] of [[2n,"covers_too_low"],[4n,"covers_too_high"]] as const){
+      const refused=await commit(app.url,"flow",new Uint8Array(),3n,undefined,[],{},covers);assert.equal(refused.status,422);
+      const answer=await parseResponse<ApiError&{latest?:bigint}>(refused);assert.deepEqual([answer.error,answer.covers??answer.latest],[error,3n]);
+    }
+    assert.equal((await reserved(lease(7))).retainers,null);assert((await used())&&(await kept()));
+    // A node that is there is leased again by its id alone, for a marker with no edge to it.
+    const known=[nodes[0]!,{auth:[0,0,text.encode("other")] as Edge["auth"],length:5}].map(({auth,length})=>({roots:[0],auth,length,edges:null}));
+    const again=await reserved(lease(8),known);
+    assert.deepEqual([again.results![0]!.actions.write,again.errors![1]!.code],[null,"node_unknown"]);
+    const left=(n:number)=>commit(app.url,"flow",new Uint8Array(),3n,undefined,[],{},3n,leases("flow",level(n)));
+    const weak=await left(7);assert.equal(weak.status,422);
+    const {error,strength}=await parseResponse<ApiError>(weak);assert.deepEqual([error,strength],["lease_too_weak",level(8)]);
+    assert.equal((await left(8)).status,201);
+    socket.close();await f.stop(app.process);
   });
 }finally{await f.close();}
 if(!report())process.exitCode=1;
