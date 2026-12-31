@@ -3,7 +3,7 @@ use crate::{
     batch::{Before, Draft},
     branching, event,
     feeds::{self, Index, Recent, Touched},
-    follower::{Lost, Site, author},
+    follower::{Author, Lost, Site, author},
     lexidecimal::{self, Viewpoint},
     spool::Spool,
 };
@@ -121,6 +121,15 @@ impl State {
         })
     }
 
+    /// How far the Basin itself has been compacted.
+    pub fn compacted(&self) -> Result<crate::kernel::compaction::Progress> {
+        let conn = match (&self.kernel_writer, &self.kernel_database) {
+            (Some(writer), _) => writer.connection(),
+            (None, Some(database)) => database.connection(),
+            (None, None) => return Ok(Default::default()),
+        };
+        crate::kernel::compaction::progress(conn)
+    }
     fn rows<T: Default>(
         &self,
         read: impl FnOnce(&Arc<turso_core::Connection>) -> Result<T>,
@@ -350,6 +359,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn prefix(&self) -> &Prefix {
+        &self.prefix
+    }
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
         crate::turso::flow_revision(&self.view.connect()?, flow)
     }
@@ -386,6 +398,10 @@ impl Stager {
     pub fn prepare(&mut self, commands: Vec<event::FlowCommand>) -> Result<Prepared> {
         let draft = Draft::commits(commands, &self.state)?;
         self.prepare_batch(&draft)
+    }
+    /// How far the Basin itself has been compacted, by what is prepared.
+    pub fn compacted(&self) -> Result<crate::kernel::compaction::Progress> {
+        self.state.compacted()
     }
     pub fn poisoned(&self) -> bool {
         self.state.stopped
@@ -459,6 +475,9 @@ impl Stager {
                 |conn| match &operation {
                     crate::kernel::Operation::Promote(change) => {
                         crate::kernel::promotion::apply(conn, change)
+                    }
+                    crate::kernel::Operation::Compact(step) => {
+                        crate::kernel::compaction::apply(conn, step, &upstream)
                     }
                     crate::kernel::Operation::Reserve(graph) => {
                         ensure!(
@@ -751,8 +770,16 @@ impl Prepared {
             if status == 412 {
                 match author(bucket, &key).await {
                     // An earlier attempt wrote it.
-                    Ok(author) if author.as_ref() == Some(&identity.endpoint) => return Ok(()),
-                    Ok(leader) => return Err(Lost { leader }.into()),
+                    Ok(author) if author.endpoint.as_ref() == Some(&identity.endpoint) => {
+                        return Ok(());
+                    }
+                    Ok(Author { endpoint, evicted }) => {
+                        return Err(Lost {
+                            leader: endpoint,
+                            unknown: evicted,
+                        }
+                        .into());
+                    }
                     // No later attempt finds anything else there.
                     Err(invalid) if invalid.is::<crate::sequence::InvalidEntry>() => {
                         return Err(invalid);
@@ -1355,7 +1382,31 @@ pub async fn refresh_if_advanced(bucket: &Site, state: &mut State) -> Result<()>
 }
 
 async fn advance(bucket: &Site, state: &mut State) -> Result<()> {
-    let mut anchor = crate::epilogue::latest_checkpoint(bucket).await?;
+    // Which backup the last try began from, and what it found gone.
+    let mut last = None;
+    loop {
+        let anchor = crate::epilogue::latest_checkpoint(bucket).await?;
+        let from = anchor.as_ref().map(|anchor| anchor.viewpoint.clone());
+        // It may have been compacted meanwhile, once a later backup was there.
+        if let Some((tried, error)) = last
+            && from <= tried
+        {
+            return Err(error);
+        }
+        match advance_from(bucket, state, anchor).await {
+            Err(error) if error.is::<crate::sequence::Evicted>() => {
+                tracing::info!(error = format!("{error:#}"), "looking for a later backup");
+                last = Some((from, error));
+            }
+            result => return result,
+        }
+    }
+}
+async fn advance_from(
+    bucket: &Site,
+    state: &mut State,
+    mut anchor: Option<crate::epilogue::Checkpoint>,
+) -> Result<()> {
     while let Some(checkpoint) = anchor {
         if checkpoint.milestone > state.milestone {
             let loaded = match checkpoint.load(bucket).await {

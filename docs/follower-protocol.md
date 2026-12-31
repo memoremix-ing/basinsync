@@ -13,6 +13,7 @@
 [flow-reads]: <flow-reads.md>
 [follower]: <glossary/follower.md>
 [iroh]: <glossary/iroh.md>
+[kernel-compaction-protocol]: <kernel-compaction-protocol.md>
 [kernelspace]: <glossary/kernelspace.md>
 [leader]: <glossary/leader.md>
 [message-schemas]: <message-schemas.md>
@@ -21,6 +22,7 @@
 [publication]: <glossary/publication.md>
 [recovery-anchor]: <glossary/recovery-anchor.md>
 [timeline]: <glossary/timeline.md>
+[tombstone]: <glossary/tombstone.md>
 [turso-state]: <turso-state.md>
 
 # Follower protocol
@@ -113,7 +115,9 @@ condition, backing off to at most 5 seconds, until it learns the outcome. If the
 PUT is refused because an event is there, that event's metadata tells:
 one naming the server's own endpoint is what an earlier attempt wrote, so the
 server has *published*[~][publication] and stays *leader*[~][leader]. Any other
-means that it lost. Likewise it keeps repeating reads that still fail after their
+means that it lost. A *tombstone*[~][tombstone] there means so too, but not whether an earlier
+attempt had been *published*[~][publication] before it was
+*evicted*[~][kernel-compaction-protocol], so answer that event's requests `stopped`. Likewise it keeps repeating reads that still fail after their
 retries.
 
 Until then the server is unhealthy. It keeps admitting requests up to its limit, and

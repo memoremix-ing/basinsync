@@ -48,6 +48,10 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   that leave nodes to leases, nodes that events drop, first markers, and compactions of any of
   the Flows. It has what clients must do and what the server refuses, takes a round as two
   steps, and has no driver or clean room yet;
+- `kernel.qnt`: compacting the Basin's own Timeline, Analogue, and backups, following
+  `../docs/kernel-compaction-protocol.md`: servers that race, start, and stall meanwhile,
+  writes whose outcome was never heard, damaged backups, and uploads that land late. It has
+  no driver or clean room yet;
 - `orders.qnt`: that enough happens, where the others check that nothing wrong does. Once
   servers stop failing, every client event reaches a BulkOrder, and the servers then stop
   journaling too. It follows `../docs/basin-backup.md`;
@@ -88,7 +92,9 @@ takes about 9 minutes and `timeline` about 14); `timeline` at 6 steps exceeds 15
 minutes. `rsocket` is only simulated: 3 steps did not finish in 15 minutes.
 `deltaflow` and `follower` have none in 3 steps, `branching` and `leases` none in 5, and
 `compaction` none in 6; more were not tried of any. `branch_leases` has
-none in 3 from any of its start states, in up to 20 minutes, and 5 did not finish in 40.
+none in 3 from any of its start states, in up to 20 minutes, and 5 did not finish in 40. `kernel` has none in
+8 steps from `init`, in 28 minutes, none in 7 from `start_loading`, in 19, and none in 6 from
+`start_unsure`, where 7 did not finish in 25.
 Deeper behaviour is only simulated.
 
 ## History

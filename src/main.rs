@@ -36,6 +36,7 @@ mod fake_s3;
 mod server_auth;
 mod server_branching;
 mod server_compaction;
+mod server_kernel;
 mod server_pipeline;
 mod server_reads;
 mod server_relay;
@@ -445,6 +446,7 @@ enum Message {
     Auth(server_auth::Queued),
     Compactions(server_compaction::Queued),
     Branches(server_branching::Queued),
+    Kernels(server_kernel::Queued),
     Compaction {
         command: basinsync::compaction::Command,
         reply: oneshot::Sender<Result<()>>,
@@ -491,6 +493,7 @@ impl Message {
             }
             Self::Compactions(request) => request.reject(prefix),
             Self::Branches(request) => request.reject(prefix),
+            Self::Kernels(request) => request.reject(prefix),
             Self::Compaction { reply, .. } | Self::Cleanup { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("publication stopped")));
             }
@@ -721,6 +724,10 @@ fn router(app: Shared) -> Router {
         .route(
             "/compactions",
             get(server_compaction::status).post(server_compaction::request),
+        )
+        .route(
+            "/compactions/kernel",
+            get(server_kernel::status).post(server_kernel::request),
         )
         .route(
             "/keys",

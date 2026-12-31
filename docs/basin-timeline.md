@@ -14,6 +14,7 @@
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
 [follower-protocol]: <follower-protocol.md>
+[kernel-compaction-protocol]: <kernel-compaction-protocol.md>
 [lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
 [margin]: <glossary/margin.md>
@@ -40,7 +41,8 @@ a positive write or status probe, first discover the latest *Basin*[~][basin] *r
 and ingest every subsequent *DeltaEvent*[~][delta-event]. Its
 recorded *Milestone*[~][milestone] seeds exponential search for the tail. A running server
 looks for the anchor too, on every catch-up, even where no server evicts yet: events
-it covers may already be evicted. When its prefix is older than the anchor it may
+it covers may already be evicted. If it finds a *tombstone*[~][tombstone] where it needs an
+event, there is *a later anchor*[~][kernel-compaction-protocol] by then. When its prefix is older than the anchor it may
 load the anchor's snapshot instead of ingesting each event up to it, with the same result.
 Encode complemented *Milestones*[~][milestone] as *Lexidecimal*[~][lexidecimal],
 so newer entries sort first. Without a *CommitMarker*[~][commit-marker], LIST the

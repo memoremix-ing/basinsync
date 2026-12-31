@@ -90,6 +90,24 @@ async fn marker(bucket: &Bucket, key: &str) -> Result<(Option<String>, bool)> {
         _ => anyhow::bail!("marker HEAD returned HTTP {status}"),
     }
 }
+/// Replace an object of a sequence with a tombstone, whatever it is.
+pub(crate) async fn bury(bucket: &Bucket, key: &str) -> Result<()> {
+    let headers = compacted()?;
+    let body = crate::sequence::TOMBSTONE;
+    let response = (bucket.put_object_with_headers(key, body, Some(headers))).await?;
+    let status = response.status_code();
+    ensure!(
+        (200..300).contains(&status),
+        "tombstone PUT returned HTTP {status}"
+    );
+    Ok(())
+}
+/// What a tombstone says of itself.
+fn compacted() -> Result<HeaderMap> {
+    let at = crate::cleanup::now()?.parse()?;
+    let name = axum::http::HeaderName::from_static("x-amz-meta-compacted-at");
+    Ok(HeaderMap::from_iter([(name, at)]))
+}
 /// Attempts to replace a marker that may change meanwhile, which happens once at most.
 const RETIRING: usize = 4;
 /// Replace a marker with a tombstone, or create that where it would go.
@@ -103,7 +121,7 @@ pub async fn retire(bucket: &Bucket, key: &str) -> Result<()> {
                 HeaderMap::from_iter([(axum::http::header::IF_MATCH, etag.parse()?)])
             }
         };
-        headers.insert("x-amz-meta-compacted-at", crate::cleanup::now()?.parse()?);
+        headers.extend(compacted()?);
         let body = crate::sequence::TOMBSTONE;
         match bucket
             .put_object_with_headers(key, body, Some(headers))
@@ -271,6 +289,12 @@ impl Checkpoint {
         let response = crate::object_read::if_present(bucket)?
             .get_retrying(self.viewpoint.key(BASIN_PREFIX)?)
             .await?;
+        if matches!(response.status_code(), 404 | 412)
+            || response.as_slice() == crate::sequence::TOMBSTONE
+        {
+            let root = format!("backup {}", self.viewpoint.decimal());
+            return Err(crate::sequence::Evicted(root).into());
+        }
         ensure!(
             response.status_code() == 200,
             "backup GET returned HTTP {}",
@@ -357,22 +381,32 @@ pub async fn checkpoint_before(
         let Some((key, viewpoint)) = key_after(bucket, prefix, after.clone()).await? else {
             return Ok(None);
         };
-        let (head, status) = crate::object_read::if_present(bucket)?
-            .head_retrying(&key)
-            .await?;
-        ensure!(status == 200, "backup HEAD returned HTTP {status}");
-        if head.content_length.is_some_and(|length| length < 16) {
-            after = Some(key);
-            continue;
+        match checkpoint_at(bucket, &viewpoint).await? {
+            Some(found) => return Ok(Some(found)),
+            None => after = Some(key),
         }
-        let headers = head
-            .metadata
-            .context("missing backup metadata")?
-            .into_iter()
-            .map(|(key, value)| (format!("x-amz-meta-{key}"), value))
-            .collect();
-        return Ok(Some(Checkpoint::from_headers(viewpoint, &headers)?));
     }
+}
+/// The backup at one Viewpoint, unless a tombstone or nothing is there.
+pub async fn checkpoint_at(bucket: &Bucket, viewpoint: &Viewpoint) -> Result<Option<Checkpoint>> {
+    let key = viewpoint.key(BASIN_PREFIX)?;
+    let (head, status) = crate::object_read::if_present(bucket)?
+        .head_retrying(&key)
+        .await?;
+    if matches!(status, 404 | 412) {
+        return Ok(None);
+    }
+    ensure!(status == 200, "backup HEAD returned HTTP {status}");
+    if head.content_length.is_some_and(|length| length < 16) {
+        return Ok(None);
+    }
+    let headers = head
+        .metadata
+        .context("missing backup metadata")?
+        .into_iter()
+        .map(|(key, value)| (format!("x-amz-meta-{key}"), value))
+        .collect();
+    Ok(Some(Checkpoint::from_headers(viewpoint.clone(), &headers)?))
 }
 
 /// The last of its Flow's events that a marker's state includes.

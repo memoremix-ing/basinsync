@@ -13,6 +13,7 @@
 [etag]: <glossary/etag.md>
 [flexbuffers]: <glossary/flexbuffers.md>
 [flow]: <glossary/flow.md>
+[kernel-compaction-protocol]: <kernel-compaction-protocol.md>
 [kernelspace]: <glossary/kernelspace.md>
 [lease-protocol]: <lease-protocol.md>
 [lexidecimal]: <glossary/lexidecimal.md>
@@ -137,8 +138,8 @@ Queue *marking tasks*[~][marking-task] with `commitkernel`; retain them through
 A sign's `upstream` is the committing *Milestone*[~][milestone], which follows
 the root's covered prefix `M`.
 
-*Timeline eviction*[~][timeline-eviction] through what a backup covers has no API yet, nor has
-retiring older backups. A LIST of
+A *kernel compaction*[~][kernel-compaction-protocol] retires backups from the oldest on, up to
+one that stays, and *evicts the Timeline*[~][timeline-eviction] through what that covers. A LIST of
 *PromotionSigns*[~][promotion-sign] deletes and skips those whose *marker*[~][commit-marker] is a
 *tombstone*[~][tombstone].
 

@@ -32,6 +32,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 pub struct Lost {
     /// The endpoint that its event names.
     pub leader: Option<String>,
+    /// Whether the event there may have been this server's own, which nobody can tell once
+    /// it has been evicted.
+    pub unknown: bool,
 }
 impl std::fmt::Display for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -130,16 +133,22 @@ impl Site {
     }
 }
 
-/// The endpoint that an event names, if it does.
-pub async fn author(bucket: &Bucket, key: &str) -> Result<Option<String>> {
+/// Who published an event.
+pub struct Author {
+    /// The endpoint that it names, if it does.
+    pub endpoint: Option<String>,
+    /// Whether a tombstone has taken its place, which names none.
+    pub evicted: bool,
+}
+pub async fn author(bucket: &Bucket, key: &str) -> Result<Author> {
     let (head, status) = object_read::if_present(bucket)?.head_retrying(key).await?;
     ensure!(status == 200, "event HEAD returned HTTP {status}");
     if head.content_length == Some(0) {
         return Err(crate::sequence::invalid_entry(bucket, key));
     }
-    Ok(head
-        .metadata
-        .and_then(|mut entries| entries.remove(METADATA)))
+    let evicted = head.content_length == Some(crate::sequence::TOMBSTONE.len() as i64);
+    let endpoint = (head.metadata).and_then(|mut entries| entries.remove(METADATA));
+    Ok(Author { endpoint, evicted })
 }
 
 /// Where a server's endpoint can be reached.

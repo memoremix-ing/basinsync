@@ -16,6 +16,7 @@
 [grant]: <glossary/grant.md>
 [heap-protocol]: <heap-protocol.md>
 [json0]: <glossary/json0.md>
+[kernel-compaction-protocol]: <kernel-compaction-protocol.md>
 [leader]: <glossary/leader.md>
 [message-schemas]: <message-schemas.md>
 [milestone]: <glossary/milestone.md>
@@ -108,6 +109,7 @@ and refuse to write one.
 | *Deltaflow*[~][deltaflow-protocol] | `appender` on every *Flow*[~][flow] it names, even in a `null` feed |
 | *Branch*[~][branching-protocol] | `reader` and `brancher` on its source, `writer` on its destination |
 | *Compaction*[~][compaction-protocol], *locks*[~][branching-protocol] | `admin` on the *Flow*[~][flow] compacted or locked |
+| *Kernel compaction*[~][kernel-compaction-protocol] | `admin` on `datashed:default` |
 | Everything on this page | `admin` on `datashed:default` |
 
 Children of *CommitMarkers*[~][commit-marker] and nodes stay guarded by their access tokens alone. `/health` and

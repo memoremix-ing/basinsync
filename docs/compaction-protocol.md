@@ -22,6 +22,7 @@
 [flow-reads]: <flow-reads.md>
 [json0]: <glossary/json0.md>
 [kept-range]: <glossary/kept-range.md>
+[kernel-compaction-protocol]: <kernel-compaction-protocol.md>
 [leader]: <glossary/leader.md>
 [lease-protocol]: <lease-protocol.md>
 [leasing-window]: <glossary/leasing-window.md>
@@ -219,4 +220,5 @@ in `weakest` and `strongest`.
 
 Erased *events*[~][delta-event] and *markers*[~][commit-marker] stay in the
 *Basin's*[~][basin] own *Timeline*[~][timeline] and
-*Analogue*[~][analogue], and a bucket that keeps old versions keeps every object. Don't rely on this alone to erase something.
+*Analogue*[~][analogue] until *those are compacted*[~][kernel-compaction-protocol] too, and a
+bucket that keeps old versions keeps every object. Don't rely on this alone to erase something.

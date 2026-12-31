@@ -202,6 +202,16 @@ impl Cadence {
     }
 }
 
+/// What calls for a backup.
+#[derive(Clone, Copy)]
+enum Urgency<'a> {
+    Cadence(&'a Cadence),
+    /// The last before shutdown.
+    Final,
+    /// Something needs one that covers this Milestone.
+    Demanded(&'a BigUint),
+}
+
 #[tracing::instrument(skip_all, name = "backup")]
 async fn backup_graph(
     bucket: &Bucket,
@@ -209,18 +219,21 @@ async fn backup_graph(
     queue: &tokio::sync::mpsc::Sender<crate::kernel::Request>,
     cache: &mut crate::kernel::roots::Cache,
     orders: &Upkeep,
-    cadence: Option<&Cadence>,
+    urgency: Urgency<'_>,
 ) -> Result<()> {
     // Complete roots whose Timeline command survived a crash before Epilogue publication.
     publish_roots(bucket, snapshot, cache).await?;
     let previous = epilogue::latest_checkpoint(bucket).await?;
-    if (previous.as_ref()).is_some_and(|cp| cp.milestone >= snapshot.activity) {
-        return Ok(());
-    }
-    // Recovery can always catch up from the Timeline; back up only once that costs enough.
-    if let Some(cadence) = cadence
-        && !cadence.due(previous.as_ref(), snapshot)?
-    {
+    let covered = previous.as_ref().map(|cp| &cp.milestone);
+    let enough = match urgency {
+        // Recovery can always catch up from the Timeline; back up only once that costs enough.
+        Urgency::Cadence(cadence) => {
+            covered >= Some(&snapshot.activity) || !cadence.due(previous.as_ref(), snapshot)?
+        }
+        Urgency::Final => covered >= Some(&snapshot.activity),
+        Urgency::Demanded(milestone) => covered >= Some(milestone),
+    };
+    if enough {
         return Ok(());
     }
     replicate_flows(bucket, snapshot).await?;
@@ -293,7 +306,8 @@ pub fn hold(hold: Hold) {
 }
 
 /// One active snapshot and one replaceable pending target; errors never gate client acks.
-/// `orders` is what keeps events archived meanwhile.
+/// `orders` is what keeps events archived meanwhile. `demand` calls for a pass at once, and for
+/// a backup if none covers that Milestone.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     bucket: Bucket,
@@ -301,6 +315,7 @@ pub async fn run(
     cadence: Cadence,
     queue: tokio::sync::mpsc::Sender<crate::kernel::Request>,
     mut shutdown: watch::Receiver<bool>,
+    mut demand: watch::Receiver<BigUint>,
     backup_on_shutdown: bool,
     promotion: crate::kernel::promotion::Limits,
     mut orders: Upkeep,
@@ -325,6 +340,7 @@ pub async fn run(
         }
         let sleep = tokio::time::sleep(interval);
         tokio::pin!(sleep);
+        let mut demanded = None;
         let closing = loop {
             if *shutdown.borrow() {
                 break true;
@@ -348,6 +364,10 @@ pub async fn run(
                         tracing::warn!(%error, "BulkOrders will retry");
                     }
                 }
+                Ok(()) = demand.changed() => {
+                    demanded = Some(demand.borrow_and_update().clone());
+                    break false;
+                }
                 changed = targets.changed() => if changed.is_err() { break true; },
             }
         };
@@ -357,18 +377,25 @@ pub async fn run(
         }
         let target = targets.borrow_and_update().clone();
         let mut failed = false;
-        // An opted-in final backup runs whatever the Timeline's length.
-        let cadence = (!closing).then_some(&cadence);
-        if let Some(snapshot) = target.filter(|s| s.activity > completed) {
+        let urgency = match &demanded {
+            Some(milestone) => Urgency::Demanded(milestone),
+            // An opted-in final backup runs whatever the Timeline's length.
+            None if closing => Urgency::Final,
+            None => Urgency::Cadence(&cadence),
+        };
+        let wanted = |snapshot: &Snapshot| demanded.is_some() || snapshot.activity > completed;
+        if let Some(snapshot) = target.filter(wanted) {
             match crate::observability::measured(
                 "backup",
                 "basin",
-                backup_graph(&bucket, &snapshot, &queue, &mut cache, &orders, cadence),
+                backup_graph(&bucket, &snapshot, &queue, &mut cache, &orders, urgency),
             )
             .await
             {
                 Ok(()) => {
-                    completed = snapshot.activity.clone();
+                    if demanded.is_none() {
+                        completed = snapshot.activity.clone();
+                    }
                     let target = targets.borrow().clone();
                     if let Some(target) = target
                         && let Err(error) = publish_roots(&bucket, &target, &mut cache).await

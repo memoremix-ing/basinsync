@@ -368,7 +368,7 @@
   },
   {
     "name": "follower: a server mistakes its own event for a winner's",
-    "edits": [["src/timeline.rs", "Ok(author) if author.as_ref() == Some(&identity.endpoint) => return Ok(()),", "Ok(author) if author.is_none() => return Ok(()),"]],
+    "edits": [["src/timeline.rs", "Ok(author) if author.endpoint.as_ref() == Some(&identity.endpoint) => {", "Ok(author) if author.endpoint.is_none() => {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_role::tests::an_uncertain_write_is_repeated_until_it_is_known"]
   },
   {
@@ -575,6 +575,11 @@
     "name": "compaction: only what one LIST finds is deleted",
     "edits": [["src/compaction.rs", "        let mut over = false;\n", "        let mut over = true;\n"]],
     "cargo": ["test", "--locked", "--lib", "compaction::tests::only_what_has_events_to_go_is_deleted"]
+  },
+  {
+    "name": "kernel compaction: late images stay",
+    "edits": [["src/kernel/compaction.rs", "            if last {\n", "            if !nodes.is_empty() {\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_damaged_backup"]
   },
   {
     "name": "rsocket: a peer whose turn has not come is taken for silent",
@@ -1494,6 +1499,136 @@
     "name": "branching: another marker of the source is served",
     "edits": [["src/server_pipeline.rs", "self.marker(&basin, &flow, viewpoint).await?;", "self.marker(&basin, &flow, viewpoint.next()).await?;"]],
     "scenarios": ["reads-integration", "a branch is read through its source"]
+  },
+  {
+    "name": "kernel compaction: a round begins that nobody asked for",
+    "edits": [["src/kernel/compaction.rs", "                    && now.requested > now.through\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a round begins before its backup is marked",
+    "edits": [["src/kernel/compaction.rs", "                    && !unmarked(conn, viewpoint)?,\n", ",\n"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a round begins with a backup that covers too little",
+    "edits": [["src/kernel/compaction.rs", "                    && *through >= now.requested\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a round begins with what its backup does not cover",
+    "edits": [["src/kernel/compaction.rs", "                    && backup.covered == *through\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a round begins in another",
+    "edits": [["src/kernel/compaction.rs", "                !now.begun()\n                    && now", "                now"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a lower request replaces a higher one",
+    "edits": [["src/kernel/compaction.rs", "if *milestone > now.requested {", "if *milestone != now.requested {"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a round forgets its own backup",
+    "edits": [["src/kernel/compaction.rs", "now.begun() && *through < now.viewpoint,", "now.begun() && *through <= now.viewpoint,"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a node that a backup has is forgotten",
+    "edits": [["src/kernel/compaction.rs", "DELETE FROM kernelspace_nodes WHERE id={} AND {IDLE}", "DELETE FROM kernelspace_nodes WHERE id={} AND ({IDLE} OR 1)"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: a forgotten backup keeps its nodes",
+    "edits": [["src/kernel/compaction.rs", "q(&retainer(\"m\", &backup))", "q(&retainer(\"a\", &backup))"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"]
+  },
+  {
+    "name": "kernel compaction: writers of everything may compact the Basin",
+    "edits": [["src/server_kernel.rs", "[(\"admin\", DATASHED)]", "[(\"writer\", DATASHED)]"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: events are deleted",
+    "edits": [["src/kernel/compaction.rs", "epilogue::bury(&bucket, &key).await", "object_read::delete(&bucket, &key).await"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: an earlier round's end is taken for this one's",
+    "edits": [["src/kernel/compaction.rs", "over |= milestone <= *but;", "over |= milestone <= *through && *but > BigUint::ZERO;"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: own BulkOrders stay",
+    "edits": [["src/kernel/compaction.rs", "        self.unarchive(&now.through).await?;\n        evict(", "        evict("]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: signs of evicted backups stay",
+    "edits": [["src/kernel/compaction.rs", "                object_read::delete(&self.bucket, &sign).await?;\n", "                drop(sign);\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: nodes keep their old copy",
+    "edits": [["src/kernel/compaction.rs", "for generation in [Young, Old] {", "for generation in [Young, Young] {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: the archive begins at the first event again",
+    "edits": [["src/kernel/orders.rs", "latest.filter(|latest| latest.milestone > last.milestone)", "latest.filter(|latest| latest.milestone > last.milestone && last.milestone > BigUint::ZERO)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: no backup is made for a request",
+    "edits": [["src/backup.rs", "                    demanded = Some(demand.borrow_and_update().clone());\n", "                    drop(demand.borrow_and_update());\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
+  },
+  {
+    "name": "kernel compaction: a round evicts one event too many",
+    "edits": [["src/kernel/compaction.rs", "evict(&self.bucket, &now.through, &now.finished)", "evict(&self.bucket, &(&now.through + 1u8), &now.finished)"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_kernel_round_outlives"]
+  },
+  {
+    "name": "kernel compaction: a lost leader's round is not taken up",
+    "edits": [["src/kernel/compaction.rs", "        if now.begun() {\n            self.round", "        if now.begun() && search.pause > self.look {\n            self.round"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_kernel_round_outlives"]
+  },
+  {
+    "name": "kernel compaction: a refusal by a tombstone counts as a loss",
+    "edits": [["src/timeline.rs", "unknown: evicted,", "unknown: evicted && self.bytes.is_empty(),"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::what_a_stalled_leader"]
+  },
+  {
+    "name": "kernel compaction: a server that is recovering never looks again",
+    "edits": [["src/timeline.rs", "Err(error) if error.is::<crate::sequence::Evicted>() => {", "Err(error) if error.is::<crate::sequence::Evicted>() && from.is_some() => {"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::an_eviction_during"]
+  },
+  {
+    "name": "kernel compaction: a backup whose images are gone is final",
+    "edits": [["src/kernel.rs", "    Err(crate::sequence::Evicted(\"kernel database node\".into()).into())\n", "    anyhow::bail!(\"missing kernel database node\")\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::an_eviction_during"]
+  },
+  {
+    "name": "kernel compaction: a backup is not read before events go",
+    "edits": [["src/kernel/compaction.rs", "        root.load(&self.bucket).await?;\n", "        let _ = root;\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_damaged_backup"]
+  },
+  {
+    "name": "kernel compaction: no other backup is made for a damaged one",
+    "edits": [["src/kernel/compaction.rs", "                needed = backup.covered + 1u8;\n", ""]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_damaged_backup"]
+  },
+  {
+    "name": "kernel compaction: late BulkOrders stay",
+    "edits": [["src/kernel/compaction.rs", "        self.unarchive(&now.through).await?;\n        self.erase_nodes(true).await?;\n", "        self.erase_nodes(true).await?;\n"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_damaged_backup"]
+  },
+  {
+    "name": "kernel compaction: tombstones are no tombstones",
+    "edits": [["src/epilogue.rs", "    let headers = compacted()?;\n    let body = crate::sequence::TOMBSTONE;\n", "    let headers = compacted()?;\n    let body = b\"gone\";\n"]],
+    "scenarios": ["reads-integration", "what both compactions have passed"]
   },
   {
     "name": "leases: a marker may rely on a lease that its Flow has passed",

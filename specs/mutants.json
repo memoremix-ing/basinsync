@@ -213,5 +213,15 @@
     ["nobody takes over from a leader that is gone", "leader == \"\" or failures < FAILURES,", "leader != \"\" and failures < FAILURES,"],
     ["backs up without the Flow's BulkOrders", "flow' = { ...flow, planned: backing },", "flow' = flow,"],
     ["a BulkOrder ends past what the backup covers", "      basin' = { ...basin, planned: backing }, flow'", "      basin' = { ...basin, planned: latest }, flow'"]
+  ],
+  "kernel": [
+    ["an evicted Milestone is left empty", "timeline' = timeline.put(m, GONE),", "timeline' = timeline.keys().exclude(Set(m)).mapBy(k => timeline.get(k)),"],
+    ["everything asked for is evicted, whatever is backed up", "    m <= through(target), taken(m), timeline.get(m) != GONE,", "    m <= most(Set(asked, through(target))), taken(m), timeline.get(m) != GONE,"],
+    ["a round trusts a backup's images", "    backups[vp - 1].sound,\n    target' = vp", "    target' = vp"],
+    ["whoever finds a tombstone has its request made again", "answers' = if (there == GONE) answers.set(r, \"unknown\") else answers,", "answers' = answers,"],
+    ["images go before their root", "    images.contains(vp), vp < target, not(markers.contains(vp)),", "    images.contains(vp), vp < target,"],
+    ["the backup that a round is for is retired too", "    markers.contains(vp), vp < target,\n", "    markers.contains(vp), vp <= target,\n"],
+    ["BulkOrders that end later stay", "  pure def old(o: Order, m: int): bool = o.lo <= m", "  pure def old(o: Order, m: int): bool = o.hi <= m"],
+    ["a round ends with events left", "    evicted(target),\n    orders", "    orders"]
   ]
 }

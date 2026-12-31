@@ -74,7 +74,7 @@ impl Reign {
     /// Whether this term ended in a lost race that shows that nothing it left unanswered
     /// or answered `stopped` was or will be written.
     pub fn lost(&self) -> bool {
-        self.lost.borrow().is_some()
+        (self.lost.borrow().as_ref()).is_some_and(|lost| !lost.unknown)
     }
 }
 
@@ -591,7 +591,7 @@ impl Station {
         }
         let found = async {
             let key = timeline::key(&state.milestone)?;
-            let Some(endpoint) = author(&self.bucket, &key).await? else {
+            let Some(endpoint) = author(&self.bucket, &key).await?.endpoint else {
                 return Ok(None);
             };
             Ok(match self.dial(peers, &endpoint, peers.ping).await? {
@@ -658,7 +658,7 @@ impl Station {
                 })
                 .await?;
                 let key = timeline::key(&latest)?;
-                Ok((latest, author(bucket, &key).await?))
+                Ok((latest, author(bucket, &key).await?.endpoint))
             })
             .await
     }

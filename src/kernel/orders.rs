@@ -163,6 +163,14 @@ pub(super) fn settled(conn: &Arc<Connection>, milestone: &BigUint) -> Result<()>
     );
     Ok(())
 }
+/// Forget those that a round deletes.
+pub(super) fn forget(conn: &Arc<Connection>, through: &BigUint) -> Result<()> {
+    conn.execute(format!(
+        "DELETE FROM bulk_orders WHERE lowest<={}",
+        q(&positive(through))
+    ))?;
+    Ok(())
+}
 
 /// Make BulkOrders of all that follows `start`, up to a published prefix.
 pub(crate) fn plan(

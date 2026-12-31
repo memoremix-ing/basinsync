@@ -13,6 +13,16 @@ use tokio::sync::watch;
 /// A retired position: below the EnvBuf floor, so never data.
 pub const TOMBSTONE: &[u8] = &[0xde, 0xad];
 
+/// Something is gone. If that is by compaction, a later backup covers it.
+#[derive(Debug)]
+pub struct Evicted(pub String);
+impl std::fmt::Display for Evicted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is gone", self.0)
+    }
+}
+impl std::error::Error for Evicted {}
+
 /// One empty margin envelope.
 pub fn sign_bytes() -> Result<Vec<u8>> {
     let mut bytes = vec![];

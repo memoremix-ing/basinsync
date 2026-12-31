@@ -2,10 +2,12 @@
 [commit-marker]: <commit-marker.md>
 [compaction-protocol]: <../compaction-protocol.md>
 [conditional-write]: <conditional-write.md>
+[datashed]: <datashed.md>
 [epilogue]: <epilogue.md>
 [etag]: <etag.md>
 [flow]: <flow.md>
 [kept-range]: <kept-range.md>
+[kernel-compaction-protocol]: <../kernel-compaction-protocol.md>
 [promotion-sign]: <promotion-sign.md>
 [tombstone]: <tombstone.md>
 [viewpoint]: <viewpoint.md>
@@ -15,7 +17,8 @@
 Reclaim *CommitMarker*[~][commit-marker] payloads in an *Epilogue*[~][epilogue]
 up to, but not through, a retained *Viewpoint*[~][viewpoint]: one whose marker stays
 readable, with its *PromotionSign*[~][promotion-sign], at or before the latest published. A
-*Flow's*[~][flow] administrator *chooses it*[~][compaction-protocol].
+*Flow's*[~][flow] administrator *chooses it*[~][compaction-protocol], and the
+*Datashed's*[~][datashed] does *for the Basin*[~][kernel-compaction-protocol].
 
 Compact the *Basin's*[~][basin] oldest first, so *tombstones*[~][tombstone] stay contiguous. A
 *Flow's*[~][flow] may be compacted in any order, and leave those *kept for branches*[~][kept-range]. Replace each
