@@ -1,5 +1,6 @@
 [auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
+[basin-backup]: <basin-backup.md>
 [commit-marker]: <glossary/commit-marker.md>
 [delta-event]: <glossary/delta-event.md>
 [flexbuffers]: <glossary/flexbuffers.md>
@@ -107,7 +108,9 @@ hexadecimal. As layouts of *FlexBuffers*[~][flexbuffers] differ, each is hashed 
 | Schema | 0, `id`, `name`, `dropped`, `group`, a tuple of `key`, then for each field `id`, `name`, `type`, `default`, `dropped`, then for each index a tuple of `id`, `unique`, and its fields |
 | Row | 1, the collection's id, then the id and value of each field, the key's included, by ascending id, without those that have their default |
 
-Keep it by taking off what a row was and adding what it is, and count every row when a backup is loaded.
+Keep it by taking off what a row was and adding what it is. Count every row when a *backup*[~][basin-backup] is loaded, and again before one
+is made: only that shows that a row which no event has changed since is still what it was. If the count differs, or a row can't be read, make
+no backup, publish nothing more, and stop. A server that starts again recovers the right rows.
 
 Groups keep apart what may be known to whom. `auth` has the collections of
 *`auth.turso`*[~][auth-protocol], and `basin` all others. Clients can read the events with their

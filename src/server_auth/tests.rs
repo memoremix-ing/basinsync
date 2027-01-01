@@ -7,7 +7,7 @@ use crate::{
         alpn,
         tests::{Server, stranger, until, with_servers},
     },
-    server_rsocket::tests::{Action, PATIENCE, backing_up, request},
+    server_rsocket::tests::{Action, PATIENCE, backing_up, covered, request},
 };
 use axum::body::Body;
 use basinsync::follower::{EndpointRecord, Message as Tuple, Request as Forward};
@@ -562,26 +562,17 @@ fn stored_keys_are_no_credentials() -> Result<()> {
 fn backups_have_keys() -> Result<()> {
     with_servers(async |[mut one, _, _]| {
         administered(&mut [&mut one]);
-        one.settings = backing_up();
         one.start().await?;
         let (_, key) = create(&one, grants(&[("writer", "datashed:default")])).await?;
         // The two servers' first Flows, and then the change.
         let changed = 3u8;
-        let site = Site::new(&one.fake.bucket(&one.name));
-        let mut client = one.client().await?;
-        let give_up = Instant::now() + PATIENCE;
-        for n in 1u64.. {
-            let latest = basinsync::epilogue::latest_checkpoint(&site).await?;
-            if latest.is_some_and(|latest| latest.milestone > changed.into()) {
-                break;
-            }
-            assert!(Instant::now() < give_up, "no backups");
-            one.commits(&format!("f{n}")).await?;
-            let flow = format!("f{n}");
-            let appended = client.ask(request(&[(&flow, 0, 0, &[1])])).await?;
-            assert_eq!(appended.code(), "ok");
-        }
+        one.commits("later").await?;
         one.crash();
+        // Only now, so that the first backup has the change.
+        one.start_with(backing_up()).await?;
+        until("backups", || !covered(&one.fake).is_empty()).await?;
+        one.crash();
+        assert!(covered(&one.fake)[0] > changed.into());
         for milestone in 1..=changed {
             let key = timeline::key(&milestone.into())?;
             assert!(one.fake.store().objects.remove(&key).is_some());

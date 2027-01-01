@@ -219,9 +219,10 @@ class Load:
             self.free -= weight
         started = time.monotonic()
         try:
-            # Any failure catches a mutant, so none needs to be made simpler or kept.
+            # Any failure catches a mutant, so none needs to be made simpler or kept. A function with a body
+            # for each of its mutants takes more of the stack than any that a server has.
             env = {**os.environ, "PROPTEST_MAX_SHRINK_ITERS": "0", "PROPTEST_DISABLE_FAILURE_PERSISTENCE": "1",
-                   "CARGO_MANIFEST_DIR": str(cwd), **env}
+                   "RUST_MIN_STACK": str(8 << 20), "CARGO_MANIFEST_DIR": str(cwd), **env}
             # What it starts must end with it.
             with starting:
                 process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -349,7 +350,9 @@ def test(load, builds, mutant, timeout, whole=False, **env):
     ran = sum(int(n) for n in re.findall(r"^running (\d+) test", out, re.M))
     signs = ("test result", "panicked", "... FAILED")
     ended = code == "timeout" or any(sign in out for sign in signs) or (isinstance(code, int) and code < 0)
-    return code != 0 and ended, f"exited {code}" if ended else "did not run:\n" + out[-1500:], took, ran
+    # Such as by a stack overflow, which is no answer.
+    killed = "\n" + out[-500:] if isinstance(code, int) and code < 0 else ""
+    return code != 0 and ended, f"exited {code}{killed}" if ended else "did not run:\n" + out[-1500:], took, ran
 
 
 def imported(specs):

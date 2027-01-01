@@ -13,14 +13,12 @@
 Tests and Quint models check behavior; neither proves the Rust implementation.
 Keep these options in mind as the riskiest pieces arrive.
 
-## Verus for destructive Heap and Epilogue operations
+## Operations that delete data
 
-Two operations delete data, and their safety rests on interleavings that
-tests sample poorly: sweeping the *young generation*[~][young-generation]
-once CommitMarkers publish, and *Epilogue compaction*[~][epilogue-compaction].
-When hardening either, consider *Verus*[~][verus] to prove the implementation
-refines a small state machine, in the IronFleet style, rather than only
-testing it. Candidate invariants:
+Sweeping the *young generation*[~][young-generation] once CommitMarkers publish, and *Epilogue compaction*[~][epilogue-compaction],
+are the riskiest: their safety rests on interleavings that tests sample poorly. Quint specs model both, and
+*traces of them are replayed against the server*[~][development]. This repository stays with Quint: proving the
+implementation itself, as with *Verus*[~][verus], is not planned here. What has to hold:
 
 - a young-generation object is never deleted while any *retainer*[~][retainer]
   edge or retained CommitMarker graph still reaches it, and never before its
@@ -30,12 +28,6 @@ testing it. Candidate invariants:
   *tombstone*[~][tombstone] is always removed, whether compaction or publication
   wins the race;
 - LISTers never select a snapshot whose marker was compacted.
-
-Verus requires writing the verified core in its Rust dialect with proof
-annotations, so scope it to the sweeper or compaction planner behind a narrow
-interface to the rest of the server. `specs/heap.qnt` and `specs/epilogue.qnt`
-already model both operations; their invariants would become the Verus
-specification.
 
 ## Kani: converged
 
@@ -99,7 +91,7 @@ room's specs through the kit's and back settled the details (`cleanroom.md`
 gives the procedure and the bar): the specs converged on 2026-12-10 and became
 `specs/`.
 
-Specs check a protocol, not `src/`. Three `quint-connect` drivers replay their
+Specs check a protocol, not `src/`. `quint-connect` drivers replay their
 traces against this server and compare state after every step; the
 *development notes*[~][development] list them. They sample traces rather than
 prove refinement, and each `*_server.qnt` module narrows a spec to the choices

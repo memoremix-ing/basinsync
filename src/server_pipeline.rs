@@ -1547,6 +1547,16 @@ async fn upkeep(
     tokio::join!(compactions, cleanup);
 }
 
+/// Back up, and tell whoever can stop the server if its rows turn out to be damaged.
+async fn tell(
+    backups: impl Future<Output = Result<()>>,
+    damage: watch::Sender<bool>,
+) -> Result<()> {
+    let ended = backups.await;
+    damage.send_replace(ended.is_err());
+    ended
+}
+
 impl Worker {
     pub(super) async fn run(
         mut self,
@@ -1585,6 +1595,7 @@ impl Worker {
             look: KERNEL_LOOK,
             recheck: self.settings.cleanup.recheck,
         };
+        let (damage, mut damaged) = watch::channel(false);
         let backup_job = tokio::spawn({
             let mut leaving = backup_shutdown.clone();
             let backups = basinsync::backup::run(
@@ -1607,6 +1618,7 @@ impl Worker {
                 orders,
             );
             async move {
+                let backups = tell(backups, damage);
                 // Whoever leads next takes up a round from where it is left.
                 let compactions = async {
                     tokio::select! {
@@ -1614,7 +1626,7 @@ impl Worker {
                         _ = leaving.wait_for(|leaving| *leaving) => {}
                     }
                 };
-                tokio::join!(backups, compactions);
+                tokio::join!(backups, compactions).0
             }
         });
         let (output, receiver) = mpsc::channel(PIPELINE_BATCHES - 1);
@@ -1633,13 +1645,17 @@ impl Worker {
             batches: batches.clone(),
             lost: self.lost.clone(),
         };
-        // An invalid entry found by any task stops publication as a lost race does.
+        // An invalid entry found by any task stops publication as a lost race does, and so does
+        // a backup that finds this server's own rows damaged.
         let mut invalid = basinsync::sequence::invalid_entries(&self.bucket);
-        let invalid_stop = stop.clone();
+        let watch_stop = stop.clone();
         let invalid_watch = tokio::spawn(async move {
-            if invalid.wait_for(Option::is_some).await.is_ok() {
-                invalid_stop.stop();
+            tokio::select! {
+                Ok(_) = invalid.wait_for(Option::is_some) => watch_stop.stop(),
+                Ok(_) = damaged.wait_for(|damaged| *damaged) => watch_stop.stop(),
+                else => {}
             }
+            // To drop it would stop too.
             std::future::pending::<()>().await;
         });
         let invalid_bucket = self.bucket.clone();
@@ -1721,7 +1737,7 @@ impl Worker {
         let backup_result = coordinator.await.context("shutdown coordinator panicked")?;
         telemetry.await.context("telemetry sampler panicked")?;
         cleanup_result?;
-        backup_result?;
+        backup_result??;
         kernel_bridge
             .await
             .context("kernel request bridge panicked")?;

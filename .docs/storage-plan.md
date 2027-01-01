@@ -202,7 +202,7 @@ trait Engine {
   `recent.turso` stays apart: it is each server's own index of the events that it has on disk, and no event or backup has it.
 - The store has only what is published. The one or two batches that are prepared but not published wait in memory as edits,
   and reads of them look there first. A lost race drops them, so nothing has to be rolled back.
-- There is one writer. Rules read a version and return edits, without I/O, so Verus can prove them.
+- There is one writer. Rules read a version and return edits, without I/O, so a test can run one on any version, and a replay of a spec's trace step by step.
 - redb, SQLite, and Turso each hold one table of keys and values. Each is a Cargo feature, and `BASINSYNC_ENGINE` picks one
   that was built in. Tests build all three; a release has only the default unless asked. redb by itself built in 9 s, and Turso in 97.
 - Known limits: redb's file grows while an old version is held, and its cache size must be set. SQLite's log
@@ -245,7 +245,7 @@ Each is a PR, with every check of the *development notes*[~][development].
 | 1, done | Write `ingestrows` beside the pages, with the schema apart | In every test, each event replayed from its rows gives what its pages give, in all tables. The spike never saw two: `kernel_compactions` and the kernel's `bulk_orders`. Random changes of schema among edits of rows replay, undo, and add up |
 | 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
 | 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
-| 4 | The interface, over Turso, then one rule at a time with its proof, beside its SQL. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite |
+| 4 | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
 | 5 | redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 The third comes before the port because it guards it: the port rewrites the rules that delete data, and the *specs of

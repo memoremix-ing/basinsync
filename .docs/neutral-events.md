@@ -96,7 +96,7 @@ still to choose from. Two things were asked of it first, and the spike found bot
 
 - **On disk, with a small cache.** With 4 MiB for each engine, one event took redb 0.15 ms, SQLite 0.10, and Turso as it
   is used now 1.30. No engine synced its files. redb's own default cache is 1 GiB, so its size has to be set.
-- **Rules that can be proven.** Verus proved three that take the place of SQL: which nodes can be released, which
+- **Rules that can be proven**, though no proofs are planned in this repository. In the spike, Verus proved three that take the place of SQL: which nodes can be released, which
   are ready to promote, and changes to keys and grants. They use a small interface to storage: get, an ordered range
   either way, and an atomic apply. Not proven are redb, its adapter, concurrent use, and crashes, so there has to be one writer,
   with nothing written between what a rule reads and what it applies.

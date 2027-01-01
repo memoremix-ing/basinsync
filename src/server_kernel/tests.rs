@@ -6,7 +6,7 @@ use crate::{
     server_compaction::tests::{self as flows, Answered, sent},
     server_reads::tests::read,
     server_role::tests::{Server, until, with_servers_held_at},
-    server_rsocket::tests::{Action, PATIENCE, request, settings},
+    server_rsocket::tests::{Action, PATIENCE, backing_up, request, settings},
 };
 use basinsync::{analogue, envbuf, sequence::TOMBSTONE};
 use serde_json::{Value, json};
@@ -577,6 +577,103 @@ fn a_damaged_backup_is_passed_over() -> Result<()> {
         })
         .await
     })
+}
+
+/// A server whose rows are no longer those of the Timeline stops before it backs them up. One
+/// that starts again has them right.
+#[test]
+fn a_server_with_damaged_rows_backs_nothing_up() -> Result<()> {
+    // A wrong name can still be read.
+    stops_once_damaged(true)
+}
+/// The same when it can't even read which backups there are.
+#[test]
+fn a_server_with_unreadable_rows_backs_nothing_up() -> Result<()> {
+    stops_once_damaged(false)
+}
+fn stops_once_damaged(readable: bool) -> Result<()> {
+    // Servers of other tests have files in the same folder.
+    let flow = format!("damaged-{}", uuid::Uuid::new_v4());
+    with_servers_held_at(&HELD, async |[mut one, _, _]| {
+        one.settings.backup_interval = Duration::ZERO;
+        one.start().await?;
+        one.commits(&flow).await?;
+        write(&one, 1..=2).await?;
+        let mut named = flow.clone();
+        if !readable {
+            one.crash();
+            one.start_with(backing_up()).await?;
+            let covered = |found: Found| found.backups.first() >= Some(&Some(found.asked));
+            until("backups", || covered(find(&one.fake).unwrap())).await?;
+            named = latest_root(&one.fake)?;
+        }
+        let before = find(&one.fake)?.backups;
+        // Later, or the engine would write what it has in memory over it.
+        assert!(damage(&named)? > 0, "no file has the row");
+        if readable {
+            // It backs up once something asks for that.
+            assert_eq!(compact(&one, Value::Null).await?.0, 202);
+        } else {
+            // Or may stop before it answers.
+            write(&one, 3..=3).await.ok();
+        }
+        let mut failure = one.process().running.failure.clone();
+        let failed = failure.wait_for(|failed| *failed);
+        tokio::time::timeout(PATIENCE, failed).await??;
+        assert_eq!(find(&one.fake)?.backups, before);
+        let error = one.stop().await.unwrap_err();
+        assert!(error.is::<timeline::Damaged>(), "{error:#}");
+        one.start().await?;
+        assert_eq!(compact(&one, Value::Null).await?.0, 202);
+        finished(&one).await?;
+        find(&one.fake)?.recoverable()
+    })
+}
+/// The checksum of the latest backup's root.
+fn latest_root(fake: &Fake) -> Result<String> {
+    let store = fake.store();
+    let mut roots = store.objects.iter().filter(|(key, object)| {
+        key.starts_with("kernelspace/basin/epilogue/")
+            && object.bytes != TOMBSTONE
+            && object.bytes.len() != 16
+    });
+    let (_, root) = roots.next().context("no backup")?;
+    Ok(basinsync::event::digest(envbuf::message(&root.bytes)?))
+}
+/// Change this text wherever a database of these servers has it on disk.
+fn damage(text: &str) -> Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let folder = std::env::var("BASINSYNC_SCRATCH_DIR").unwrap_or(".local/scratch".into());
+    let mut count = 0;
+    for directory in std::fs::read_dir(folder)? {
+        // Other tests delete theirs meanwhile.
+        let Ok(files) = std::fs::read_dir(directory?.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let mut options = std::fs::OpenOptions::new();
+            let Ok(file) = options.read(true).write(true).open(file.path()) else {
+                continue;
+            };
+            // Each part also has the start of the next, for what lies across their border.
+            let mut part = vec![0; (1 << 16) + text.len() - 1];
+            for start in (0..file.metadata()?.len()).step_by(1 << 16) {
+                let mut read = 0;
+                while read < part.len() {
+                    match file.read_at(&mut part[read..], start + read as u64)? {
+                        0 => break,
+                        more => read += more,
+                    }
+                }
+                let windows = part[..read].windows(text.len()).enumerate();
+                for (at, _) in windows.filter(|(_, window)| *window == text.as_bytes()) {
+                    file.write_all_at(b"D", start + at as u64)?;
+                    count += 1;
+                }
+            }
+        }
+    }
+    Ok(count)
 }
 
 /// Once a Flow and then the Basin are compacted, no object has anything of what the

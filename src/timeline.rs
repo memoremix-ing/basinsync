@@ -242,7 +242,34 @@ impl Snapshot {
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
         crate::turso::flow_revision(&self.view.connect()?, flow)
     }
+    /// Count every row anew. Fails as `Damaged` unless they are those that events made.
+    pub(crate) fn recount(&self) -> Result<()> {
+        let expected = &self.prefix.summary;
+        let views = [
+            (crate::turso::ID, Some(&self.view)),
+            (crate::kernel::ID, Some(&self.kernel_view)),
+            (crate::auth::ID, self.auth_view.as_ref()),
+        ];
+        let mut views = views.into_iter().filter_map(|(id, view)| Some((id, view?)));
+        let counted = views.try_fold(Summary::default(), |summary, (id, view)| {
+            crate::turso::rows::summarize(summary, id, &view.connect()?)
+        });
+        match counted.context(Damaged)? == *expected {
+            true => Ok(()),
+            false => Err(Damaged.into()),
+        }
+    }
 }
+/// A server's own rows aren't those that events made, or can't be read. Only recovering
+/// makes them right.
+#[derive(Clone, Copy, Debug)]
+pub struct Damaged;
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this server's rows are not those of the Timeline")
+    }
+}
+impl std::error::Error for Damaged {}
 pub struct Stager {
     state: State,
 }
@@ -815,12 +842,9 @@ impl State {
         self.spool
             .put(&self.coordinate, event::coordinate_bytes(&bytes)?)?;
         self.touched.put(&milestone, Default::default());
-        // That its rows are all that changed takes long to see.
-        #[cfg(test)]
-        assert_eq!(self.count_rows()?, self.summary, "rows that no event has");
         let kernel = self.kernel_database.as_ref().unwrap();
         let auth = self.auth_database.as_ref();
-        Ok(Prepared {
+        let prepared = Prepared {
             crc32c_base: self.crc32c,
             crc32c: crate::checksum::event(self.crc32c, &bytes)?,
             milestone,
@@ -836,7 +860,11 @@ impl State {
             auth: self.auth.clone(),
             summary: self.summary.clone(),
             activity: crate::kernel::activity(kernel.connection())?,
-        })
+        };
+        // That its rows are all that changed takes long to see.
+        #[cfg(test)]
+        prepared.snapshot().recount().unwrap();
+        Ok(prepared)
     }
     /// Replay the next event, or change nothing.
     pub fn apply_entry(&mut self, milestone: BigUint, bytes: &[u8]) -> Result<()> {

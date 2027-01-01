@@ -120,7 +120,9 @@ pub(crate) async fn publish_roots(
     cache: &mut crate::kernel::roots::Cache,
 ) -> Result<()> {
     let view = snapshot.kernel_view.clone();
-    let commits = tokio::task::spawn_blocking(move || crate::kernel::committed(&view)).await??;
+    let commits = tokio::task::spawn_blocking(move || crate::kernel::committed(&view)).await?;
+    // Nothing but these rows was read, so trying again would fail too.
+    let commits = commits.context(timeline::Damaged)?;
     let latest = epilogue::latest_checkpoint(bucket).await?;
     for index in commits {
         let viewpoint = index.viewpoint.clone();
@@ -183,7 +185,8 @@ impl Cadence {
         }
         // It could fetch these BulkOrders in place of the events that they have.
         let kernel = snapshot.kernel_view.connect()?;
-        let orders = kernel::orders::after(&kernel, milestone)?.into_iter();
+        let orders = kernel::orders::after(&kernel, milestone).context(timeline::Damaged)?;
+        let orders = orders.into_iter();
         let orders = orders.filter(|planned| !planned.etag.is_empty());
         let orders: Vec<_> = orders
             .map(|planned| (planned.order.lowest, planned.order.highest))
@@ -226,6 +229,9 @@ pub(crate) async fn backup_graph(
     if enough {
         return Ok(());
     }
+    // Whoever loads it has nothing to compare its rows with.
+    let counting = snapshot.clone();
+    tokio::task::spawn_blocking(move || counting.recount()).await??;
     replicate_flows(bucket, snapshot).await?;
     let wanted = Wanted {
         flows: None,
@@ -276,6 +282,15 @@ pub(crate) async fn backup_graph(
     Ok(())
 }
 
+/// Warn of an error that trying again may mend. Returns any other.
+fn retriable(error: anyhow::Error, warning: &str) -> Result<()> {
+    if error.is::<timeline::Damaged>() {
+        return Err(error);
+    }
+    tracing::warn!(%error, "{warning}");
+    Ok(())
+}
+
 /// A test's hold on backup workers, by bucket name.
 pub struct Hold {
     /// Starts each pass, in place of the interval, if it gives one.
@@ -291,7 +306,7 @@ pub fn hold(hold: Hold) {
 
 /// One active snapshot and one replaceable pending target; errors never gate client acks.
 /// `orders` is what keeps events archived meanwhile. `demand` calls for a pass at once, and for
-/// a backup if none covers that Milestone.
+/// a backup if none covers that Milestone. It fails only if the server's rows are `Damaged`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     bucket: Bucket,
@@ -303,7 +318,7 @@ pub async fn run(
     backup_on_shutdown: bool,
     promotion: crate::kernel::promotion::Limits,
     mut orders: Upkeep,
-) {
+) -> Result<()> {
     let interval = cadence.interval;
     let driven = HOLD.get().and_then(|hold| (hold.passes)(&bucket.name()));
     let mut completed: BigUint = 0u8.into();
@@ -313,7 +328,7 @@ pub async fn run(
     if let Some(snapshot) = start
         && let Err(error) = publish_roots(&bucket, &snapshot, &mut cache).await
     {
-        tracing::warn!(%error, "backup graph publication will retry");
+        retriable(error, "backup graph publication will retry")?;
     }
     let archiving = orders.demand.clone();
     let mut look = tokio::time::interval(orders.period());
@@ -357,7 +372,7 @@ pub async fn run(
         };
         // Finish active work, but never start an exit-triggered pass unless requested.
         if (closing || *shutdown.borrow()) && !backup_on_shutdown {
-            return;
+            return Ok(());
         }
         let target = targets.borrow_and_update().clone();
         let mut failed = false;
@@ -385,13 +400,13 @@ pub async fn run(
                         && let Err(error) = publish_roots(&bucket, &target, &mut cache).await
                     {
                         completed = 0u8.into();
-                        tracing::warn!(%error,"backup graph publication will retry");
+                        retriable(error, "backup graph publication will retry")?;
                     }
                 }
                 Err(error) => {
                     failed = true;
                     orders.again();
-                    tracing::warn!(%error, "backup will retry");
+                    retriable(error, "backup will retry")?;
                 }
             }
         }
@@ -412,11 +427,11 @@ pub async fn run(
                 .as_ref()
                 .is_some_and(|s| s.activity > completed);
             if !more || failed {
-                return;
+                return Ok(());
             }
             // A failed final attempt is recoverable from the Timeline; avoid an endless shutdown retry.
             if completed == BigUint::from(0u8) {
-                return;
+                return Ok(());
             }
         }
     }
