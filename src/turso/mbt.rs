@@ -304,6 +304,19 @@ impl HeapDriver {
         }
         Ok(())
     }
+    /// Commit `c`, and sweep what was staged for that.
+    fn commit_parent(&mut self) -> Result {
+        *self = Self::new();
+        for (name, rev) in [("a", 1), ("b", 2), ("c", 3)] {
+            self.reserve(name)?;
+            self.young.insert((name.into(), rev));
+        }
+        self.commit(BTreeSet::from(["c".into()]))?;
+        for _ in 0..3 {
+            self.sweep(1)?;
+        }
+        Ok(())
+    }
     fn ack_erase(&mut self, n: String, rev: i64) -> Result {
         let freed = self.erasing[&(n, rev)].clone();
         let mut command = Self::cleanup_command()?;
@@ -399,24 +412,30 @@ impl HeapDriver {
             ..Default::default()
         })
     }
-    fn mark(&mut self, vp: i64, n: &str) -> Result {
+    fn mark(&self, vp: i64, n: &str) -> Result<promotion::Command> {
         let mut command = Self::promotion_command()?;
         command.tasks.push(self.marking_task(vp)?);
         command.marked.push(self.promotion_node(n)?);
-        self.promotion(command)
+        Ok(command)
     }
-    fn record_promoted(&mut self, n: &str) -> Result {
+    fn record_promoted(&self, n: &str) -> Result<promotion::Command> {
         let mut command = Self::promotion_command()?;
         command.promoted.push(self.promotion_node(n)?);
-        self.promotion(command)
+        Ok(command)
     }
-    fn complete(&mut self, vp: i64) -> Result {
+    fn complete(&self, vp: i64) -> Result<promotion::Command> {
         let task = self.marking_task(vp)?;
         let mut command = Self::promotion_command()?;
         command
             .signed
             .push(promotion::ConfirmedSign::simulated(task));
-        self.promotion(command)
+        Ok(command)
+    }
+    /// Ask for a step of promotion before what it waits for.
+    fn refuse(&mut self, command: promotion::Command) -> Result {
+        let prepared = self.writer.prepare_promotion(command.clone())?;
+        ensure!(prepared.is_none(), "{command:?} came too early");
+        Ok(())
     }
     /// The marking task queued for the commit at `vp`.
     fn marking_task(&self, vp: i64) -> Result<promotion::Task> {
@@ -453,6 +472,7 @@ impl Driver for HeapDriver {
         switch!(step {
             init => *self = Self::new(),
             start_reused => self.reuse()?,
+            start_committed => self.commit_parent()?,
             reserve(n: String) => self.reserve(&n)?,
             upload(n: String, rev: i64) => {
                 self.young.insert((n, rev));
@@ -466,7 +486,8 @@ impl Driver for HeapDriver {
                 self.young.remove(&(n, rev));
             },
             ackErase(n: String, rev: i64) => self.ack_erase(n, rev)?,
-            markNode(vp: i64, n: String) => self.mark(vp, &n)?,
+            markNode(vp: i64, n: String) => self.promotion(self.mark(vp, &n)?)?,
+            refuseMark(vp: i64, n: String) => self.refuse(self.mark(vp, &n)?)?,
             copyToOld(n: String) => {
                 let key = self.key(&n)?;
                 self.old.insert(key);
@@ -475,11 +496,13 @@ impl Driver for HeapDriver {
                 let key = self.key(&n)?;
                 self.young.remove(&key);
             },
-            recordPromoted(n: String) => self.record_promoted(&n)?,
+            recordPromoted(n: String) => self.promotion(self.record_promoted(&n)?)?,
+            refusePromoted(n: String) => self.refuse(self.record_promoted(&n)?)?,
             publishSign(vp: i64) => {
                 self.signs.insert(vp);
             },
-            completeTask(vp: i64) => self.complete(vp)?,
+            completeTask(vp: i64) => self.promotion(self.complete(vp)?)?,
+            refuseComplete(vp: i64) => self.refuse(self.complete(vp)?)?,
             landOldErase(n: String, rev: i64) => {
                 // Only what the server knows to be there is deleted.
                 let freed = &self.erasing[&(n.clone(), rev)];
@@ -568,6 +591,16 @@ fn reused_heap_traces() {
     crate::mbt::replay(
         HeapDriver::new(),
         "reused_heap_traces",
+        (SPEC, start),
+        (20, 30),
+    );
+}
+#[test]
+fn committed_heap_traces() {
+    let start = Some("start_committed");
+    crate::mbt::replay(
+        HeapDriver::new(),
+        "committed_heap_traces",
         (SPEC, start),
         (20, 30),
     );

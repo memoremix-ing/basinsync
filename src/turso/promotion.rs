@@ -1,6 +1,6 @@
-use super::cleanup::{execute, strings};
+use super::cleanup::execute;
 use super::*;
-use crate::{heap, promotion::Command};
+use crate::heap;
 
 /// Have a marker retain what it refers to, and queue its promotion.
 pub(super) fn retain_marker(
@@ -49,101 +49,4 @@ pub(super) fn retain_marker(
         "INSERT INTO marking_tasks(flow,viewpoint,upstream) VALUES(?1,?2,?3) ON CONFLICT(flow,viewpoint) DO NOTHING",
         &[flow, &viewpoint.decimal(), upstream],
     )
-}
-impl State {
-    pub(crate) fn marking_task(&self, task: &crate::promotion::Task) -> Result<bool> {
-        if self.flow_revision(&task.flow)? != Some(task.revision) {
-            return Ok(false);
-        }
-        Ok(!strings(
-            &self.native.conn,
-            "SELECT viewpoint FROM marking_tasks WHERE flow=?1 AND viewpoint=?2 AND upstream=?3",
-            &[
-                &task.flow,
-                &task.viewpoint,
-                &crate::promotion::upstream_key(&task.upstream),
-            ],
-        )?
-        .is_empty())
-    }
-    pub(crate) fn promotion_pending(&self, command: &Command) -> Result<bool> {
-        ensure!(
-            command.tasks.len() <= 4096
-                && command.marked.len() <= 4096
-                && command.promoted.len() <= 4096
-                && command.signed.len() <= 4096,
-            "promotion batch too large"
-        );
-        ensure!(
-            [
-                !command.marked.is_empty(),
-                !command.promoted.is_empty(),
-                !command.signed.is_empty()
-            ]
-            .into_iter()
-            .filter(|phase| *phase)
-            .count()
-                <= 1,
-            "mixed promotion phase"
-        );
-        time::OffsetDateTime::parse(&command.at, &time::format_description::well_known::Rfc3339)?;
-        if !command.marked.is_empty() {
-            for task in &command.tasks {
-                if self.marking_task(task)? {
-                    return Ok(true);
-                }
-            }
-        }
-        for sign in &command.signed {
-            if self.marking_task(sign.task())? {
-                return Ok(true);
-            }
-        }
-        for node in &command.promoted {
-            if !strings(&self.native.conn,"SELECT id FROM userspace_nodes WHERE id=?1 AND revision=?2 AND etag=?3 AND marked>'' AND promoted='' AND freed=''",&[&node.id,&node.revision,&node.etag])?.is_empty(){return Ok(true);}
-        }
-        Ok(false)
-    }
-    pub(crate) fn transact_promotion(&self, milestone: &str, command: &Command) -> Result<()> {
-        let conn = &self.native.conn;
-        conn.set_portable_logical_changes_enabled(true);
-        conn.execute("BEGIN CONCURRENT")?;
-        // Revalidate postorder against current state; stale snapshots cannot mark a changed revision.
-        for node in &command.marked {
-            execute(
-                conn,
-                "UPDATE userspace_nodes SET marked=?3 WHERE id=?1 AND revision=?2 AND freed='' AND marked='' AND etag<>'' AND NOT EXISTS(SELECT 1 FROM userspace_edges e LEFT JOIN userspace_nodes c ON c.id=e.node WHERE e.retainer=?1 AND (c.id IS NULL OR c.marked=''))",
-                &[&node.id, &node.revision, &command.at],
-            )?;
-        }
-        for sign in &command.signed {
-            let task = sign.task();
-            let owner = heap::marker_retainer(&task.flow, &Viewpoint::parse(&task.viewpoint)?);
-            execute(
-                conn,
-                "DELETE FROM marking_tasks WHERE flow=?1 AND viewpoint=?2 AND upstream=?4 AND EXISTS(SELECT 1 FROM flows WHERE id=?1 AND revision=?5) AND NOT EXISTS(SELECT 1 FROM userspace_edges e LEFT JOIN userspace_nodes n ON n.id=e.node WHERE e.retainer=?3 AND (n.id IS NULL OR n.promoted=''))",
-                &[
-                    &task.flow,
-                    &task.viewpoint,
-                    &owner,
-                    &crate::promotion::upstream_key(&task.upstream),
-                    &task.revision.to_string(),
-                ],
-            )?;
-        }
-        for node in &command.promoted {
-            execute(
-                conn,
-                "UPDATE userspace_nodes SET promoted=?3 WHERE id=?1 AND revision=?2 AND marked>'' AND promoted='' AND freed='' AND etag=?4 AND NOT EXISTS(SELECT 1 FROM userspace_edges e LEFT JOIN userspace_nodes c ON c.id=e.node WHERE e.retainer=?1 AND (c.id IS NULL OR c.promoted=''))",
-                &[&node.id, &node.revision, &command.at, &node.etag],
-            )?;
-        }
-        execute(
-            conn,
-            "UPDATE basin SET milestone=?1 WHERE id=1",
-            &[milestone],
-        )?;
-        conn.execute("COMMIT")?;
-        Ok(())
-    }
 }

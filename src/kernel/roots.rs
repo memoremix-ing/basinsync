@@ -51,6 +51,21 @@ impl Index {
         result.validate()?;
         Ok(result)
     }
+    /// What a row of `kernel_commits` says.
+    pub fn of(record: &crate::store::Record) -> Result<Self> {
+        let integer = |field| {
+            let value = crate::lexidecimal::decode(record.text(field)?)?;
+            value.to_biguint().context("negative kernel index")
+        };
+        let result = Self {
+            viewpoint: Viewpoint::parse(&integer("viewpoint")?.to_string())?,
+            upstream: integer("upstream")?,
+            covered: integer("covered")?,
+            sha384: record.text("sha384")?.into(),
+        };
+        result.validate()?;
+        Ok(result)
+    }
     pub fn get(conn: &Arc<Connection>, viewpoint: &Viewpoint) -> Result<Option<Self>> {
         let mut result = None;
         turso::rows(

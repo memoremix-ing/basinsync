@@ -2146,5 +2146,70 @@
     "name": "store: a draft's own rows come first, going back",
     "edits": [["src/store.rs", "        if scan.back {\n            new.reverse();", "        if scan.back {\n            new.rotate_left(0);"]],
     "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "promoting: a node is marked before what it retains",
+    "edits": [["src/promotion.rs", "            && USERSPACE.is_ready(&draft, &node.id, \"marked\")?\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "promoting: a node is promoted before what it retains",
+    "edits": [["src/promotion.rs", "            && USERSPACE.is_ready(&draft, &node.id, \"promoted\")?\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "promoting: a node is promoted unmarked",
+    "edits": [["src/promotion.rs", "            && !found.text(\"marked\")?.is_empty()\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "promoting: a task ends before all is promoted",
+    "edits": [["src/promotion.rs", "            && USERSPACE.is_ready(&draft, &owner(sign.task())?, \"promoted\")?\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "promoting: a copy of another allocation counts",
+    "edits": [["src/promotion.rs", "found.text(\"revision\")? == node.revision && ", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"]
+  },
+  {
+    "name": "promoting: a copy of other bytes counts",
+    "edits": [["src/promotion.rs", "            && found.text(\"etag\")? == node.etag\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"]
+  },
+  {
+    "name": "promoting: a node is planned before what it retains",
+    "edits": [["src/promotion.rs", "            if expanded {\n", "            if expanded || !id.is_empty() {\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"]
+  },
+  {
+    "name": "promoting: nodes behind those that wait are never found",
+    "edits": [["src/promotion.rs", "        for node in page {\n            let id = node.text(\"id\")?;\n", "        if !found.is_empty() {\n            return Ok(found);\n        }\n        for node in page {\n            let id = node.text(\"id\")?;\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"]
+  },
+  {
+    "name": "kernel promoting: a node is promoted unmarked",
+    "edits": [["src/kernel/promotion.rs", "!node.text(\"marked\")?.is_empty(),\n                        \"unm", "!node.text(\"id\")?.is_empty(),\n                        \"unm"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::promotion::tests::bounded_phases"]
+  },
+  {
+    "name": "kernel promoting: a copy of other bytes counts",
+    "edits": [["src/kernel/promotion.rs", "node.text(\"etag\")? == proof.etag", "!proof.etag.is_empty()"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::promotion::tests::bounded_phases"]
+  },
+  {
+    "name": "kernel promoting: a task ends before all is promoted",
+    "edits": [["src/kernel/promotion.rs", "!named(draft, task, node)?.text(\"promoted\")?.is_empty()", "!named(draft, task, node)?.text(\"marked\")?.is_empty()"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::promotion::tests::bounded_phases"]
+  },
+  {
+    "name": "kernel promoting: a task stays once all is promoted",
+    "edits": [["src/kernel/promotion.rs", "            draft.delete(&queued)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::promotion::tests::bounded_phases"],
+    "replay": "kernel::compaction::mbt::"
   }
 ]

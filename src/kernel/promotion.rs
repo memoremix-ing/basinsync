@@ -1,6 +1,10 @@
 //! Bounded promotion of the shallow Basin backup graphs.
 use super::*;
 use crate::object_read::Retrying;
+use crate::{
+    cleanup::KERNELSPACE,
+    store::{Draft, Read, Record, Scan, texts},
+};
 use std::{collections::BTreeSet, sync::Arc};
 use tracing::Instrument;
 
@@ -49,64 +53,6 @@ struct Work {
     task: Task,
     nodes: Vec<Candidate>,
 }
-fn valid_task(conn: &Arc<Connection>, task: &Task) -> Result<()> {
-    let mut pending = false;
-    turso::rows(
-        conn,
-        &format!(
-            "SELECT 1 FROM marking_tasks WHERE flow={} AND viewpoint={} AND upstream={}",
-            q("basin"),
-            q(&task.index.viewpoint.lexidecimal()),
-            q(&crate::promotion::upstream_key(&task.upstream))
-        ),
-        |_| {
-            pending = true;
-            Ok(())
-        },
-    )?;
-    ensure!(
-        pending && roots::Index::get(conn, &task.index.viewpoint)? == Some(task.index.clone()),
-        "stale KernelSpace marking task"
-    );
-    ensure!(
-        task.index.graph(&task.blob)? == task.commit.graph,
-        "kernel promotion graph changed"
-    );
-    Ok(())
-}
-
-fn candidate(conn: &Arc<Connection>, task: &Task, node: &Node) -> Result<Candidate> {
-    let owner = retainer("m", &Viewpoint::parse(&task.commit.viewpoint)?);
-    let mut found = None;
-    turso::rows(
-        conn,
-        &format!(
-            "SELECT revision,content_length,sha384,etag,marked,promoted FROM kernelspace_nodes n WHERE id={} AND freed='' AND EXISTS(SELECT 1 FROM kernelspace_edges WHERE node=n.id AND retainer={}) AND NOT EXISTS(SELECT 1 FROM kernelspace_edges WHERE retainer=n.id)",
-            q(&node.id),
-            q(&owner)
-        ),
-        |r| {
-            ensure!(
-                r.get::<String>(0)? == node.revision
-                    && r.get::<i64>(1)? == i64::try_from(node.length)?
-                    && r.get::<String>(2)? == node.sha384,
-                "kernel promotion descriptor changed"
-            );
-            let etag = r.get::<String>(3)?;
-            ensure!(!etag.is_empty(), "kernel node has no verified ETag");
-            found = Some(Candidate {
-                proof: Proof {
-                    node: node.clone(),
-                    etag,
-                },
-                marked: !r.get::<String>(4)?.is_empty(),
-                promoted: !r.get::<String>(5)?.is_empty(),
-            });
-            Ok(())
-        },
-    )?;
-    found.context("missing retained kernel promotion node")
-}
 fn pending(view: &Arc<turso::cow::View>, limits: Limits) -> Result<Vec<roots::Index>> {
     ensure!(
         (1..=4096).contains(&limits.tasks)
@@ -114,40 +60,90 @@ fn pending(view: &Arc<turso::cow::View>, limits: Limits) -> Result<Vec<roots::In
             && (1..=4096).contains(&limits.concurrency),
         "invalid KernelSpace promotion limits"
     );
-    let conn = view.connect()?;
-    let mut tasks = vec![];
-    turso::rows(
-        &conn,
-        &format!(
-            "SELECT c.viewpoint,c.upstream,c.covered,c.sha384 FROM marking_tasks t JOIN kernel_commits c ON c.viewpoint=t.viewpoint AND c.upstream=t.upstream WHERE t.flow={} ORDER BY t.prioritized,t.flow,t.viewpoint LIMIT {}",
-            q("basin"),
-            limits.tasks
-        ),
-        |r| {
-            tasks.push(roots::Index::from_row(r)?);
-            Ok(())
-        },
-    )?;
-    Ok(tasks)
+    waiting(&turso::Rows::of(view.connect()?), limits.tasks)
+}
+/// The roots whose tasks wait, those due first first.
+fn waiting(rows: &impl Read, limit: usize) -> Result<Vec<roots::Index>> {
+    let queue = Scan::of("kernel_marking_tasks", "prioritized flow viewpoint")?;
+    let mut found = vec![];
+    for task in rows.first(&queue, limit)? {
+        let root = rows.get("kernel_commits", &texts([task.text("viewpoint")?]))?;
+        let root = roots::Index::of(&root.context("a marking task of no root")?)?;
+        ensure!(
+            crate::promotion::upstream_key(&root.upstream) == task.text("upstream")?,
+            "a marking task of another root"
+        );
+        found.push(root);
+    }
+    Ok(found)
 }
 fn inspect(view: &Arc<turso::cow::View>, task: Task) -> Result<Work> {
-    let conn = view.connect()?;
-    valid_task(&conn, &task)?;
-    let nodes = task
-        .commit
-        .graph
-        .databases
-        .values()
-        .map(|n| candidate(&conn, &task, n))
-        .collect::<Result<_>>()?;
+    let rows = turso::Rows::of(view.connect()?);
+    queued(&rows, &task)?;
+    let candidate = |node: &Node| {
+        let found = named(&rows, &task, node)?;
+        Ok(Candidate {
+            proof: Proof {
+                node: node.clone(),
+                etag: found.text("etag")?.into(),
+            },
+            marked: !found.text("marked")?.is_empty(),
+            promoted: !found.text("promoted")?.is_empty(),
+        })
+    };
+    let nodes = task.commit.graph.databases.values().map(candidate);
+    let nodes = nodes.collect::<Result<_>>()?;
     Ok(Work { task, nodes })
 }
-pub(crate) fn apply(conn: &Arc<Connection>, change: &Change) -> Result<()> {
+/// The row of a task, which still has to wait, and be of the root that it was made from.
+fn queued(rows: &impl Read, task: &Task) -> Result<Record> {
+    let viewpoint = task.index.viewpoint.lexidecimal();
+    let queued = rows.get("kernel_marking_tasks", &texts(["basin", &viewpoint]))?;
+    let queued = queued.context("stale KernelSpace marking task")?;
+    let root = rows.get("kernel_commits", &texts([&viewpoint]))?;
+    let root = root.as_ref().map(roots::Index::of).transpose()?;
+    ensure!(
+        queued.text("upstream")? == crate::promotion::upstream_key(&task.upstream)
+            && root.as_ref() == Some(&task.index),
+        "stale KernelSpace marking task"
+    );
+    ensure!(
+        task.index.graph(&task.blob)? == task.commit.graph,
+        "kernel promotion graph changed"
+    );
+    Ok(queued)
+}
+/// The row of a node that a task's backup names and retains, which retains none itself.
+fn named(rows: &impl Read, task: &Task, node: &Node) -> Result<Record> {
+    let owner = retainer("m", &Viewpoint::parse(&task.commit.viewpoint)?);
+    let found = rows.get("kernelspace_nodes", &texts([&node.id]))?;
+    let found = found.context("missing retained kernel promotion node")?;
+    ensure!(
+        found.text("freed")?.is_empty()
+            && (rows.get("kernelspace_edges", &texts([&node.id, &owner]))?).is_some()
+            && KERNELSPACE.held(rows, &node.id, 1)?.is_empty(),
+        "missing retained kernel promotion node"
+    );
+    ensure!(
+        found.text("revision")? == node.revision
+            && found.int("content_length")? == i64::try_from(node.length)?
+            && found.text("sha384")? == node.sha384,
+        "kernel promotion descriptor changed"
+    );
+    ensure!(
+        !found.text("etag")?.is_empty(),
+        "kernel node has no verified ETag"
+    );
+    Ok(found)
+}
+/// Make a change, or fail if anything that it was made from is no longer so.
+pub(crate) fn decide(draft: &mut Draft<impl Read>, change: &Change) -> Result<()> {
     let task = match change {
         Change::Mark { task, .. } | Change::Promoted { task, .. } => task,
         Change::Signed(sign) => &sign.task,
     };
-    valid_task(conn, task)?;
+    let queued = queued(draft, task)?;
+    let graph = &task.commit.graph.databases;
     match change {
         Change::Mark { nodes, at, .. } | Change::Promoted { nodes, at, .. } => {
             ensure!(
@@ -158,42 +154,35 @@ pub(crate) fn apply(conn: &Arc<Connection>, change: &Change) -> Result<()> {
             let promoted = matches!(change, Change::Promoted { .. });
             for proof in nodes {
                 ensure!(
-                    task.commit
-                        .graph
-                        .databases
-                        .values()
-                        .any(|n| n == &proof.node),
+                    graph.values().any(|node| *node == proof.node),
                     "node outside kernel graph"
                 );
-                let current = candidate(conn, task, &proof.node)?;
+                let mut node = named(draft, task, &proof.node)?;
                 ensure!(
-                    current.proof.etag == proof.etag,
+                    node.text("etag")? == proof.etag,
                     "kernel promotion ETag changed"
                 );
                 if promoted {
-                    ensure!(current.marked, "unmarked kernel promotion");
+                    ensure!(
+                        !node.text("marked")?.is_empty(),
+                        "unmarked kernel promotion"
+                    );
                 }
-                let column = if promoted { "promoted" } else { "marked" };
-                conn.execute(format!(
-                    "UPDATE kernelspace_nodes SET {column}={} WHERE id={} AND {column}=''",
-                    q(at),
-                    q(&proof.node.id)
-                ))?;
+                let field = if promoted { "promoted" } else { "marked" };
+                if node.text(field)?.is_empty() {
+                    node.set(field, at)?;
+                    draft.put(node)?;
+                }
             }
         }
         Change::Signed(_) => {
-            for node in task.commit.graph.databases.values() {
+            for node in graph.values() {
                 ensure!(
-                    candidate(conn, task, node)?.promoted,
+                    !named(draft, task, node)?.text("promoted")?.is_empty(),
                     "kernel graph not completely promoted"
                 );
             }
-            conn.execute(format!(
-                "DELETE FROM marking_tasks WHERE flow={} AND viewpoint={} AND upstream={}",
-                q("basin"),
-                q(&Viewpoint::parse(&task.commit.viewpoint)?.lexidecimal()),
-                q(&crate::promotion::upstream_key(&task.upstream))
-            ))?;
+            draft.delete(&queued)?;
         }
     }
     Ok(())
@@ -335,11 +324,14 @@ pub(crate) async fn cycle(
         .as_ref()
         .map(|s| s.kernel_view.clone())
         .context("missing kernel promotion snapshot")?;
-    let eligible=tokio::task::spawn_blocking(move || {
-        let conn=view.connect()?;let mut ids=BTreeSet::new();
-        turso::rows(&conn,&format!("SELECT id FROM kernelspace_nodes WHERE promoted='' AND marked>'' AND freed='' ORDER BY promoted,marked,id LIMIT {}",limits.nodes),|r| {ids.insert(r.get::<String>(0)?);Ok(())})?;
-        Ok::<_,anyhow::Error>(ids)
-    }).await??;
+    let eligible = tokio::task::spawn_blocking(move || {
+        let queue = Scan::of("kernelspace_nodes", "promoted marked")?.with(texts([""]));
+        let rows = turso::Rows::of(view.connect()?);
+        let nodes = rows.first(&queue.after(texts([""])), limits.nodes)?;
+        let ids = nodes.iter().map(|node| Ok(node.text("id")?.to_owned()));
+        ids.collect::<Result<BTreeSet<_>>>()
+    })
+    .await??;
     let mut remaining = limits.nodes;
     let mut seen = BTreeSet::new();
     for row in work(bucket, targets, limits, cache).await? {
@@ -486,7 +478,10 @@ mod tests {
             index,
         };
         let (committed, _) = stager.prepare_kernel(Operation::Commit { command, etags })?;
-        valid_task(&committed.snapshot().kernel_view.connect()?, &task)?;
+        queued(
+            &turso::Rows::of(committed.snapshot().kernel_view.connect()?),
+            &task,
+        )?;
         Ok((stager, vec![first, reserved, committed], task))
     }
     #[test]
@@ -496,12 +491,13 @@ mod tests {
             turso::State::from_image(&events.last().unwrap().snapshot().kernel_view.image()?)?;
         let state = turso::writer::Writer::resume(state)?;
         let conn = state.connection();
-        valid_task(conn, &task)?;
+        let rows = turso::Rows::of(conn.clone());
+        queued(&rows, &task)?;
         task.blob.insert(0, 0);
-        assert!(valid_task(conn, &task).is_err());
+        assert!(queued(&rows, &task).is_err());
         task.blob.remove(0);
         conn.execute("UPDATE kernel_commits SET covered='0zg2'")?;
-        assert!(valid_task(conn, &task).is_err());
+        assert!(queued(&rows, &task).is_err());
         Ok(())
     }
     #[test]

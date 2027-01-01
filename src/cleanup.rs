@@ -111,13 +111,30 @@ impl Heap {
         Ok(!rows.first(&edges, 1)?.is_empty())
     }
     /// The first edges from a retainer.
-    fn held(&self, rows: &impl Read, retainer: &str, limit: usize) -> Result<Vec<Record>> {
+    pub(crate) fn held(
+        &self,
+        rows: &impl Read,
+        retainer: &str,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
         let edges = Scan::of(self.edges, "retainer node")?.with(texts([retainer]));
         rows.first(&edges, limit)
     }
     /// Whether a node has no edge, to it or from it.
     fn is_idle(&self, rows: &impl Read, node: &str) -> Result<bool> {
         Ok(!self.retains(rows, node)? && self.held(rows, node, 1)?.is_empty())
+    }
+    /// Whether this field is set of every node that a retainer has an edge to. So what is set of a node only
+    /// once it is ready is set of all that lie below it.
+    pub(crate) fn is_ready(&self, rows: &impl Read, retainer: &str, field: &str) -> Result<bool> {
+        for edge in self.held(rows, retainer, usize::MAX)? {
+            let node = rows.get(self.nodes, &texts([edge.text("node")?]))?;
+            let Some(node) = node else { return Ok(false) };
+            if node.text(field)?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// Nodes with no edge, after one in order.
     pub(crate) fn idle(&self, rows: &impl Read, after: &str, limit: usize) -> Result<Vec<Record>> {
@@ -284,7 +301,7 @@ fn look(rows: &impl Read, tasks: usize, nodes: usize) -> Result<Work> {
     Ok(work)
 }
 /// Rows to read at once of a queue.
-const PAGE: usize = if cfg!(test) { 2 } else { 256 };
+pub(crate) const PAGE: usize = if cfg!(test) { 2 } else { 256 };
 
 pub fn now() -> Result<String> {
     Ok(time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?)

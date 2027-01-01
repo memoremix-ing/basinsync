@@ -8,7 +8,8 @@
  * - a freed parent releases its lowest child id first;
  * - a compacted marker does too, and is forgotten in the same transaction once it has
  *   none left; one round is finished before the next begins;
- * - erasing a node that still retains others is asked for too, and refused;
+ * - erasing a node that still retains others is asked for too, and refused, as are marks,
+ *   promotions, and the ends of tasks that come before what they wait for;
  * - `verify` alone is left out: the server caches a child's ETag only in a
  *   request that also uses it.
  *
@@ -38,11 +39,43 @@ module heap_server {
     oldest' = 0, kept' = 1, oldDeletes' = Set(), oldDeleted' = Set(),
   }
 
-  action refuseErase(n: str): bool = all {
-    live(n), rows.get(n).freed, holds(n),
+  // A parent that is committed, and only retained by that, whose graph waits to be marked.
+  action start_committed = all {
+    rows' = Map(
+      "a" -> { rev: 1, verified: true, freed: false, marked: false, promoted: false },
+      "b" -> { rev: 2, verified: true, freed: false, marked: false, promoted: false },
+      "c" -> { rev: 3, verified: true, freed: false, marked: false, promoted: false },
+    ),
+    edges' = Set(("a", "c"), ("b", "c"), ("c", MARKER.get(1))), young' = Set(("a", 1), ("b", 2), ("c", 3)),
+    old' = Set(), viewpoint' = 2, sweeping' = Set(), marking' = Set(1), signs' = Set(),
+    committed' = Map(1 -> Set("c")), issued' = Set(("a", 1), ("b", 2), ("c", 3)), deletes' = Set(),
+    deleted' = Set(), retired' = Set(), revisions' = 4, happened' = Set(),
+    oldest' = 0, kept' = 1, oldDeletes' = Set(), oldDeleted' = Set(),
+  }
+
+  action refused: bool = all {
     rows' = rows, edges' = edges, young' = young, old' = old, viewpoint' = viewpoint, sweeping' = sweeping,
     marking' = marking, signs' = signs, committed' = committed, issued' = issued, deletes' = deletes,
     deleted' = deleted, revisions' = revisions, sameCompaction, happened' = happened, retired' = retired,
+  }
+  action refuseErase(n: str): bool = all {
+    live(n), rows.get(n).freed, holds(n),
+    refused,
+  }
+  action refuseMark(vp: int, n: str): bool = all {
+    marking.contains(vp),
+    live(n), not(rows.get(n).marked),
+    rows.get(n).freed or CHILDREN.get(n).exists(c => live(c) and not(rows.get(c).marked)),
+    refused,
+  }
+  action refusePromoted(n: str): bool = all {
+    live(n), not(rows.get(n).promoted), not(promotable(n)),
+    refused,
+  }
+  action refuseComplete(vp: int): bool = all {
+    marking.contains(vp),
+    graph(committed.get(vp)).exists(n => live(n) and not(rows.get(n).promoted)),
+    refused,
   }
 
   // sweepEdge(vp, n) on the last staged node, then finishSweep(vp).
@@ -106,6 +139,13 @@ module heap_server {
     issueErase(n),
     nondet n = NODES.oneOf()
     refuseErase(n),
+    nondet vp = VIEWPOINTS.oneOf()
+    nondet n = NODES.oneOf()
+    refuseMark(vp, n),
+    nondet n = NODES.oneOf()
+    refusePromoted(n),
+    nondet vp = VIEWPOINTS.oneOf()
+    refuseComplete(vp),
     nondet n = NODES.oneOf()
     nondet rev = REVISIONS.oneOf()
     landErase(n, rev),

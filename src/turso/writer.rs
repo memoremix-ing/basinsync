@@ -157,13 +157,11 @@ impl Writer {
         command: &crate::promotion::Command,
     ) -> Result<Option<Changes>> {
         self.settled_at(base)?;
-        if !self.promotion_pending(command)? {
-            return Ok(None);
+        let changes = crate::promotion::decide(&self.after, command)?;
+        if let Some(changes) = &changes {
+            self.make(&(base + 1u8), changes)?;
         }
-        let milestone = base + 1u8;
-        self.hold()?;
-        self.transact_promotion(&milestone.to_string(), command)?;
-        self.capture(milestone).map(Some)
+        Ok(changes)
     }
     pub(crate) fn prepare_heap(
         &mut self,

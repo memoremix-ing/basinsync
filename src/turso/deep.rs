@@ -526,6 +526,11 @@ fn a_pointer_names_one_allocation_of_its_node() -> Result<()> {
     Ok(())
 }
 
+/// Whether a marking task still waits.
+fn waits(world: &World, task: &crate::promotion::Task) -> Result<bool> {
+    let rows = Rows::of(world.db().connection().clone());
+    Ok(crate::promotion::queued(&rows, task)?.is_some())
+}
 #[test]
 fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Result<()> {
     let mut w = World::new();
@@ -552,11 +557,15 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     };
     let a = leaf("marked-a");
     let b = leaf("marked-b");
+    let c = leaf("marked-c");
     let unused = leaf("marked-unused");
     assert!(
-        w.reserve("graph", vec![a.clone(), b.clone(), unused.clone()])?
-            .errors
-            .is_empty()
+        w.reserve(
+            "graph",
+            vec![a.clone(), b.clone(), c.clone(), unused.clone()]
+        )?
+        .errors
+        .is_empty()
     );
     let parent = heap::Node {
         context: Default::default(),
@@ -570,7 +579,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         context: Default::default(),
         id: heap::node_id(2, 0, b"marked-root", 1),
         length: 1,
-        edges: BTreeSet::from([middle.id.clone(), b.id.clone()]),
+        edges: BTreeSet::from([middle.id.clone(), b.id.clone(), c.id.clone()]),
     };
     w.reserve("graph", vec![parent.clone()])?;
     let edges = BTreeSet::from([parent.id.clone()]);
@@ -613,24 +622,41 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     };
     let mut wrong_upstream = task.clone();
     wrong_upstream.upstream += 1u8;
-    assert!(!w.db().marking_task(&wrong_upstream)?);
+    assert!(!waits(&w, &wrong_upstream)?);
+    let root = crate::promotion::Node {
+        id: parent.id.clone(),
+        revision: row.revision,
+        etag: row.etag,
+        length: 1,
+    };
     let bad = crate::promotion::Command {
         tasks: vec![task.clone()],
-        marked: vec![crate::promotion::Node {
-            id: parent.id.clone(),
-            revision: row.revision,
-            etag: row.etag,
-            length: 1,
-        }],
+        marked: vec![root.clone()],
         at: cleanup::now()?,
         ..Default::default()
     };
-    let p = w.writer.prepare_promotion(bad)?.unwrap();
-    w.apply(p)?;
+    assert!(w.writer.prepare_promotion(bad)?.is_none());
+    let refused = |w: &mut World, promoted: &crate::promotion::Node| -> Result<bool> {
+        let command = crate::promotion::Command {
+            promoted: vec![promoted.clone()],
+            at: cleanup::now()?,
+            ..Default::default()
+        };
+        Ok(w.writer.prepare_promotion(command)?.is_none())
+    };
+    // Nor can one be promoted unmarked, though it retains none.
+    let row = w.db().heap_node(&a.id)?.unwrap();
+    let unmarked = crate::promotion::Node {
+        id: a.id.clone(),
+        revision: row.revision,
+        etag: row.etag,
+        length: 1,
+    };
+    assert!(refused(&mut w, &unmarked)?);
     let mut seen = Vec::new();
     loop {
         let work = crate::promotion::scan(w.snapshot.as_ref().unwrap(), 1, 1)?;
-        assert!(w.db().marking_task(&task)?);
+        assert!(waits(&w, &task)?);
         if work.marking.marked.is_empty() {
             assert!(
                 work.ready.is_empty(),
@@ -643,10 +669,10 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         let p = w.writer.prepare_promotion(work.marking)?.unwrap();
         w.apply(p)?;
     }
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 5);
     assert_eq!(seen[2], middle.id);
     assert_eq!(seen.last(), Some(&parent.id));
-    assert!(seen.contains(&a.id) && seen.contains(&b.id));
+    assert!([&a, &b, &c].iter().all(|leaf| seen.contains(&leaf.id)));
     // Release every staging edge a transaction at a time. The marker graph remains retained.
     loop {
         let work = cleanup::scan(w.snapshot.as_ref().unwrap(), 1, 32)?;
@@ -656,27 +682,30 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         w.maintenance(work.tasks, vec![], vec![])?;
     }
     assert!(!w.db().heap_node(&unused.id)?.unwrap().freed.is_empty());
-    for n in [&a, &b, &middle, &parent] {
+    for n in [&a, &b, &c, &middle, &parent] {
         assert!(w.db().heap_node(&n.id)?.unwrap().freed.is_empty());
     }
     let work = crate::promotion::scan(w.snapshot.as_ref().unwrap(), 1, 32)?;
-    assert_eq!(work.promote.len(), 2);
-    let mut stale = work.promote.clone();
-    stale[0].revision = uuid::Uuid::new_v4().to_string();
-    let one = stale.remove(0);
-    assert!(
-        w.writer
-            .prepare_promotion(crate::promotion::Command {
-                promoted: vec![one],
-                at: cleanup::now()?,
-                ..Default::default()
-            })?
-            .is_none()
-    );
+    assert_eq!(work.promote.len(), 3);
+    // Marked, the root still waits for what it retains, and so does the end of its task.
+    assert!(refused(&mut w, &root)?);
+    let signed = crate::promotion::Command {
+        signed: vec![crate::promotion::ConfirmedSign::simulated(task.clone())],
+        at: cleanup::now()?,
+        ..Default::default()
+    };
+    assert!(w.writer.prepare_promotion(signed)?.is_none());
+    // A copy of another allocation, or of other bytes, promotes nothing.
+    let mut stale = work.promote[0].clone();
+    stale.revision = uuid::Uuid::new_v4().to_string();
+    assert!(refused(&mut w, &stale)?);
+    let mut stale = work.promote[0].clone();
+    stale.etag = "\"other\"".into();
+    assert!(refused(&mut w, &stale)?);
     let mut promoted = Vec::new();
     loop {
         let work = crate::promotion::scan(w.snapshot.as_ref().unwrap(), 1, 32)?;
-        assert!(w.db().marking_task(&task)?);
+        assert!(waits(&w, &task)?);
         if work.promote.is_empty() {
             assert_eq!(work.ready, vec![task.clone()]);
             break;
@@ -692,9 +721,9 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
             .unwrap();
         w.apply(p)?;
     }
-    assert_eq!(promoted.len(), 4);
-    assert_eq!(promoted[2], middle.id);
-    assert_eq!(promoted[3], parent.id);
+    assert_eq!(promoted.len(), 5);
+    assert_eq!(promoted[3], middle.id);
+    assert_eq!(promoted[4], parent.id);
     let p = w
         .writer
         .prepare_promotion(crate::promotion::Command {
@@ -704,8 +733,8 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         })?
         .unwrap();
     w.apply(p)?;
-    assert!(!w.db().marking_task(&task)?);
-    for n in [&a, &b, &middle, &parent] {
+    assert!(!waits(&w, &task)?);
+    for n in [&a, &b, &c, &middle, &parent] {
         assert!(w.db().heap_node(&n.id)?.unwrap().promoted_valid);
     }
     // A second marker can retain an already marked/promoted graph; only its task needs clearing.
@@ -767,6 +796,6 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     let work = crate::promotion::scan(w.snapshot.as_ref().unwrap(), 1, 1)?;
     assert_eq!(work.ready, vec![empty.clone()]);
     assert!(work.marking.marked.is_empty());
-    assert!(w.db().marking_task(&empty)?);
+    assert!(waits(&w, &empty)?);
     Ok(())
 }

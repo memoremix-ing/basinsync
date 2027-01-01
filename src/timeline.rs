@@ -382,7 +382,9 @@ impl Stager {
             let kernel = state.kernel_database.as_mut().unwrap();
             let companion = kernel.transaction(&state.milestone, |conn| match &operation {
                 crate::kernel::Operation::Promote(change) => {
-                    crate::kernel::promotion::apply(conn, change)
+                    crate::turso::rows::decide(crate::kernel::ID, conn, |draft| {
+                        crate::kernel::promotion::decide(draft, change)
+                    })
                 }
                 crate::kernel::Operation::Compact(step) => {
                     crate::kernel::compaction::apply(conn, step, &upstream)
