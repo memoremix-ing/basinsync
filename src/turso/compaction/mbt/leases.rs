@@ -97,8 +97,8 @@ impl LeasesDriver {
             locks: Locks::default(),
         })
     }
-    fn conn(&self) -> &Arc<Connection> {
-        self.world.db().connection()
+    fn rows(&self) -> Rows {
+        self.world.db().rows()
     }
 
     /// Whether the server leases it.
@@ -164,8 +164,8 @@ impl LeasesDriver {
     fn begin(&mut self, through: i64) -> Done {
         self.world.ask(FLOW, through)?;
         let viewpoint = at(through);
-        let begin = |this: &Self| compaction::begin(this.conn(), FLOW, &viewpoint, LATER.into());
-        if unsettled(self.conn(), FLOW, &viewpoint)? {
+        let begin = |this: &Self| compaction::begin(&this.rows(), FLOW, &viewpoint, LATER.into());
+        if unsettled(&self.rows(), FLOW, &viewpoint)? {
             let early = begin(self)?;
             refused(self.world.take(FLOW, 1, early)?)?;
             self.world.settle()?;
@@ -184,7 +184,7 @@ impl LeasesDriver {
     }
     fn retire(&mut self, r: &Range) -> Result<bool> {
         let about = self.world.task(FLOW, r)?;
-        let through = erasure::markers(&Rows::of(self.conn().clone()), FLOW, &about, 1)?;
+        let through = erasure::markers(&self.rows(), FLOW, &about, 1)?;
         let through = through.into_iter().next().context("no marker is left")?;
         // An event may release no more than one edge, so a marker with more takes some.
         let mut steps = 0;
@@ -270,28 +270,16 @@ impl Driver for LeasesDriver {
 impl SpecState<LeasesDriver> for Leased {
     fn from_driver(driver: &LeasesDriver) -> Result<Self> {
         let world = &driver.world;
-        let (db, conn) = (world.db(), driver.conn());
-        let count = Row::load(&Rows::of(conn.clone()), FLOW)?
-            .context("no Flow")?
-            .at
-            .milestone;
+        let (db, rows) = (world.db(), &driver.rows());
+        let count = Row::load(rows, FLOW)?.context("no Flow")?.at.milestone;
         ensure!(int(&count)? == driver.events.len() as i64, "{count} events");
         let mut events = driver.events.clone();
         let mut erased = BTreeSet::new();
         for (n, event) in (1u32..).zip(&mut events) {
             let (after, through) = (BigUint::from(n - 1), BigUint::from(n));
-            if flow_orders::has_any(&Rows::of(conn.clone()), FLOW, (&after, &through))? {
-                event.leases = Band::of(flow_orders::band(
-                    &Rows::of(conn.clone()),
-                    FLOW,
-                    &after,
-                    &through,
-                )?);
-                event.strength = level(&flow_orders::strength_at(
-                    &Rows::of(conn.clone()),
-                    FLOW,
-                    &through,
-                )?);
+            if flow_orders::has_any(rows, FLOW, (&after, &through))? {
+                event.leases = Band::of(flow_orders::band(rows, FLOW, &after, &through)?);
+                event.strength = level(&flow_orders::strength_at(rows, FLOW, &through)?);
             } else {
                 erased.insert(n.into());
             }
@@ -347,7 +335,7 @@ impl SpecState<LeasesDriver> for Leased {
             leases,
             freed,
             floor: level(&db.floor(FLOW)?.unwrap_or_default()),
-            target: small(&progress(conn, FLOW)?.viewpoint)?,
+            target: small(&progress(rows, FLOW)?.viewpoint)?,
             locks: world.locks(FLOW)?,
             kept: kept.collect(),
             tasks: world.tasks(FLOW)?,

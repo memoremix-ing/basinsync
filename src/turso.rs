@@ -1,12 +1,7 @@
-use crate::{
-    deltaflow::Leases,
-    lexidecimal::Viewpoint,
-    store::{Read, texts},
-};
+use crate::lexidecimal::Viewpoint;
 use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, HashMap},
-    num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
 use turso_core::{
@@ -18,9 +13,9 @@ use turso_core::{
     },
 };
 
-pub(crate) mod branching;
 mod cleanup;
-pub(crate) mod compaction;
+#[cfg(test)]
+mod compaction;
 pub mod cow;
 #[cfg(test)]
 mod deep;
@@ -163,39 +158,6 @@ impl turso_core::mvcc::persistent_storage::DurableStorage for CapturedStorage {
 pub use crate::commits::Location;
 
 /// How strong a lease of the Flow's must be, or none if there is no such Flow.
-pub(crate) fn floor(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>>> {
-    crate::erasure::floor(&Rows::of(conn.clone()), flow)
-}
-
-/// What a row has of a band, as `weakest` and `strongest`.
-pub(crate) fn ends(band: Option<&Leases>) -> [Value; 2] {
-    band.map_or([Value::Null, Value::Null], |band| {
-        [&band.min, &band.max].map(|end| Value::from_blob(end.clone()))
-    })
-}
-/// Where a Flow's marker is, unless it was compacted.
-pub(crate) fn location(
-    conn: &Arc<Connection>,
-    flow: &str,
-    viewpoint: &Viewpoint,
-) -> Result<Option<Location>> {
-    crate::commits::location(&Rows::of(conn.clone()), flow, viewpoint)
-}
-
-/// Whether a Viewpoint is still to be swept.
-pub(crate) fn sweeping_task(conn: &Arc<Connection>, task: &crate::cleanup::Task) -> Result<bool> {
-    let key = texts([&task.flow, &task.viewpoint]);
-    Ok(Rows::of(conn.clone())
-        .get("sweeping_tasks", &key)?
-        .is_some())
-}
-
-pub(crate) fn flow_revision(
-    conn: &std::sync::Arc<turso_core::Connection>,
-    flow: &str,
-) -> Result<Option<uuid::Uuid>> {
-    crate::commits::revision(&Rows::of(conn.clone()), flow)
-}
 /// One version of a database, on disk, or the one that a writer is making.
 pub struct State {
     native: Native,

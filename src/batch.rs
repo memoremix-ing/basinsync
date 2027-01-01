@@ -278,7 +278,7 @@ impl Before for turso::State {
         Row::load(&self.rows(), flow)
     }
     fn is_branch(&self, flow: &str) -> Result<bool> {
-        let origin = turso::branching::origin(self.connection(), flow);
+        let origin = crate::branching::origin(&self.rows(), flow);
         Ok(origin.context("an unreadable origin")?.is_some())
     }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {

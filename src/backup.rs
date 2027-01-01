@@ -2,10 +2,10 @@
 use crate::object_read::Retrying;
 use crate::{
     archive::{self, Upkeep, Wanted},
-    epilogue, event, kernel,
+    commits, epilogue, event, kernel,
     lexidecimal::Viewpoint,
     timeline::{self, Snapshot},
-    turso,
+    turso::{self, Rows},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -37,7 +37,7 @@ async fn replicate_flows(bucket: &Bucket, snapshot: &Snapshot) -> Result<()> {
     if milestone >= *snapshot.prefix.milestone() {
         return Ok(());
     }
-    let conn = snapshot.view.connect()?;
+    let rows = Rows::of(snapshot.view.connect()?);
     let mut parent = previous.as_ref().map(|cp| cp.digest.clone());
     while milestone < *snapshot.prefix.milestone() {
         let (spool, start) = (snapshot.spool.clone(), coordinate.clone());
@@ -49,7 +49,7 @@ async fn replicate_flows(bucket: &Bucket, snapshot: &Snapshot) -> Result<()> {
         let (markers, digest, end) = read.await??;
         let mut copies = tokio::task::JoinSet::new();
         for (flow, markers) in markers {
-            let revision = turso::flow_revision(&conn, &flow)?.context("missing Flow revision")?;
+            let revision = commits::revision(&rows, &flow)?.context("missing Flow revision")?;
             if copies.len() == 8 {
                 let copy = copies.join_next().await.context("missing Flow copy")?;
                 copy??;
@@ -184,7 +184,7 @@ impl Cadence {
             return Ok(true);
         }
         // It could fetch these BulkOrders in place of the events that they have.
-        let kernel = crate::turso::Rows::of(snapshot.kernel_view.connect()?);
+        let kernel = Rows::of(snapshot.kernel_view.connect()?);
         let orders = kernel::orders::after(&kernel, milestone).context(timeline::Damaged)?;
         let orders = orders.into_iter();
         let orders = orders.filter(|planned| !planned.etag.is_empty());

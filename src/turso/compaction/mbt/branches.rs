@@ -70,9 +70,9 @@ impl Branches {
         Ok(true)
     }
     fn look(&mut self, flow: &str) -> Done {
-        let conn = self.world.db().connection();
-        let asked = round(conn, flow)?.context("no round is asked for")?;
-        let step = compaction::begin(conn, flow, &asked, LATER.into())?;
+        let rows = &self.world.db().rows();
+        let asked = round(rows, flow)?.context("no round is asked for")?;
+        let step = compaction::begin(rows, flow, &asked, LATER.into())?;
         self.plans.insert(flow.into(), step);
         Ok(())
     }
@@ -118,12 +118,8 @@ impl World {
     /// The first marker that a task still has.
     fn left(&self, flow: &str, r: &Range) -> Result<Option<Viewpoint>> {
         let task = self.task(flow, r)?;
-        Ok(first(erasure::markers(
-            &Rows::of(self.db().connection().clone()),
-            flow,
-            &task,
-            1,
-        )?))
+        let left = erasure::markers(&self.db().rows(), flow, &task, 1)?;
+        Ok(left.into_iter().next())
     }
 }
 
@@ -167,14 +163,14 @@ impl Driver for Branches {
 impl SpecState<Branches> for Branched {
     fn from_driver(driver: &Branches) -> Result<Self> {
         let (world, state) = (&driver.world, &driver.world.replay);
-        let conn = world.db().connection();
+        let rows = &world.db().rows();
         let mut found = Self {
             bases: driver.bases.clone(),
             ..Default::default()
         };
         for flow in FLOWS {
             let name = || flow.to_owned();
-            let tail = crate::deltaflow::Row::load(&Rows::of(conn.clone()), flow)?;
+            let tail = crate::deltaflow::Row::load(rows, flow)?;
             let count = tail
                 .as_ref()
                 .map_or(Ok(0), |tail| int(&tail.at.milestone))?;
@@ -201,7 +197,7 @@ impl SpecState<Branches> for Branched {
             let mut erased = BTreeSet::new();
             for n in 1..=count {
                 let (after, through) = ((n - 1).try_into()?, n.try_into()?);
-                if !flow_orders::has_any(&Rows::of(conn.clone()), flow, (&after, &through))? {
+                if !flow_orders::has_any(rows, flow, (&after, &through))? {
                     erased.insert(n);
                 }
             }
@@ -218,7 +214,7 @@ impl SpecState<Branches> for Branched {
                     }
                 }
             }
-            let progress = progress(conn, flow)?;
+            let progress = progress(rows, flow)?;
             let kept = world.kept(flow)?.into_iter().map(|(range, _)| range);
             found.events.insert(name(), count);
             found.markers.insert(name(), markers);

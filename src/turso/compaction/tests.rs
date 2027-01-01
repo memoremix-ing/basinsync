@@ -449,9 +449,9 @@ impl Model {
         let Some(asked) = self.flows.get(&id).map(|flow| flow.asked) else {
             return Ok(());
         };
-        let conn = self.world.db().connection();
-        if asked > self.flows[&id].begun && unsettled(conn, &name(id), &at(asked))? {
-            let begin = crate::compaction::begin(conn, &name(id), &at(asked), LATER.into())?;
+        let rows = &self.world.db().rows();
+        if asked > self.flows[&id].begun && unsettled(rows, &name(id), &at(asked))? {
+            let begin = crate::compaction::begin(rows, &name(id), &at(asked), LATER.into())?;
             assert!(!self.take(id, 1, begin)?);
         }
         Ok(())
@@ -466,8 +466,8 @@ impl Model {
         let kept: Vec<_> = (kept.into_iter())
             .filter(|base| (begun..asked).contains(base))
             .collect();
-        let conn = self.world.db().connection();
-        let step = crate::compaction::begin(conn, &name(id), &at(asked), LATER.into())?;
+        let rows = &self.world.db().rows();
+        let step = crate::compaction::begin(rows, &name(id), &at(asked), LATER.into())?;
         let super::Step::Begin {
             viewpoint,
             floor,
@@ -660,7 +660,6 @@ impl Model {
     fn check(&self) -> Result<()> {
         let state = &self.world.replay;
         let db = self.world.db();
-        let conn = db.connection();
         let mut busy = BTreeSet::new();
         for (&id, flow) in &self.flows {
             let named = name(id);
@@ -707,7 +706,7 @@ impl Model {
             let found = pages(|after| state.peers(&named, after, 2, |id| id != "f3"))?;
             assert_eq!(found, peers.collect::<Vec<_>>());
         }
-        let due = due(conn, &cleanup::now()?, FLOWS, |_| true)?;
+        let due = due(&db.rows(), &cleanup::now()?, FLOWS, |_| true)?;
         assert_eq!(due.into_iter().collect::<BTreeSet<_>>(), busy);
         Ok(())
     }
@@ -715,7 +714,6 @@ impl Model {
     /// what was to be erased is.
     fn check_history(&self, id: usize, flow: &Flow) -> Result<()> {
         let db = self.world.db();
-        let conn = db.connection();
         let named = name(id);
         // What is relied on by whatever a read can still find.
         let mut relied = vec![];
@@ -736,11 +734,7 @@ impl Model {
         }
         for (n, (_, relies)) in flow.events.iter().enumerate() {
             let range = flow.base(n);
-            let there = flow_orders::has_any(
-                &Rows::of(conn.clone()),
-                &named,
-                (&n.into(), &(n + 1).into()),
-            )?;
+            let there = flow_orders::has_any(&db.rows(), &named, (&n.into(), &(n + 1).into()))?;
             assert!(there || !flow.needs(range), "event {} of {named}", n + 1);
             assert!(flow.needs(range) || flow.erases(range) || !there);
             relied.extend(relies.filter(|_| there));
@@ -1012,7 +1006,8 @@ fn a_kept_range_has_its_leases() -> Result<()> {
     }
     model.finish()
 }
-/// Two branches begin in a range, and it is kept until both have markers of their own.
+/// Two branches begin in a range, and it is kept until both have markers of their own. One that
+/// is compacted past its first marker is no longer told of to the other.
 #[test]
 fn a_range_is_kept_for_each_of_its_branches() -> Result<()> {
     let mut model = Model::new()?;
@@ -1030,6 +1025,13 @@ fn a_range_is_kept_for_each_of_its_branches() -> Result<()> {
             model.check()?;
         }
         model.commit(branch, &BTreeSet::new(), [(Covers::Last, None)])?;
+        model.check()?;
+    }
+    model.feed(MADE, &[(0, None)])?;
+    model.commit(MADE, &BTreeSet::new(), [(Covers::All, None)])?;
+    model.world.settle()?;
+    model.ask(MADE, 2)?;
+    while model.round(MADE, 1, false)? {
         model.check()?;
     }
     model.finish()

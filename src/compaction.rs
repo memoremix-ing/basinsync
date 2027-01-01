@@ -1,24 +1,23 @@
 //! Compacting Flows: what the Basin keeps of it, and what each round does to S3.
 use crate::{
     analogue::{self, Order},
-    backup,
+    backup, commits,
     deltaflow::Leases,
     epilogue, erasure, flow_orders,
     lexidecimal::Viewpoint,
-    object_read,
+    object_read, rounds,
+    store::{Read, texts},
     timeline::Snapshot,
-    turso::{self, compaction as rows},
+    turso::Rows,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use s3::Bucket;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
     time::Duration,
 };
 use tokio::task::JoinSet;
-use turso_core::Connection;
 use uuid::Uuid;
 
 /// How far a Flow's compaction has come. Zero stands for none.
@@ -120,7 +119,7 @@ pub fn due(
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>> {
     let now = after(Duration::ZERO)?;
-    rows::due(&snapshot.view.connect()?, &now, limit, wanted)
+    rounds::due(&Rows::of(snapshot.view.connect()?), &now, limit, wanted)
 }
 
 /// What there is to do for a Flow.
@@ -134,26 +133,26 @@ pub struct Work {
     pub recheck: Option<String>,
 }
 pub fn work(snapshot: &Snapshot, flow: &str) -> Result<Work> {
-    let conn = snapshot.view.connect()?;
-    let revision = turso::flow_revision(&conn, flow)?;
+    let rows = &Rows::of(snapshot.view.connect()?);
+    let revision = commits::revision(rows, flow)?;
     let now = after(Duration::ZERO)?;
     Ok(Work {
         revision: revision.context("a compaction of no Flow")?,
-        round: rows::round(&conn, flow)?,
-        erasure: erasure::erasures(&turso::Rows::of(conn.clone()), flow)?
-            .into_iter()
-            .next(),
-        recheck: rows::recheck(&conn, flow)?.filter(|due| *due <= now),
+        round: rounds::round(rows, flow)?,
+        erasure: erasure::erasures(rows, flow)?.into_iter().next(),
+        recheck: rounds::recheck(rows, flow)?.filter(|due| *due <= now),
     })
 }
 
 /// Flows of these sweeping tasks that are over, if they have been compacted.
 pub fn swept(snapshot: &Snapshot, tasks: &[crate::cleanup::Task]) -> Result<BTreeSet<String>> {
-    let conn = snapshot.view.connect()?;
+    let rows = &Rows::of(snapshot.view.connect()?);
     let mut swept = BTreeSet::new();
     for task in tasks {
-        if !rows::progress(&conn, &task.flow)?.viewpoint.is_none()
-            && !turso::sweeping_task(&conn, task)?
+        if !rounds::progress(rows, &task.flow)?.viewpoint.is_none()
+            && rows
+                .get("sweeping_tasks", &texts([&task.flow, &task.viewpoint]))?
+                .is_none()
         {
             swept.insert(task.flow.clone());
         }
@@ -176,43 +175,38 @@ pub async fn prepare(
     (revision, viewpoint): (&Uuid, &Viewpoint),
     recheck: String,
 ) -> Result<Ready> {
-    let conn = snapshot.view.connect()?;
-    if rows::unsettled(&conn, flow, viewpoint)? {
+    let rows = &Rows::of(snapshot.view.connect()?);
+    if rounds::unsettled(rows, flow, viewpoint)? {
         return Ok(Ready::Waiting);
     }
-    let location = turso::location(&conn, flow, viewpoint)?;
+    let location = commits::location(rows, flow, viewpoint)?;
     let location =
         location.with_context(|| format!("no marker {} of Flow {flow:?}", viewpoint.decimal()))?;
-    if !flow_orders::archived(&turso::Rows::of(conn.clone()), flow, &location.covers)? {
+    if !flow_orders::archived(rows, flow, &location.covers)? {
         return Ok(Ready::Unarchived);
     }
     if !epilogue::matches_marker(bucket, flow, revision, viewpoint, &location).await? {
         backup::replicate_marker(bucket, (flow, revision), viewpoint, &location).await?;
     }
-    Ok(Ready::Begin(begin(&conn, flow, viewpoint, recheck)?))
+    Ok(Ready::Begin(begin(rows, flow, viewpoint, recheck)?))
 }
 /// The step that begins a round, all of whose events have BulkOrders.
 pub(crate) fn begin(
-    conn: &Arc<Connection>,
+    rows: &impl Read,
     flow: &str,
     viewpoint: &Viewpoint,
     recheck: String,
 ) -> Result<Step> {
-    let last = rows::progress(conn, flow)?.viewpoint;
-    let covers = rows::covers(conn, flow, viewpoint)?;
-    let floor = match covers > rows::covers(conn, flow, &last)? {
-        true => flow_orders::strength_at(&turso::Rows::of(conn.clone()), flow, &covers)?,
-        false => turso::floor(conn, flow)?.unwrap_or_default(),
+    let last = rounds::progress(rows, flow)?.viewpoint;
+    let covers = rounds::covers(rows, flow, viewpoint)?;
+    let floor = match covers > rounds::covers(rows, flow, &last)? {
+        true => flow_orders::strength_at(rows, flow, &covers)?,
+        false => erasure::floor(rows, flow)?.unwrap_or_default(),
     };
-    let kept = rows::locked(conn, flow, (&last, viewpoint))?.into_iter();
+    let kept = rounds::locked(rows, flow, (&last, viewpoint))?.into_iter();
     let kept = kept.map(|(viewpoint, span)| {
-        let (_, left) = rows::covered(conn, flow, &viewpoint)?;
-        let events = flow_orders::band(
-            &turso::Rows::of(conn.clone()),
-            flow,
-            &span.after,
-            &span.through,
-        )?;
+        let (_, left) = rounds::covered(rows, flow, &viewpoint)?;
+        let events = flow_orders::band(rows, flow, &span.after, &span.through)?;
         let band = [left, events].into_iter().flatten().reduce(Leases::with);
         Ok(Kept {
             viewpoint,
@@ -249,7 +243,7 @@ pub fn left(
     erasure: &Erasure,
     markers: usize,
 ) -> Result<(Vec<Viewpoint>, bool)> {
-    let rows = turso::Rows::of(snapshot.view.connect()?);
+    let rows = Rows::of(snapshot.view.connect()?);
     let markers = erasure::markers(&rows, flow, erasure, markers)?;
     Ok((markers, !erasure::releasable(&rows, flow, 1)?.is_empty()))
 }
@@ -287,7 +281,7 @@ pub async fn delete_late(
     snapshot: impl Fn() -> Result<Snapshot>,
     (flow, revision): (&str, &Uuid),
 ) -> Result<usize> {
-    let compacted = flow_orders::compacted(&turso::Rows::of(snapshot()?.view.connect()?), flow)?;
+    let compacted = flow_orders::compacted(&Rows::of(snapshot()?.view.connect()?), flow)?;
     let span = Span {
         after: BigUint::ZERO,
         through: compacted.milestone,
@@ -306,10 +300,10 @@ fn unwanted(
     flow: &str,
 ) -> impl Fn(&mut BTreeMap<String, Order>) -> Result<()> {
     move |found| {
-        let conn = snapshot()?.view.connect()?;
+        let rows = &Rows::of(snapshot()?.view.connect()?);
         let mut wanted = vec![];
         for (key, order) in found.iter() {
-            if !flow_orders::has_erased(&turso::Rows::of(conn.clone()), flow, order)? {
+            if !flow_orders::has_erased(rows, flow, order)? {
                 wanted.push(key.clone());
             }
         }

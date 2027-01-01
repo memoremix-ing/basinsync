@@ -580,13 +580,13 @@
   },
   {
     "name": "compaction: BulkOrders without an erased event go",
-    "edits": [["src/compaction.rs", "if !flow_orders::has_erased(&turso::Rows::of(conn.clone()), flow, order)? {", "if !flow_orders::has_erased(&turso::Rows::of(conn.clone()), flow, order)? && false {"]],
+    "edits": [["src/compaction.rs", "if !flow_orders::has_erased(rows, flow, order)? {", "if !flow_orders::has_erased(rows, flow, order)? && false {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_keeps_what_it_needs_until_its_first_marker"],
     "replay": "turso::compaction::mbt::rounds::"
   },
   {
     "name": "compaction: a quiet Flow is looked at again at once",
-    "edits": [["src/compaction.rs", "rows::recheck(&conn, flow)?.filter(|due| *due <= now)", "rows::recheck(&conn, flow)?.filter(|due| *due <= now || true)"]],
+    "edits": [["src/compaction.rs", "rounds::recheck(rows, flow)?.filter(|due| *due <= now)", "rounds::recheck(rows, flow)?.filter(|due| *due <= now || true)"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_compaction::tests::a_quiet_flow_is_looked_at_again"]
   },
   {
@@ -1322,7 +1322,7 @@
   },
   {
     "name": "compaction: a round begins before sweeps and marks are over",
-    "edits": [["src/turso/compaction.rs", "                && !unsettled(conn, flow, viewpoint)?\n", ""]],
+    "edits": [["src/rounds.rs", "                && !unsettled(rows, flow, viewpoint)?\n", ""]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::rounds::"
   },
@@ -1351,25 +1351,25 @@
   },
   {
     "name": "compaction: a round does not raise its Flow's strength",
-    "edits": [["src/turso/compaction.rs", "floor=max(floor,excluded.floor)", "floor=floor"]],
+    "edits": [["src/rounds.rs", "let last = round.bytes(\"floor\")?.unwrap_or_default();", "let last = round.bytes(\"floor\")?.unwrap_or(floor);"], ["src/rounds.rs", "floor.max(last).to_vec()", "last.to_vec()"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::every_round_ends_leases"],
     "replay": "turso::compaction::mbt::leases::"
   },
   {
     "name": "compaction: a repeated request is recorded again",
-    "edits": [["src/turso/compaction.rs", "*wanted != progress.requested\n", "*wanted != progress.requested || *viewpoint == progress.requested\n"]],
+    "edits": [["src/rounds.rs", "*wanted != progress.requested\n", "*wanted != progress.requested || *viewpoint == progress.requested\n"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::rounds::"
   },
   {
     "name": "compaction: a request that is taken back stays due",
-    "edits": [["src/turso/compaction.rs", "                false => settle(conn, flow, recheck),", "                false => Ok(drop(recheck)),"]],
+    "edits": [["src/rounds.rs", "                false => settle(draft, flow, recheck),", "                false => Ok(drop(recheck)),"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::rounds::"
   },
   {
     "name": "compaction: a finished round puts off a later request",
-    "edits": [["src/turso/compaction.rs", "match round(conn, flow)? {\n                // The", "match round(conn, flow)?.filter(Viewpoint::is_none) {\n                // The"]],
+    "edits": [["src/rounds.rs", "match round(draft, flow)? {\n                // The", "match round(draft, flow)?.filter(Viewpoint::is_none) {\n                // The"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_later_request_follows_a_round"],
     "replay": "turso::compaction::mbt::rounds::"
   },
@@ -1449,13 +1449,13 @@
   },
   {
     "name": "compaction: a round does not learn how strong its Flow was",
-    "edits": [["src/compaction.rs", "true => flow_orders::strength_at(&turso::Rows::of(conn.clone()), flow, &covers)?,", "true => vec![],"]],
+    "edits": [["src/compaction.rs", "true => flow_orders::strength_at(rows, flow, &covers)?,", "true => vec![],"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::leases::"
   },
   {
     "name": "branching: a round keeps nothing for a lock",
-    "edits": [["src/turso/compaction.rs", "found.push((base, span));", "found.extend(None::<(Viewpoint, Span)>);\n        drop(base);"]],
+    "edits": [["src/rounds.rs", "found.push((base, span));", "found.extend(None::<(Viewpoint, Span)>);\n        drop(base);"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::branches::"
   },
@@ -1473,13 +1473,13 @@
   },
   {
     "name": "branching: a branch is made where its source is compacted",
-    "edits": [["src/turso/branching.rs", "return Ok(kept.map(|(viewpoint, _)| viewpoint));", "return Ok(kept.map(|(viewpoint, _)| viewpoint).or(Some(found)));"]],
+    "edits": [["src/branching.rs", "return Ok(kept.map(|(viewpoint, _)| viewpoint));", "return Ok(kept.map(|(viewpoint, _)| viewpoint).or(Some(found)));"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::branches::"
   },
   {
     "name": "branching: the base is the marker before",
-    "edits": [["src/turso/branching.rs", "if covers(&middle)? <= *through {", "if covers(&middle)? < *through {"]],
+    "edits": [["src/branching.rs", "if covers(&middle)? <= *through {", "if covers(&middle)? < *through {"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::branches::"
   },
@@ -1505,13 +1505,13 @@
   },
   {
     "name": "branching: a branch begins after its source's last event",
-    "edits": [["src/turso/branching.rs", "if milestone > last {", "if milestone > last && false {"]],
+    "edits": [["src/branching.rs", "if milestone > last {", "if milestone > last && false {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"],
     "replay": "turso::compaction::mbt::branches::"
   },
   {
     "name": "branching: a refusal does not say what is the latest",
-    "edits": [["src/turso/branching.rs", "Refusal::TooHigh(last)", "Refusal::TooHigh(last * 0u8)"]],
+    "edits": [["src/branching.rs", "Refusal::TooHigh(last)", "Refusal::TooHigh(last * 0u8)"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_begins_only_where_its_source_can_be_read"]
   },
   {
@@ -1537,7 +1537,7 @@
   },
   {
     "name": "branching: a page of locks begins with the last of the one before",
-    "edits": [["src/turso/branching.rs", "\"milestone=?2 AND holder>?3\"", "\"milestone=?2 AND holder>=?3\""]],
+    "edits": [["src/branching.rs", "&locks.after(after), limit + 1", "&locks.from(after), limit + 1"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::locks_and_peers_are_listed_in_pages"]
   },
   {
@@ -1775,7 +1775,7 @@
   },
   {
     "name": "branching: a branch starts no stronger than its source",
-    "edits": [["src/turso/branching.rs", "above(&known.max).max(strength)", "strength.max(known.max)"]],
+    "edits": [["src/branching.rs", "above(&known.max).max(strength)", "strength.max(known.max)"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_kept_marker_has_the_leases_that_it_relies_on"]
   },
   {
@@ -2206,6 +2206,26 @@
   {
     "name": "branching: what another branch has a lock on goes too",
     "edits": [["src/erasure.rs", "    if branching::locked(draft, flow, (&span.after, &span.through))?.is_some() {\n", "    if branching::locked(draft, flow, (&span.after, &span.through))?.is_some() && false {\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_range_is_kept_for_each_of_its_branches"]
+  },
+  {
+    "name": "compaction: what is due later is due now",
+    "edits": [["src/rounds.rs", "if task.text(\"prioritized\")? > now {", "if task.text(\"prioritized\")? > now && false {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::every_round_ends_leases"]
+  },
+  {
+    "name": "compaction: a round that another follows is never over",
+    "edits": [["src/rounds.rs", "                Some(_) => finish(draft, flow),", "                Some(_) => Ok(()),"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_later_request_follows_a_round"]
+  },
+  {
+    "name": "branching: a branch gets no lock",
+    "edits": [["src/branching.rs", "    lock.set(\"created\", at)?;\n    draft.put(lock)\n", "    lock.set(\"created\", at)\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_range_is_kept_for_each_of_its_branches"]
+  },
+  {
+    "name": "branching: a peer may lack its first marker",
+    "edits": [["src/branching.rs", "(rounds::progress(rows, id)?.viewpoint <= first || rounds::keeps(rows, id, &first)?)", "(rounds::progress(rows, id)?.viewpoint >= first || rounds::keeps(rows, id, &first)? || true)"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_range_is_kept_for_each_of_its_branches"]
   },
   {

@@ -1,13 +1,14 @@
 use crate::{
     auth::{self, Change, Directory},
     batch::{Before, Draft},
-    branching, event,
+    branching, commits, event,
     feeds::{self, Index, Recent, Touched},
     follower::{Author, Lost, Site, author},
     lexidecimal::{self, Viewpoint},
+    rounds,
     rows::{self, Summary},
     spool::Spool,
-    turso::writer::Writer,
+    turso::{Rows, writer::Writer},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::{BigInt, BigUint};
@@ -85,35 +86,22 @@ impl State {
         }
         Ok(self.database.as_ref())
     }
-    fn connection(&self) -> Result<Option<&Arc<turso_core::Connection>>> {
-        Ok(self.settled()?.map(|database| database.connection()))
-    }
     /// Where a Flow's own events end, or `None` if there is no such Flow.
     pub fn flow(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
-        self.connection()?.map_or(Ok(None), |conn| {
-            crate::deltaflow::Row::load(&crate::turso::Rows::of(conn.clone()), flow)
-        })
+        self.rows(|rows| crate::deltaflow::Row::load(rows, flow))
     }
     /// The index of Flows' BulkOrders.
     pub fn bulk_orders(&self) -> Result<Vec<crate::flow_orders::Planned>> {
-        self.connection()?.map_or(Ok(vec![]), |conn| {
-            crate::flow_orders::all(&crate::turso::Rows::of(conn.clone()))
-        })
+        self.rows(crate::flow_orders::all)
     }
 
     pub fn compaction(&self, flow: &str) -> Result<crate::compaction::Progress> {
-        self.connection()?.map_or_else(
-            || Ok(Default::default()),
-            |conn| crate::turso::compaction::progress(conn, flow),
-        )
+        self.rows(|rows| rounds::progress(rows, flow))
     }
 
     /// Whether a Flow's marker is kept for a branch, though the Flow is compacted past it.
     pub fn keeps(&self, flow: &str, marker: &Viewpoint) -> Result<bool> {
-        let conn = self.connection()?;
-        conn.map_or(Ok(false), |conn| {
-            crate::turso::compaction::keeps(conn, flow, marker)
-        })
+        self.rows(|rows| rounds::keeps(rows, flow, marker))
     }
 
     /// How far the Basin itself has been compacted.
@@ -123,15 +111,13 @@ impl State {
             |database| crate::kernel::compaction::progress(&database.rows()),
         )
     }
-    fn rows<T: Default>(
-        &self,
-        read: impl FnOnce(&Arc<turso_core::Connection>) -> Result<T>,
-    ) -> Result<T> {
-        self.connection()?.map_or_else(|| Ok(T::default()), read)
+    fn rows<T: Default>(&self, read: impl FnOnce(&Rows) -> Result<T>) -> Result<T> {
+        let database = self.settled()?;
+        database.map_or_else(|| Ok(T::default()), |database| read(&database.rows()))
     }
     /// Where a Flow came from, if it is a branch.
     pub fn origin(&self, flow: &str) -> Result<Option<branching::Origin>> {
-        self.rows(|conn| crate::turso::branching::origin(conn, flow))
+        self.rows(|rows| branching::origin(rows, flow))
     }
     /// The locks on a Flow, lowest first.
     pub fn flow_locks(
@@ -140,7 +126,7 @@ impl State {
         after: Option<&str>,
         limit: usize,
     ) -> Result<branching::Page<branching::Lock>> {
-        self.rows(|conn| crate::turso::branching::locks(conn, target, after, limit))
+        self.rows(|rows| branching::locks(rows, target, after, limit))
     }
     /// Branches from the same point as a Flow whose first marker can be used again.
     pub fn peers(
@@ -150,7 +136,7 @@ impl State {
         limit: usize,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<branching::Page<String>> {
-        self.rows(|conn| crate::turso::branching::peers(conn, flow, after, limit, wanted))
+        self.rows(|rows| branching::peers(rows, flow, after, limit, wanted))
     }
 
     pub fn latest(&self, flow: &str) -> Result<Option<Viewpoint>> {
@@ -242,7 +228,7 @@ impl Snapshot {
         &self.prefix
     }
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
-        crate::turso::flow_revision(&self.view.connect()?, flow)
+        commits::revision(&Rows::of(self.view.connect()?), flow)
     }
     /// Count every row anew. Fails as `Damaged` unless they are those that events made.
     pub(crate) fn recount(&self) -> Result<()> {
@@ -354,7 +340,7 @@ impl Stager {
     #[cfg(test)]
     pub(crate) fn change(
         &mut self,
-        rule: impl FnOnce(&mut crate::store::Draft<crate::turso::Rows>) -> Result<()>,
+        rule: impl FnOnce(&mut crate::store::Draft<Rows>) -> Result<()>,
     ) -> Result<Prepared> {
         self.transaction(|this| {
             let state = &mut this.state;
@@ -511,15 +497,14 @@ impl Stager {
         &mut self,
         command: &crate::compaction::Command,
     ) -> Result<Option<Prepared>> {
-        use crate::turso::compaction as rows;
         self.transaction(|this| {
             this.state.open()?;
             let database = this.state.database.as_mut().unwrap();
-            if !rows::applies(database.connection(), command)? {
+            if !rounds::applies(&database.rows(), command)? {
                 return Ok(None);
             }
             let milestone = &this.state.milestone;
-            let changes = database.transaction(milestone, |conn| rows::apply(conn, command))?;
+            let changes = database.decide(milestone, |draft| rounds::decide(draft, command))?;
             this.seal(changes).map(Some)
         })
     }
@@ -528,17 +513,16 @@ impl Stager {
         &mut self,
         command: &branching::Command,
     ) -> Result<std::result::Result<(Prepared, branching::Made), branching::Refusal>> {
-        use crate::turso::branching as rows;
         self.transaction(|this| {
             this.state.open()?;
             let recent = this.state.recent.index();
             let database = this.state.database.as_mut().unwrap();
-            let made = match rows::decide(database.connection(), &recent, command)? {
+            let made = match branching::decide(&database.rows(), &recent, command)? {
                 Ok(made) => made,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            let changes = database.transaction(&this.state.milestone, |conn| {
-                rows::insert(conn, &command.destination, &made, &command.at)
+            let changes = database.decide(&this.state.milestone, |draft| {
+                branching::make(draft, &command.destination, &made, &command.at)
             })?;
             let prepared = this.seal(changes)?;
             Ok(Ok((prepared, made)))
@@ -1030,14 +1014,7 @@ impl Before for State {
     }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
         let recent = self.recent.index();
-        self.rows(|conn| {
-            crate::flow_orders::strength_since(
-                &crate::turso::Rows::of(conn.clone()),
-                &recent,
-                flow,
-                event,
-            )
-        })
+        self.rows(|rows| crate::flow_orders::strength_since(rows, &recent, flow, event))
     }
 }
 impl Before for Stager {

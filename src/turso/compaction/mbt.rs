@@ -104,11 +104,11 @@ impl World {
     }
 
     fn task(&self, flow: &str, r: &Range) -> Result<Erasure> {
-        let rows = Rows::of(self.db().connection().clone());
+        let rows = self.db().rows();
         erasure::beginning(&rows, flow, &at(r.first))?.context("no such task")
     }
     fn tasks(&self, flow: &str) -> Result<BTreeSet<Range>> {
-        let tasks = erasure::erasures(&Rows::of(self.db().connection().clone()), flow)?.into_iter();
+        let tasks = erasure::erasures(&self.db().rows(), flow)?.into_iter();
         let tasks = tasks.map(|task| Range::of(&task.viewpoint, &task.until, &task.span));
         tasks.collect()
     }

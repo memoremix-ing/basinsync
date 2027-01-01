@@ -128,7 +128,7 @@ impl World {
         Ok(true)
     }
     pub(super) fn revision(&self, flow: &str) -> Result<uuid::Uuid> {
-        flow_revision(self.db().connection(), flow)?.context("no such Flow")
+        self.db().flow_revision(flow)?.context("no such Flow")
     }
     /// The same, without BulkOrders.
     pub(super) fn append(&mut self, flow: &str, deltas: Vec<Append>) -> Result<bool> {

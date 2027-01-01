@@ -350,7 +350,10 @@ impl HeapDriver {
         };
         let left = crate::erasure::markers(&Rows::of(conn.clone()), FLOW, &all, 1)?;
         let kept = left.first().map_or(Ok(1), |kept| kept.decimal().parse())?;
-        Ok((super::compaction::progress(conn, FLOW)?, kept))
+        Ok((
+            crate::rounds::progress(&Rows::of(conn.clone()), FLOW)?,
+            kept,
+        ))
     }
     fn compact(&mut self, vp: i64) -> Result {
         let viewpoint = Viewpoint::parse(&vp.to_string())?;

@@ -52,8 +52,8 @@ impl Rounds {
             locks: Locks::default(),
         })
     }
-    fn conn(&self) -> &Arc<Connection> {
-        self.world.db().connection()
+    fn rows(&self) -> Rows {
+        self.world.db().rows()
     }
     fn store(&self) -> &Store {
         self.world.store.as_ref().unwrap()
@@ -161,7 +161,7 @@ impl Rounds {
     fn prepare(&self) -> Result<compaction::Ready> {
         let store = self.store();
         let snapshot = self.world.snapshot.as_ref().unwrap();
-        let asked = round(self.conn(), FLOW)?.context("no round is asked for")?;
+        let asked = round(&self.rows(), FLOW)?.context("no round is asked for")?;
         let revision = (&self.revision, &asked);
         let ready = compaction::prepare(&store.bucket, snapshot, FLOW, revision, LATER.into());
         store.runtime.block_on(ready)
@@ -173,8 +173,8 @@ impl Rounds {
         }
     }
     fn refuse_begin(&mut self) -> Done {
-        let asked = round(self.conn(), FLOW)?.context("no round is asked for")?;
-        let unsettled = unsettled(self.conn(), FLOW, &asked)?;
+        let asked = round(&self.rows(), FLOW)?.context("no round is asked for")?;
+        let unsettled = unsettled(&self.rows(), FLOW, &asked)?;
         match self.prepare()? {
             compaction::Ready::Begin(_) => refused(true),
             compaction::Ready::Waiting => {
@@ -215,17 +215,12 @@ impl Rounds {
     }
     fn look(&mut self) -> Done {
         self.delete(None)?;
-        let prioritized = recheck(self.conn(), FLOW)?.context("nothing to look for")?;
+        let prioritized = recheck(&self.rows(), FLOW)?.context("nothing to look for")?;
         self.world.must(FLOW, Step::Forget { prioritized })
     }
     fn first(&self, r: &Range, wanted: impl Fn(i64) -> bool) -> Result<Viewpoint> {
         let task = self.world.task(FLOW, r)?;
-        for viewpoint in erasure::markers(
-            &Rows::of(self.conn().clone()),
-            FLOW,
-            &task,
-            usize::from(u8::MAX),
-        )? {
+        for viewpoint in erasure::markers(&self.rows(), FLOW, &task, usize::from(u8::MAX))? {
             if wanted(small(&viewpoint)?) {
                 return Ok(viewpoint);
             }
@@ -326,7 +321,7 @@ impl Driver for Rounds {
             serverRequest(vp: i64) => self.world.ask(FLOW, vp)?,
             serverTakeBack(vp: i64) => self.world.ask(FLOW, vp)?,
             refuseRequest => {
-                let (viewpoint, recheck) = (progress(self.conn(), FLOW)?.requested, LATER.into());
+                let (viewpoint, recheck) = (progress(&self.rows(), FLOW)?.requested, LATER.into());
                 refused(self.world.take(FLOW, 1, Step::Ask { viewpoint, recheck })?)?;
             },
             lock(m: i64) => ensure!(self.locks.lock(&mut self.world, m)?, "no branch"),
@@ -370,7 +365,7 @@ impl Driver for Rounds {
 
 impl SpecState<Rounds> for Compacted {
     fn from_driver(driver: &Rounds) -> Result<Self> {
-        let (world, conn) = (&driver.world, driver.conn());
+        let (world, now) = (&driver.world, &driver.rows());
         let mut rows = BTreeSet::new();
         for (vp, covers) in (1..).zip(&driver.covers) {
             if let Some(place) = world.db().location(FLOW, &at(vp))? {
@@ -383,7 +378,7 @@ impl SpecState<Rounds> for Compacted {
             }
         }
         let (mut orders, mut stored) = (BTreeSet::new(), BTreeSet::new());
-        for planned in flow_orders::all(&Rows::of(conn.clone()))? {
+        for planned in flow_orders::all(now)? {
             let order = planned.manifest.order();
             let (lo, hi) = (int(&order.lowest)?, int(&order.highest)? - 1);
             orders.insert(Order { lo, hi });
@@ -391,18 +386,17 @@ impl SpecState<Rounds> for Compacted {
                 stored.insert(Order { lo, hi });
             }
         }
-        let tail =
-            crate::deltaflow::Row::load(&Rows::of(conn.clone()), FLOW)?.context("no Flow")?;
-        let marking = "SELECT viewpoint FROM marking_tasks WHERE flow=?1";
-        let marking = strings(conn, marking, &[FLOW])?.into_iter();
+        let tail = crate::deltaflow::Row::load(now, FLOW)?.context("no Flow")?;
+        let marking = Scan::of("marking_tasks", "flow viewpoint")?.with(texts([FLOW]));
+        let marking = now.first(&marking, usize::MAX)?;
         let [markers, tombstones, signs] = driver.epilogue()?;
-        let progress = progress(conn, FLOW)?;
+        let progress = progress(now, FLOW)?;
         Ok(Self {
             events: int(&tail.at.milestone)?,
             orders,
             stored,
             objects: driver.objects().into_keys().collect(),
-            compacted: int(&flow_orders::compacted(&Rows::of(conn.clone()), FLOW)?.milestone)?,
+            compacted: int(&flow_orders::compacted(now, FLOW)?.milestone)?,
             covers: driver.covers.clone(),
             threshold: small(&progress.requested)?,
             target: small(&progress.viewpoint)?,
@@ -412,12 +406,14 @@ impl SpecState<Rounds> for Compacted {
                 .map(|(range, _)| range)
                 .collect(),
             tasks: world.tasks(FLOW)?,
-            looks: recheck(conn, FLOW)?.is_some(),
+            looks: recheck(now, FLOW)?.is_some(),
             rows,
             markers,
             tombstones,
             signs,
-            marking: marking.map(|vp| Ok(vp.parse()?)).collect::<Result<_>>()?,
+            marking: (marking.iter())
+                .map(|task| Ok(task.text("viewpoint")?.parse()?))
+                .collect::<Result<_>>()?,
             locks: world.locks(FLOW)?,
         })
     }

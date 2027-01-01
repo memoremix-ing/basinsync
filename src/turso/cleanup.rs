@@ -1,10 +1,15 @@
 use super::*;
-use crate::cleanup::Task;
+#[cfg(test)]
+use crate::{cleanup::Task, store::Read};
+#[cfg(test)]
+use std::num::NonZeroUsize;
 
+#[cfg(test)]
 pub(super) fn execute(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Result<()> {
     let values = values.iter().map(|value| (*value).to_owned());
     execute_values(conn, sql, values.map(Value::build_text))
 }
+#[cfg(test)]
 pub(super) fn execute_values(
     conn: &Arc<Connection>,
     sql: &str,
@@ -17,6 +22,7 @@ pub(super) fn execute_values(
     q.run_ignore_rows()?;
     Ok(())
 }
+#[cfg(test)]
 pub(super) fn strings(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Result<Vec<String>> {
     let mut q = conn.prepare(sql)?;
     for (i, value) in values.iter().enumerate() {
@@ -33,8 +39,10 @@ pub(super) fn strings(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Res
     Ok(out)
 }
 impl State {
-    pub fn sweeping_task(&self, task: &Task) -> Result<bool> {
-        sweeping_task(&self.native.conn, task)
+    #[cfg(test)]
+    pub(crate) fn sweeping_task(&self, task: &Task) -> Result<bool> {
+        let key = crate::store::texts([&task.flow, &task.viewpoint]);
+        Ok(self.rows.get("sweeping_tasks", &key)?.is_some())
     }
     #[cfg(test)]
     fn edges(&self) -> Result<std::collections::BTreeSet<(String, String)>> {

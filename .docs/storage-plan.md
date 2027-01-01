@@ -10,6 +10,7 @@
 [flexbuffers]: <../docs/glossary/flexbuffers.md>
 [flow]: <../docs/glossary/flow.md>
 [flow-branching]: <../docs/glossary/flow-branching.md>
+[flow-compaction]: <../docs/glossary/flow-compaction.md>
 [grant]: <../docs/glossary/grant.md>
 [heap-protocol]: <../docs/heap-protocol.md>
 [heap-reservation]: <../docs/glossary/heap-reservation.md>
@@ -255,7 +256,7 @@ Each is a PR, with every check of the *development notes*[~][development].
 | 1, done | Write `ingestrows` beside the pages, with the schema apart | In every test, each event replayed from its rows gives what its pages give, in all tables. The spike never saw two: `kernel_compactions` and the kernel's `bulk_orders`. Random changes of schema among edits of rows replay, undo, and add up |
 | 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
 | 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
-| 4 | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
+| 4, done | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
 | 5 | redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 Of the fourth, these rules are done:
@@ -269,10 +270,11 @@ Of the fourth, these rules are done:
 | What a backup of the Basin needs, which *BulkOrders*[~][bulk-order] it has, and which steps of its *compaction*[~][kernel-compaction] are due | `src/kernel.rs`, `src/kernel/orders.rs`, and `src/kernel/compaction.rs`. No SQL of `kernel.turso` is left | `kernel_server.qnt` |
 | Which *reservations*[~][heap-reservation] are accepted, what a commit retains, queues, and ends, and when a *branch*[~][flow-branching] lets go of its source | `src/reservation.rs`, `src/commits.rs`, and `src/branching.rs` | `heap_server.qnt`, `leases_server.qnt`, `branching_server.qnt` |
 | Which BulkOrders a *Flow*[~][flow] has, and what a compaction cuts out of them | `src/flow_orders/index.rs` | `compaction_server.qnt` |
+| When a round of a Flow's *compaction*[~][flow-compaction] may begin and is over, what it keeps, and where a branch may be made | `src/rounds.rs` and `src/branching.rs`. No SQL decides what an event changes | `compaction_server.qnt`, `branching_server.qnt`, `leases_server.qnt` |
 
 Each goes in two steps. First SQL still decides, and an event fails if the rule differs, while every suite runs. Then the SQL goes, so that
 planted bugs are caught by the tests and the replays alone. For the first rule the two were compared 15,166 times, 4,429 of them with something to decide, and
-for the second 78,055 and 37,454 times, for the third 15,912 and 4,758 times, for the fourth 41,990 and 8,546 times, for the fifth 163,958 and 98,342 times, for the sixth 499,666 and 346,329 times, and for the seventh 328,845 and 157,528 times. They never differed.
+for the second 78,055 and 37,454 times, for the third 15,912 and 4,758 times, for the fourth 41,990 and 8,546 times, for the fifth 163,958 and 98,342 times, for the sixth 499,666 and 346,329 times, for the seventh 328,845 and 157,528 times, and for the eighth 272,209 and 183,110 times. They never differed.
 
 The third comes before the port because it guards it: the port rewrites the rules that delete data, and the *specs of
 those*[~][diy/0zgf/261230-test-suite-audit] weren't tied to the server before.
