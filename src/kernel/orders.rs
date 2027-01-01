@@ -8,7 +8,6 @@ use crate::{
     lexidecimal,
     spool::Spool,
 };
-use std::sync::Arc;
 
 pub(super) const SCHEMA: &str = "CREATE TABLE bulk_orders (lowest TEXT PRIMARY KEY NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '');";
 
@@ -24,6 +23,31 @@ pub struct Planned {
     pub etag: String,
 }
 impl Planned {
+    fn read(record: &Record) -> Result<Self> {
+        Ok(Self {
+            order: Order {
+                lowest: milestone(record.text("lowest")?)?,
+                highest: milestone(record.text("highest")?)?,
+            },
+            coordinate: record.text("coordinate")?.parse()?,
+            length: record.int("bulkmanifest_start")?.try_into()?,
+            run: Run {
+                before: checksum::parse(record.text("base_crc32c")?)?,
+                after: checksum::parse(record.text("crc32c")?)?,
+            },
+            etag: record.text("etag")?.into(),
+        })
+    }
+    fn record(&self) -> Result<Record> {
+        let mut record = Record::new("kernel_bulk_orders", texts([&positive(&self.order.lowest)]))?;
+        record.set("highest", &positive(&self.order.highest))?;
+        record.set("coordinate", &self.coordinate.to_string())?;
+        record.set_int("bulkmanifest_start", self.length.try_into()?)?;
+        record.set("base_crc32c", &checksum::format(self.run.before))?;
+        record.set("crc32c", &checksum::format(self.run.after))?;
+        record.set("etag", &self.etag)?;
+        Ok(record)
+    }
     pub(crate) fn of(sealed: &Sealed) -> Self {
         Self {
             order: sealed.index.order(),
@@ -54,43 +78,44 @@ fn milestone(text: &str) -> Result<BigUint> {
         .to_biguint()
         .context("negative Milestone in a BulkOrder's row")
 }
-fn select(conn: &Arc<Connection>, which: &str) -> Result<Vec<Planned>> {
-    let sql = format!(
-        "SELECT lowest,highest,coordinate,bulkmanifest_start,base_crc32c,crc32c,etag FROM bulk_orders {which}"
-    );
-    turso::Rows::of(conn.clone()).select(&sql, [], |row| {
-        Ok(Planned {
-            order: Order {
-                lowest: milestone(row.get(0)?)?,
-                highest: milestone(row.get(1)?)?,
-            },
-            coordinate: row.get::<&str>(2)?.parse()?,
-            length: row.get::<i64>(3)?.try_into()?,
-            run: Run {
-                before: checksum::parse(row.get(4)?)?,
-                after: checksum::parse(row.get(5)?)?,
-            },
-            etag: row.get(6)?,
-        })
-    })
+fn in_order() -> Result<Scan> {
+    Scan::of("kernel_bulk_orders", "lowest")
 }
 /// Those that have any event after this one, in order.
-pub(crate) fn after(conn: &Arc<Connection>, event: &BigUint) -> Result<Vec<Planned>> {
-    let next = positive(&(event + 1u8));
-    select(conn, &format!("WHERE highest>{} ORDER BY lowest", q(&next)))
+pub(crate) fn after(rows: &impl Read, event: &BigUint) -> Result<Vec<Planned>> {
+    let mut found = vec![];
+    // Each ends where the next one starts, or before.
+    rows.pass(&in_order()?.through(vec![]), |order| {
+        let planned = Planned::read(&order)?;
+        let more = planned.order.highest > event + 1u8;
+        if more {
+            found.push(planned);
+        }
+        Ok(more)
+    })?;
+    found.reverse();
+    Ok(found)
 }
 /// Those whose objects are not known to be there.
-pub(crate) fn unfinished(conn: &Arc<Connection>) -> Result<Vec<Planned>> {
-    select(conn, "WHERE etag='' ORDER BY lowest")
+pub(crate) fn unfinished(rows: &impl Read) -> Result<Vec<Planned>> {
+    let mut found = vec![];
+    rows.pass(&in_order()?, |order| {
+        if order.text("etag")?.is_empty() {
+            found.push(Planned::read(&order)?);
+        }
+        Ok(true)
+    })?;
+    Ok(found)
 }
 /// Where the last one ends.
-fn end(conn: &Arc<Connection>) -> Result<End> {
-    let last = select(conn, "ORDER BY lowest DESC LIMIT 1")?;
-    Ok(last.first().map(Planned::end).unwrap_or_default())
+fn end(rows: &impl Read) -> Result<End> {
+    let last = rows.first(&in_order()?.through(vec![]), 1)?;
+    let last = last.first().map(Planned::read).transpose()?;
+    Ok(last.as_ref().map(Planned::end).unwrap_or_default())
 }
 /// Where the next one starts, if this is the latest backup.
-pub(crate) fn start(conn: &Arc<Connection>, latest: Option<&Checkpoint>) -> Result<End> {
-    let last = end(conn)?;
+pub(crate) fn start(rows: &impl Read, latest: Option<&Checkpoint>) -> Result<End> {
+    let last = end(rows)?;
     let backup = latest.filter(|latest| latest.milestone > last.milestone);
     Ok(backup.map_or(last, |backup| End {
         milestone: backup.milestone.clone(),
@@ -100,32 +125,23 @@ pub(crate) fn start(conn: &Arc<Connection>, latest: Option<&Checkpoint>) -> Resu
 }
 
 /// Index one where the last ends, or after what the latest backup covers.
-fn insert(conn: &Arc<Connection>, planned: &Planned) -> Result<()> {
-    let last = end(conn)?;
+fn insert(draft: &mut Draft<impl Read>, planned: &Planned) -> Result<()> {
+    let last = end(draft)?;
     let start = planned.start();
     ensure!(
         start == last
-            || start.milestone > last.milestone && Some(start.milestone) == covered(conn)?,
+            || start.milestone > last.milestone && Some(start.milestone) == covered(draft)?,
         "a BulkOrder of the Basin does not follow the last"
     );
     ensure!(
         planned.order.highest > planned.order.lowest && planned.etag.is_empty(),
         "invalid BulkOrder of the Basin"
     );
-    conn.execute(format!(
-        "INSERT INTO bulk_orders(lowest,highest,coordinate,bulkmanifest_start,base_crc32c,crc32c) VALUES({},{},'{}',{},'{}','{}')",
-        q(&positive(&planned.order.lowest)),
-        q(&positive(&planned.order.highest)),
-        planned.coordinate,
-        planned.length,
-        checksum::format(planned.run.before),
-        checksum::format(planned.run.after),
-    ))?;
-    Ok(())
+    draft.put(planned.record()?)
 }
 /// Apply a change that event `upstream` journals.
-pub(crate) fn apply(
-    conn: &Arc<Connection>,
+pub(crate) fn decide(
+    draft: &mut Draft<impl Read>,
     change: &crate::archive::Change,
     upstream: &BigUint,
 ) -> Result<()> {
@@ -137,38 +153,35 @@ pub(crate) fn apply(
                     planned.order.highest <= *upstream,
                     "a BulkOrder of what is not published"
                 );
-                insert(conn, planned)?;
+                insert(draft, planned)?;
             }
         }
         Change::Complete { basin, .. } => {
             for (lowest, etag) in basin {
                 ensure!(!etag.is_empty(), "a BulkOrder without an ETag");
-                let mut query = conn.prepare(format!(
-                    "UPDATE bulk_orders SET etag={} WHERE lowest={}",
-                    q(etag),
-                    q(&positive(lowest))
-                ))?;
-                query.run_ignore_rows()?;
-                ensure!(query.n_change() == 1, "no BulkOrder to complete");
+                let order = draft.get("kernel_bulk_orders", &texts([&positive(lowest)]))?;
+                let mut order = order.context("no BulkOrder to complete")?;
+                order.set("etag", etag)?;
+                draft.put(order)?;
             }
         }
     }
     Ok(())
 }
 /// Whether a backup may cover `milestone`: all are there, and none goes past it.
-pub(super) fn settled(conn: &Arc<Connection>, milestone: &BigUint) -> Result<()> {
+pub(super) fn settled(rows: &impl Read, milestone: &BigUint) -> Result<()> {
     ensure!(
-        unfinished(conn)?.is_empty() && end(conn)?.milestone <= *milestone,
+        unfinished(rows)?.is_empty() && end(rows)?.milestone <= *milestone,
         "a backup before its BulkOrders"
     );
     Ok(())
 }
 /// Forget those that a round deletes.
-pub(super) fn forget(conn: &Arc<Connection>, through: &BigUint) -> Result<()> {
-    conn.execute(format!(
-        "DELETE FROM bulk_orders WHERE lowest<={}",
-        q(&positive(through))
-    ))?;
+pub(super) fn forget(draft: &mut Draft<impl Read>, through: &BigUint) -> Result<()> {
+    let old = in_order()?.through(texts([&positive(through)]));
+    for order in draft.first(&old, usize::MAX)? {
+        draft.delete(&order)?;
+    }
     Ok(())
 }
 

@@ -148,12 +148,12 @@ pub async fn archive(
     wanted: Wanted,
 ) -> Result<()> {
     let source = Arc::new(Source::of(snapshot)?);
-    let kernel = snapshot.kernel_view.connect()?;
+    let kernel = Arc::new(crate::turso::Rows::of(snapshot.kernel_view.connect()?));
     let (from, index) = (source.clone(), kernel.clone());
     let left = tokio::task::spawn_blocking(move || {
         anyhow::Ok((
             VecDeque::from(flow_orders::unfinished(&from.index)?),
-            VecDeque::from(orders::unfinished(&index)?),
+            VecDeque::from(orders::unfinished(&*index)?),
         ))
     });
     let (mut flows, mut basin) = left.await??;
@@ -178,7 +178,7 @@ pub async fn archive(
     let first = tokio::task::spawn_blocking(move || {
         let mut ready = VecDeque::new();
         if wanted.basin {
-            let start = orders::start(&kernel, latest.as_ref())?;
+            let start = orders::start(&*kernel, latest.as_ref())?;
             let planned = orders::plan(&from.spool, start, &prefix, target)?;
             ready.extend(planned.into_iter().map(Ready::basin));
         }
@@ -276,7 +276,7 @@ impl Upkeep {
         if !self.basin() {
             return Ok(false);
         }
-        let kernel = snapshot.kernel_view.connect()?;
+        let kernel = crate::turso::Rows::of(snapshot.kernel_view.connect()?);
         let end = orders::start(&kernel, None)?;
         let covered = kernel::covered(&kernel)?.unwrap_or_default();
         // A backup may have every event before it without any.

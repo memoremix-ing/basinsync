@@ -1,7 +1,7 @@
 //! Local indexes and disposable memory caching; root messages live in S3.
 use super::*;
 use crate::object_read::Retrying;
-use std::{collections::VecDeque, sync::Arc};
+use std::collections::VecDeque;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Index {
@@ -36,23 +36,8 @@ impl Index {
         );
         Ok(())
     }
-    pub fn from_row(row: &turso_core::Row) -> Result<Self> {
-        let integer = |n| -> Result<BigUint> {
-            crate::lexidecimal::decode(&row.get::<String>(n)?)?
-                .to_biguint()
-                .context("negative kernel index")
-        };
-        let result = Self {
-            viewpoint: Viewpoint::parse(&integer(0)?.to_string())?,
-            upstream: integer(1)?,
-            covered: integer(2)?,
-            sha384: row.get::<String>(3)?,
-        };
-        result.validate()?;
-        Ok(result)
-    }
     /// What a row of `kernel_commits` says.
-    pub fn of(record: &crate::store::Record) -> Result<Self> {
+    pub fn of(record: &Record) -> Result<Self> {
         let integer = |field| {
             let value = crate::lexidecimal::decode(record.text(field)?)?;
             value.to_biguint().context("negative kernel index")
@@ -66,20 +51,16 @@ impl Index {
         result.validate()?;
         Ok(result)
     }
-    pub fn get(conn: &Arc<Connection>, viewpoint: &Viewpoint) -> Result<Option<Self>> {
-        let mut result = None;
-        turso::rows(
-            conn,
-            &format!(
-                "SELECT viewpoint,upstream,covered,sha384 FROM kernel_commits WHERE viewpoint={}",
-                q(&viewpoint.lexidecimal())
-            ),
-            |row| {
-                result = Some(Self::from_row(row)?);
-                Ok(())
-            },
-        )?;
-        Ok(result)
+    pub fn record(&self) -> Result<Record> {
+        let mut record = Record::new("kernel_commits", texts([&self.viewpoint.lexidecimal()]))?;
+        record.set("upstream", &crate::promotion::upstream_key(&self.upstream))?;
+        record.set("covered", &crate::promotion::upstream_key(&self.covered))?;
+        record.set("sha384", &self.sha384)?;
+        Ok(record)
+    }
+    pub fn get(rows: &impl Read, viewpoint: &Viewpoint) -> Result<Option<Self>> {
+        let found = rows.get("kernel_commits", &texts([&viewpoint.lexidecimal()]))?;
+        found.as_ref().map(Self::of).transpose()
     }
     pub fn graph(&self, blob: &[u8]) -> Result<Graph> {
         self.validate()?;

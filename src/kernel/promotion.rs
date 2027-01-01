@@ -1,10 +1,6 @@
 //! Bounded promotion of the shallow Basin backup graphs.
 use super::*;
 use crate::object_read::Retrying;
-use crate::{
-    cleanup::KERNELSPACE,
-    store::{Draft, Read, Record, Scan, texts},
-};
 use std::{collections::BTreeSet, sync::Arc};
 use tracing::Instrument;
 

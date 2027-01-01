@@ -3,10 +3,8 @@
 use super::*;
 use crate::{
     analogue,
-    cleanup::KERNELSPACE,
     compaction::{Span, delete_orders_in},
     epilogue, object_read,
-    store::Record,
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{
@@ -34,27 +32,19 @@ impl Progress {
         self.through != self.finished
     }
 }
-pub(crate) fn progress(conn: &Arc<Connection>) -> Result<Progress> {
-    let mut found = None;
-    turso::rows(
-        conn,
-        "SELECT requested,through,finished,viewpoint,recheck FROM kernel_compactions WHERE id=1",
-        |row| {
-            found = Some(Progress {
-                requested: row.get::<String>(0)?.parse()?,
-                through: row.get::<String>(1)?.parse()?,
-                finished: row.get::<String>(2)?.parse()?,
-                viewpoint: Viewpoint::parse(&row.get::<String>(3)?)?,
-                recheck: row.get(4)?,
-            });
-            Ok(())
-        },
-    )?;
-    found.context("missing kernel compaction")
+pub(crate) fn progress(rows: &impl Read) -> Result<Progress> {
+    let found = only(rows, "kernel_compactions")?;
+    Ok(Progress {
+        requested: found.text("requested")?.parse()?,
+        through: found.text("through")?.parse()?,
+        finished: found.text("finished")?.parse()?,
+        viewpoint: Viewpoint::parse(found.text("viewpoint")?)?,
+        recheck: found.text("recheck")?.into(),
+    })
 }
 /// How far a published state's Basin has been compacted.
 pub fn reached(snapshot: &timeline::Snapshot) -> Result<Progress> {
-    progress(&snapshot.kernel_view.connect()?)
+    progress(&turso::Rows::of(snapshot.kernel_view.connect()?))
 }
 
 /// One change to the Basin's compaction, which has an event of its own.
@@ -83,14 +73,10 @@ pub enum Step {
     Rechecked,
 }
 
-pub(crate) fn apply(conn: &Arc<Connection>, step: &Step, upstream: &BigUint) -> Result<()> {
-    let now = progress(conn)?;
-    let set = |changes: String| -> Result<()> {
-        conn.execute(format!(
-            "UPDATE kernel_compactions SET {changes} WHERE id=1"
-        ))?;
-        Ok(())
-    };
+/// Take a step, or fail if it is not due.
+pub(crate) fn decide(draft: &mut Draft<impl Read>, step: &Step, upstream: &BigUint) -> Result<()> {
+    let now = progress(draft)?;
+    let mut row = only(draft, "kernel_compactions")?;
     match step {
         Step::Ask { milestone } => {
             ensure!(
@@ -98,99 +84,85 @@ pub(crate) fn apply(conn: &Arc<Connection>, step: &Step, upstream: &BigUint) -> 
                 "a request to compact what is not published"
             );
             if *milestone > now.requested {
-                set(format!("requested='{milestone}'"))?;
+                row.set("requested", &milestone.to_string())?;
             }
         }
         Step::Begin { through, viewpoint } => {
-            let backup = roots::Index::get(conn, viewpoint)?.context("no such backup")?;
+            let backup = roots::Index::get(draft, viewpoint)?.context("no such backup")?;
             ensure!(
                 !now.begun()
                     && now.requested > now.through
                     && *through >= now.requested
                     && backup.covered == *through
-                    && !unmarked(conn, viewpoint)?,
+                    && !unmarked(draft, viewpoint)?,
                 "a round that cannot begin"
             );
-            set(format!(
-                "through='{through}',viewpoint='{}'",
-                viewpoint.decimal()
-            ))?;
-            orders::forget(conn, through)?;
+            row.set("through", &through.to_string())?;
+            row.set("viewpoint", &viewpoint.decimal())?;
+            orders::forget(draft, through)?;
         }
         Step::Release { through } => {
             ensure!(
                 now.begun() && *through < now.viewpoint,
                 "a backup that is still needed"
             );
-            for backup in before(conn, &through.next(), usize::MAX)? {
-                conn.execute(format!(
-                    "DELETE FROM kernelspace_edges WHERE retainer={}",
-                    q(&retainer("m", &backup))
-                ))?;
-                conn.execute(format!(
-                    "DELETE FROM kernel_commits WHERE viewpoint={}",
-                    q(&backup.lexidecimal())
-                ))?;
+            for backup in before(draft, &through.next(), usize::MAX)? {
+                KERNELSPACE.let_go(draft, &retainer("m", &backup))?;
+                draft.delete(&Record::new(
+                    "kernel_commits",
+                    texts([&backup.lexidecimal()]),
+                )?)?;
             }
         }
-        Step::Forget { nodes } => {
-            turso::rows::decide(ID, conn, |draft| KERNELSPACE.forget(draft, nodes))?;
-        }
+        Step::Forget { nodes } => KERNELSPACE.forget(draft, nodes)?,
         Step::Finish { recheck } => {
             ensure!(now.begun(), "no round to finish");
-            set(format!("finished=through,recheck={}", q(recheck)))?;
+            row.set("finished", &now.through.to_string())?;
+            row.set("recheck", recheck)?;
         }
-        Step::Rechecked => set("recheck=''".into())?,
+        Step::Rechecked => row.set("recheck", "")?,
     }
-    Ok(())
+    draft.put(row)
 }
 
 /// Whether a marking task is left for this backup or one before it.
-fn unmarked(conn: &Arc<Connection>, viewpoint: &Viewpoint) -> Result<bool> {
-    let mut found = false;
-    turso::rows(
-        conn,
-        &format!(
-            "SELECT 1 FROM marking_tasks WHERE viewpoint<={} LIMIT 1",
-            q(&viewpoint.lexidecimal())
-        ),
-        |_| {
-            found = true;
-            Ok(())
-        },
-    )?;
-    Ok(found)
+fn unmarked(rows: &impl Read, viewpoint: &Viewpoint) -> Result<bool> {
+    let tasks = Scan::of("kernel_marking_tasks", "flow viewpoint")?;
+    let through = texts([&viewpoint.lexidecimal()]);
+    let tasks = tasks.with(texts(["basin"])).through(through);
+    Ok(!rows.first(&tasks, 1)?.is_empty())
 }
 /// The oldest of the backups before this one.
-fn before(conn: &Arc<Connection>, viewpoint: &Viewpoint, limit: usize) -> Result<Vec<Viewpoint>> {
+fn before(rows: &impl Read, viewpoint: &Viewpoint, limit: usize) -> Result<Vec<Viewpoint>> {
+    let oldest = rows.first(&Scan::of("kernel_commits", "viewpoint")?, limit)?;
     let mut found = vec![];
-    turso::rows(
-        conn,
-        &format!(
-            "SELECT viewpoint,upstream,covered,sha384 FROM kernel_commits WHERE viewpoint<{} ORDER BY viewpoint LIMIT {}",
-            q(&viewpoint.lexidecimal()),
-            i64::try_from(limit).unwrap_or(i64::MAX)
-        ),
-        |row| {
-            found.push(roots::Index::from_row(row)?.viewpoint);
-            Ok(())
-        },
-    )?;
+    for root in &oldest {
+        found.push(roots::Index::of(root)?.viewpoint);
+    }
+    found.retain(|backup| backup < viewpoint);
     Ok(found)
 }
 /// Nodes with no edge left, after one in order.
-fn idle(conn: &Arc<Connection>, after: &str, limit: usize) -> Result<Vec<Node>> {
-    let found = KERNELSPACE.idle(&turso::Rows::of(conn.clone()), after, limit)?;
+fn idle(rows: &impl Read, after: &str, limit: usize) -> Result<Vec<Node>> {
+    let found = KERNELSPACE.idle(rows, after, limit)?;
     found.iter().map(Node::of).collect()
 }
 impl Node {
-    fn of(record: &Record) -> Result<Self> {
+    pub(super) fn of(record: &Record) -> Result<Self> {
         Ok(Self {
             id: record.text("id")?.into(),
             revision: record.text("revision")?.into(),
             length: record.int("content_length")?.try_into()?,
             sha384: record.text("sha384")?.into(),
         })
+    }
+    /// The row of a node that isn't known to be uploaded.
+    pub(super) fn record(&self) -> Result<Record> {
+        let mut record = Record::new("kernelspace_nodes", texts([&self.id]))?;
+        record.set_int("content_length", self.length.try_into()?)?;
+        record.set("revision", &self.revision)?;
+        record.set("sha384", &self.sha384)?;
+        Ok(record)
     }
 }
 
@@ -310,9 +282,9 @@ impl Rounds {
         }
     }
     /// The published state's `kernel.turso`.
-    fn state(&self) -> Result<Arc<Connection>> {
+    fn state(&self) -> Result<turso::Rows> {
         let snapshot = self.snapshots.borrow().clone().context("no state yet")?;
-        snapshot.kernel_view.connect()
+        Ok(turso::Rows::of(snapshot.kernel_view.connect()?))
     }
     async fn take(&self, step: Step) -> Result<()> {
         crate::backup::internal(&self.queue, Operation::Compact(step)).await?;
@@ -327,7 +299,7 @@ impl Rounds {
         };
         let now = match &search.read {
             Some((read, progress)) if Arc::ptr_eq(read, &view) => progress.clone(),
-            _ => progress(&view.connect()?)?,
+            _ => progress(&turso::Rows::of(view.connect()?))?,
         };
         search.read = Some((view, now.clone()));
         if now.begun() {
@@ -492,21 +464,26 @@ mod tests {
     #[test]
     fn steps_keep_what_a_later_start_needs() -> Result<()> {
         let state = turso::State::genesis_schema(ID, &schema())?.writable()?;
-        let conn = state.connection();
+        let (conn, rows) = (state.connection(), state.rows());
+        let at = crate::cleanup::now()?;
         let mut graphs = vec![];
         for (n, covered) in [3, 6, 9, 12].into_iter().enumerate() {
             let graph = graph(covered);
-            let viewpoint = next(conn)?;
-            reserve(conn, &graph, &viewpoint)?;
+            let viewpoint = next(&rows)?;
+            turso::rows::decide(ID, conn, |draft| reserve(draft, &graph, &viewpoint, &at))?;
             let nodes = graph.databases.values();
             let etags = nodes.map(|node| (node.id.clone(), "e".into())).collect();
             let command = Commit::new(viewpoint.decimal(), graph.clone())?;
-            commit(conn, &command, &etags, &(covered + 1).into())?;
+            let upstream = (covered + 1).into();
+            turso::rows::decide(ID, conn, |draft| {
+                commit(draft, &command, &etags, &upstream, &at)
+            })?;
             assert_eq!(viewpoint.decimal(), (n + 1).to_string());
             graphs.push(graph);
         }
         let vp = |n: u32| Viewpoint::parse(&n.to_string()).unwrap();
-        let take = |step: Step| apply(conn, &step, &20u8.into());
+        let take =
+            |step: Step| turso::rows::decide(ID, conn, |draft| decide(draft, &step, &20u8.into()));
         let ask = |milestone: u32| Step::Ask {
             milestone: milestone.into(),
         };
@@ -524,23 +501,22 @@ mod tests {
             Step::Forget { nodes }
         };
         let kept = || -> Result<(usize, usize)> {
-            let mut nodes = 0;
-            turso::rows(conn, "SELECT 1 FROM kernelspace_nodes", |_| {
-                nodes += 1;
-                Ok(())
-            })?;
-            Ok((before(conn, &vp(9), usize::MAX)?.len(), nodes))
+            let nodes = Scan::of("kernelspace_nodes", "id")?;
+            let nodes = rows.first(&nodes, usize::MAX)?.len();
+            Ok((before(&rows, &vp(9), usize::MAX)?.len(), nodes))
         };
 
         assert!(take(begin(1, 3)).is_err(), "nobody asked");
         assert!(take(ask(20)).is_err(), "not published");
         take(ask(5))?;
         take(ask(4))?;
-        assert_eq!(progress(conn)?.requested, 5u8.into());
+        assert_eq!(progress(&rows)?.requested, 5u8.into());
         assert!(take(begin(2, 6)).is_err(), "unmarked");
         let marked = |n: u32| {
-            let last = q(&vp(n).lexidecimal());
-            conn.execute(format!("DELETE FROM marking_tasks WHERE viewpoint={last}"))
+            turso::rows::decide(ID, conn, |draft| {
+                let task = texts(["basin", &vp(n).lexidecimal()]);
+                draft.delete(&Record::new("kernel_marking_tasks", task)?)
+            })
         };
         marked(2)?;
         assert!(take(begin(2, 6)).is_err(), "one before is unmarked");
@@ -556,7 +532,7 @@ mod tests {
         assert_eq!(kept()?, (4, 8));
         for _ in 0..2 {
             take(release(1))?;
-            assert_eq!(idle(conn, "", 9)?.len(), 2);
+            assert_eq!(idle(&rows, "", 9)?.len(), 2);
         }
         for _ in 0..2 {
             take(forget())?;
@@ -574,13 +550,13 @@ mod tests {
             viewpoint: vp(2),
             recheck: "later".into(),
         };
-        assert_eq!(progress(conn)?, done);
+        assert_eq!(progress(&rows)?, done);
         take(ask(7))?;
         take(begin(3, 9))?;
         take(ask(10))?;
         marked(4)?;
         assert!(take(begin(4, 12)).is_err(), "another has begun");
-        assert_eq!(progress(conn)?.finished, 6u8.into());
+        assert_eq!(progress(&rows)?.finished, 6u8.into());
         take(finish())?;
         take(begin(4, 12))
     }

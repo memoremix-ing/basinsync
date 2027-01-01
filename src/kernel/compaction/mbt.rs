@@ -76,9 +76,9 @@ impl Log {
         let found = requests.nth(n - 1).map(|(i, _)| i + 1);
         found.unwrap_or(self.events.len() + n)
     }
-    fn conn(&self) -> Option<&Arc<Connection>> {
+    fn rows(&self) -> Option<turso::Rows> {
         let kernel = self.state.kernel_database.as_ref();
-        kernel.map(|kernel| kernel.connection())
+        kernel.map(|kernel| kernel.rows())
     }
 }
 
@@ -543,9 +543,8 @@ impl Cluster {
         graph.milestone.parse().unwrap()
     }
     fn progress(&self) -> Result<Progress> {
-        self.log
-            .conn()
-            .map_or_else(|| Ok(Progress::default()), progress)
+        let rows = self.log.rows();
+        rows.map_or_else(|| Ok(Progress::default()), |rows| progress(&rows))
     }
     fn server(&mut self, s: &str) -> (&Runtime, &mut Server, &mut Log) {
         (
@@ -811,10 +810,10 @@ impl Cluster {
         Ok(found)
     }
     fn forgot(&self) -> Result<usize> {
-        let Some(conn) = self.log.conn() else {
+        let Some(rows) = self.log.rows() else {
             return Ok(0);
         };
-        let known = before(conn, &at(self.graphs.len() + 1), usize::MAX)?;
+        let known = before(&rows, &at(self.graphs.len() + 1), usize::MAX)?;
         let forgot = self.graphs.len() - known.len();
         let kept = (forgot + 1..).map(at).take(known.len());
         ensure!(
@@ -943,16 +942,12 @@ impl SpecState<Cluster> for Compacted {
         let images =
             cluster.whole(|node| Ok(there(&node.key(Young)?) || there(&node.key(Old)?)))?;
         drop(store);
-        let conn = cluster.log.conn();
-        let marks = cluster.backups(|vp| Ok(!unmarked(conn.context("no state")?, vp)?))?;
+        let rows = cluster.log.rows();
+        let rows = || rows.as_ref().context("no state");
+        let marks = cluster.backups(|vp| Ok(!unmarked(rows()?, vp)?))?;
         let nodes = cluster.whole(|node| {
-            let sql = format!("SELECT 1 FROM kernelspace_nodes WHERE id={}", q(&node.id));
-            let mut found = false;
-            turso::rows(conn.context("no state")?, &sql, |_| {
-                found = true;
-                Ok(())
-            })?;
-            Ok(found)
+            let found = rows()?.get("kernelspace_nodes", &texts([&node.id]))?;
+            Ok(found.is_some())
         })?;
 
         let mut found = Self {

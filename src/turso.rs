@@ -371,6 +371,10 @@ impl State {
     pub(crate) fn connection(&self) -> &Arc<Connection> {
         &self.native.conn
     }
+    /// Its rows, as its connection sees them.
+    pub(crate) fn rows(&self) -> Rows {
+        Rows::of(self.native.conn.clone())
+    }
     /// One that a test can change through its connection.
     #[cfg(test)]
     pub(crate) fn writable(self) -> Result<writer::Writer> {

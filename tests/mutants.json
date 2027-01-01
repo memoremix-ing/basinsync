@@ -1536,7 +1536,7 @@
   },
   {
     "name": "kernel compaction: a round begins before its backup is marked",
-    "edits": [["src/kernel/compaction.rs", "                    && !unmarked(conn, viewpoint)?,\n", ",\n"]],
+    "edits": [["src/kernel/compaction.rs", "                    && !unmarked(draft, viewpoint)?,\n", ",\n"]],
     "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"],
     "replay": "kernel::compaction::mbt::"
   },
@@ -1593,7 +1593,7 @@
   },
   {
     "name": "kernel compaction: a forgotten backup keeps its nodes",
-    "edits": [["src/kernel/compaction.rs", "q(&retainer(\"m\", &backup))", "q(&retainer(\"a\", &backup))"]],
+    "edits": [["src/kernel/compaction.rs", "&retainer(\"m\", &backup)", "&retainer(\"a\", &backup)"]],
     "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"],
     "replay": "kernel::compaction::mbt::"
   },
@@ -2241,5 +2241,46 @@
     "name": "auth: a key's rows leave out when it expires",
     "edits": [["src/auth.rs", "            record.set(\"expires\", expires)?;\n", "            let _ = expires;\n"]],
     "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "backups: one covers no more than the last",
+    "edits": [["src/kernel.rs", "graph.milestone.parse::<BigUint>()? > previous,", "graph.milestone.parse::<BigUint>()? >= previous,"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
+  },
+  {
+    "name": "backups: one names what was not reserved for it",
+    "edits": [["src/kernel.rs", ".filter(|_| staged.is_some())", ".filter(|_| staged.is_some() || true)"], ["src/kernel.rs", "        ensure!(Node::of(&found)? == *node, \"changed kernel reservation\");\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
+  },
+  {
+    "name": "backups: one names what is not uploaded",
+    "edits": [["src/kernel.rs", "            .filter(|s| !s.is_empty())\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
+  },
+  {
+    "name": "backups: what was reserved with one stays",
+    "edits": [["src/kernel.rs", "    KERNELSPACE.let_go(draft, &stage)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"],
+    "replay": "kernel::compaction::mbt::"
+  },
+  {
+    "name": "backups: one goes before its BulkOrders",
+    "edits": [["src/kernel/orders.rs", "unfinished(rows)?.is_empty() && end(rows)?.milestone <= *milestone", "end(rows)?.milestone <= *milestone"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
+  },
+  {
+    "name": "backups: a BulkOrder goes past one",
+    "edits": [["src/kernel/orders.rs", "unfinished(rows)?.is_empty() && end(rows)?.milestone <= *milestone", "unfinished(rows)?.is_empty()"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
+  },
+  {
+    "name": "backups: a BulkOrder does not follow the last",
+    "edits": [["src/kernel/orders.rs", "        start == last\n            || start.milestone > last.milestone", "        start == last\n            || start.milestone > 0u8.into()\n            || start.milestone > last.milestone"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
+  },
+  {
+    "name": "backups: a BulkOrder that ends with an event counts as after it",
+    "edits": [["src/kernel/orders.rs", "planned.order.highest > event + 1u8", "planned.order.highest >= event + 1u8"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
   }
 ]

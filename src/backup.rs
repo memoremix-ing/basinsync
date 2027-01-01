@@ -184,7 +184,7 @@ impl Cadence {
             return Ok(true);
         }
         // It could fetch these BulkOrders in place of the events that they have.
-        let kernel = snapshot.kernel_view.connect()?;
+        let kernel = crate::turso::Rows::of(snapshot.kernel_view.connect()?);
         let orders = kernel::orders::after(&kernel, milestone).context(timeline::Damaged)?;
         let orders = orders.into_iter();
         let orders = orders.filter(|planned| !planned.etag.is_empty());

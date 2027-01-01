@@ -120,6 +120,13 @@ impl Heap {
         let edges = Scan::of(self.edges, "retainer node")?.with(texts([retainer]));
         rows.first(&edges, limit)
     }
+    /// Drop every edge from a retainer, and free nothing.
+    pub(crate) fn let_go(&self, draft: &mut Draft<impl Read>, retainer: &str) -> Result<()> {
+        for edge in self.held(draft, retainer, usize::MAX)? {
+            draft.delete(&edge)?;
+        }
+        Ok(())
+    }
     /// Whether a node has no edge, to it or from it.
     fn is_idle(&self, rows: &impl Read, node: &str) -> Result<bool> {
         Ok(!self.retains(rows, node)? && self.held(rows, node, 1)?.is_empty())
