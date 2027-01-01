@@ -952,7 +952,7 @@ pub(crate) mod tests {
         assert_eq!(committed.flow_revision("f")?, revision);
         assert!(committed.sweeping_task(&crate::cleanup::Task {
             flow: "f".into(),
-            viewpoint: Viewpoint::first().decimal(),
+            viewpoint: Viewpoint::first(),
         })?);
         Ok(())
     }

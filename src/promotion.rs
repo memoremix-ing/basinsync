@@ -16,7 +16,7 @@ use tracing::Instrument;
 pub struct Task {
     pub flow: String,
     pub revision: uuid::Uuid,
-    pub viewpoint: String,
+    pub viewpoint: Viewpoint,
     pub upstream: BigUint,
 }
 pub(crate) fn upstream_key(upstream: &BigUint) -> String {
@@ -89,16 +89,18 @@ fn still(rows: &impl Read, node: &Node) -> Result<Option<Record>> {
 pub(crate) fn queued(rows: &impl Read, task: &Task) -> Result<Option<Record>> {
     let flow = rows.get("flows", &texts([&task.flow]))?;
     let Some(flow) = flow else { return Ok(None) };
-    let found = rows.get("marking_tasks", &texts([&task.flow, &task.viewpoint]))?;
+    let found = rows.get(
+        "marking_tasks",
+        &texts([&task.flow, &task.viewpoint.lexidecimal()]),
+    )?;
     let Some(found) = found else { return Ok(None) };
     let same = flow.text("revision")? == task.revision.to_string()
         && found.text("upstream")? == upstream_key(&task.upstream);
     Ok(same.then_some(found))
 }
 /// What a marker retains its nodes with.
-fn owner(task: &Task) -> Result<String> {
-    let viewpoint = Viewpoint::parse(&task.viewpoint)?;
-    Ok(heap::marker_retainer(&task.flow, &viewpoint))
+fn owner(task: &Task) -> String {
+    heap::marker_retainer(&task.flow, &task.viewpoint)
 }
 /// What a step of marking and promotion changes, if anything. Another may have come first, or a node may be
 /// another allocation by now. A node comes after all that it retains, and the sign of a marker too.
@@ -121,7 +123,7 @@ pub(crate) fn decide(rows: &impl Read, command: &Command) -> Result<Option<Chang
     }
     for sign in &command.signed {
         if let Some(task) = queued(&draft, sign.task())?
-            && USERSPACE.is_ready(&draft, &owner(sign.task())?, "promoted")?
+            && USERSPACE.is_ready(&draft, &owner(sign.task()), "promoted")?
         {
             draft.delete(&task)?;
         }
@@ -163,7 +165,7 @@ fn tasks(rows: &impl Read, limit: usize) -> Result<Vec<Task>> {
         tasks.push(Task {
             flow: task.text("flow")?.into(),
             revision: uuid::Uuid::parse_str(flow.text("revision")?)?,
-            viewpoint: task.text("viewpoint")?.into(),
+            viewpoint: Viewpoint::from_lexidecimal(task.text("viewpoint")?)?,
             upstream,
         });
     }
@@ -178,7 +180,7 @@ fn unmarked(rows: &impl Read, tasks: &[Task], limit: usize) -> Result<Vec<Node>>
     };
     let (mut found, mut planned) = (vec![], BTreeSet::new());
     for task in tasks {
-        let mut stack = children(&owner(task)?)?;
+        let mut stack = children(&owner(task))?;
         while let Some((id, expanded)) = stack.pop() {
             if planned.contains(&id) {
                 continue;
@@ -239,7 +241,7 @@ fn look(rows: &impl Read, task_limit: usize, node_limit: usize) -> Result<Work> 
     let tasks = tasks(rows, task_limit)?;
     let mut ready = vec![];
     for task in &tasks {
-        if USERSPACE.is_ready(rows, &owner(task)?, "promoted")? {
+        if USERSPACE.is_ready(rows, &owner(task), "promoted")? {
             ready.push(task.clone());
         }
     }
@@ -274,7 +276,7 @@ pub async fn confirm_signs(
                         crate::epilogue::confirm_flow_sign(
                             &bucket,
                             (&task.flow, &task.revision),
-                            &Viewpoint::parse(&task.viewpoint)?,
+                            &task.viewpoint,
                             &task.upstream,
                         )
                         .await

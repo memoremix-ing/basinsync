@@ -136,7 +136,8 @@ impl Rounds {
         // Each branch that took a lock has a marker to promote too, and may be before this one.
         let work = promotion::scan(self.world.snapshot.as_ref().unwrap(), 4096, 32)?;
         let mut ready = work.ready.into_iter();
-        let task = ready.find(|task| task.flow == FLOW && task.viewpoint == vp.to_string());
+        let task =
+            ready.find(|task| task.flow == FLOW && task.viewpoint.decimal() == vp.to_string());
         let signs = vec![task.context("not to be promoted")?];
         let store = self.store();
         let signed = promotion::confirm_signs(&store.bucket, signs, 1);
@@ -412,7 +413,7 @@ impl SpecState<Rounds> for Compacted {
             tombstones,
             signs,
             marking: (marking.iter())
-                .map(|task| Ok(task.text("viewpoint")?.parse()?))
+                .map(|task| small(&Viewpoint::from_lexidecimal(task.text("viewpoint")?)?))
                 .collect::<Result<_>>()?,
             locks: world.locks(FLOW)?,
         })

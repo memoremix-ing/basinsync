@@ -41,8 +41,7 @@ pub(super) fn strings(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Res
 impl State {
     #[cfg(test)]
     pub(crate) fn sweeping_task(&self, task: &Task) -> Result<bool> {
-        let key = crate::store::texts([&task.flow, &task.viewpoint]);
-        Ok(self.rows.get("sweeping_tasks", &key)?.is_some())
+        Ok(self.rows.get("sweeping_tasks", &task.key())?.is_some())
     }
     #[cfg(test)]
     fn edges(&self) -> Result<std::collections::BTreeSet<(String, String)>> {
@@ -81,7 +80,7 @@ impl State {
         let mut staged = vec![];
         for task in &command.tasks {
             ensure!(before.sweeping_task(task)?, "missing sweeping task");
-            let owner = crate::heap::retainer(&task.flow, &Viewpoint::parse(&task.viewpoint)?);
+            let owner = crate::heap::retainer(&task.flow, &task.viewpoint);
             ensure!(
                 self.sweeping_task(task)? || !new.iter().any(|edge| edge.1 == owner),
                 "sweeping task ended before its edges"
@@ -175,7 +174,7 @@ mod tests {
     fn task(flow: &str, viewpoint: &str) -> cleanup::Task {
         cleanup::Task {
             flow: flow.into(),
-            viewpoint: viewpoint.into(),
+            viewpoint: Viewpoint::parse(viewpoint).unwrap(),
         }
     }
     fn apply(state: &mut timeline::State, prepared: timeline::Prepared) -> Result<()> {

@@ -97,9 +97,9 @@ Before 0.1.0, basinsync's own changes of tables still need no migration, those b
 
 ## What changes in the tables
 
-- Every Viewpoint and Milestone in a key or index becomes positive Lexidecimal, with zero as `0`. `sweeping_tasks` and both
-  `marking_tasks` have decimals today, whose order isn't that of the numbers.
-- A BulkOrder's manifest moves to a table of its own, so that recording an ETag doesn't write 17 KB again.
+- Every Viewpoint and Milestone in a key or index is positive Lexidecimal, with zero as `0`. `sweeping_tasks` and
+  `marking_tasks` had decimals, whose order isn't that of the numbers.
+- A BulkOrder's manifest has a table of its own, so that recording an ETag doesn't write 17 KB again.
 - Revisions and times are values in the edit. Replay makes none.
 
 Only servers may read `ingestrows`, since it has what verifies keys: no feed or Flow read includes it. An event with a client's marker, which a presigned URL may show whole, has nothing of keys or grants in it, and the client suites check that.

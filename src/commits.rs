@@ -101,7 +101,7 @@ pub(crate) fn commit<'a>(
             verified(draft, node, found)?;
             retain(draft, node, &owner)?;
         }
-        let key = texts([id, &viewpoint.decimal()]);
+        let key = texts([id, &viewpoint.lexidecimal()]);
         if draft.get("marking_tasks", &key)?.is_none() {
             let mut task = Record::new("marking_tasks", key.clone())?;
             task.set("upstream", &upstream_key(upstream))?;

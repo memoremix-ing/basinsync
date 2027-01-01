@@ -1,7 +1,7 @@
 use crate::{
     heap,
     lexidecimal::Viewpoint,
-    rows::Changes,
+    rows::{Changes, Key},
     store::{Draft, Read, Record, Scan, texts},
 };
 use anyhow::{Result, ensure};
@@ -10,7 +10,12 @@ use tracing::Instrument;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Task {
     pub flow: String,
-    pub viewpoint: String,
+    pub viewpoint: Viewpoint,
+}
+impl Task {
+    pub(crate) fn key(&self) -> Key {
+        texts([&self.flow, &self.viewpoint.lexidecimal()])
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Freed {
@@ -57,7 +62,6 @@ impl Command {
         let mut ids = std::collections::BTreeSet::new();
         for task in &self.tasks {
             crate::event::valid_flow(&task.flow)?;
-            crate::lexidecimal::Viewpoint::parse(&task.viewpoint)?;
             ensure!(
                 ids.insert((&task.flow, &task.viewpoint)),
                 "duplicate sweeping task"
@@ -227,11 +231,10 @@ pub(crate) fn decide(rows: &impl Read, command: &Command) -> Result<Option<Chang
         if budget == 0 {
             break;
         }
-        let key = texts([&task.flow, &task.viewpoint]);
-        let Some(mut queued) = draft.get("sweeping_tasks", &key)? else {
+        let Some(mut queued) = draft.get("sweeping_tasks", &task.key())? else {
             continue;
         };
-        let stage = heap::retainer(&task.flow, &Viewpoint::parse(&task.viewpoint)?);
+        let stage = heap::retainer(&task.flow, &task.viewpoint);
         if release_from(&mut draft, &stage, &mut budget, at)? {
             draft.delete(&queued)?;
         } else {
@@ -267,7 +270,7 @@ fn look(rows: &impl Read, tasks: usize, nodes: usize) -> Result<Work> {
     for task in rows.first(&queue, tasks)? {
         work.tasks.push(Task {
             flow: task.text("flow")?.into(),
-            viewpoint: task.text("viewpoint")?.into(),
+            viewpoint: Viewpoint::from_lexidecimal(task.text("viewpoint")?)?,
         });
     }
     let freed = Scan::of(USERSPACE.nodes, "freed id")?.after(texts([""]));

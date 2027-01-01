@@ -563,6 +563,16 @@
     "replay": "turso::compaction::mbt::rounds::"
   },
   {
+    "name": "orders: what was erased keeps its manifest",
+    "edits": [["src/flow_orders/index.rs", "        draft.delete(&Record::new(\"bulk_manifests\", key.clone())?)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
+  },
+  {
+    "name": "compaction: what is swept last holds up nothing",
+    "edits": [["src/rounds.rs", "            && Viewpoint::from_lexidecimal(first.text(\"viewpoint\")?)? <= *through\n", "            && Viewpoint::from_lexidecimal(first.text(\"viewpoint\")?)? < *through\n"]],
+    "cargo": ["test", "--locked", "--lib", "rounds::tests::a_flow_is_settled_before_its_first_task"]
+  },
+  {
     "name": "orders: nothing says where the erased events end",
     "edits": [["src/flow_orders/index.rs", "    if compacted(draft, flow)?.milestone < *through {\n", "    if compacted(draft, flow)?.milestone < *through && false {\n"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"],
@@ -2027,7 +2037,7 @@
   },
   {
     "name": "rows: a collection lacks its column's default",
-    "edits": [["src/turso/rows.rs", "manifest:bytes etag=", "manifest:bytes etag"]],
+    "edits": [["src/turso/rows.rs", "update_id:bytes etag=", "update_id:bytes etag"]],
     "cargo": ["test", "--locked", "--lib", "turso::rows::tests::collections_are_what_the_tables_have"]
   },
   {
@@ -2248,7 +2258,7 @@
   },
   {
     "name": "promoting: a task ends before all is promoted",
-    "edits": [["src/promotion.rs", "            && USERSPACE.is_ready(&draft, &owner(sign.task())?, \"promoted\")?\n", ""]],
+    "edits": [["src/promotion.rs", "            && USERSPACE.is_ready(&draft, &owner(sign.task()), \"promoted\")?\n", ""]],
     "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"],
     "replay": "turso::mbt::"
   },

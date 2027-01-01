@@ -9,7 +9,11 @@
 //!
 //! `BASINSYNC_MBT_TRACES` (default 40) deepens a run; `QUINT_SEED` reproduces one.
 use super::*;
-use crate::{cleanup, compaction, event, heap, promotion, timeline};
+use crate::{
+    cleanup, compaction, event, heap, promotion,
+    store::{Read, Record, Scan, texts},
+    timeline,
+};
 use anyhow::Context;
 use quint_connect::{Driver, Result, State as SpecState, Step, switch};
 use serde::Deserialize;
@@ -153,12 +157,11 @@ impl HeapDriver {
         let Some(db) = self.db() else {
             return Ok(BTreeSet::new());
         };
-        let rows = super::cleanup::strings(
-            &db.native.conn,
-            &format!("SELECT viewpoint FROM {table} WHERE flow=?1"),
-            &[FLOW],
-        )?;
-        rows.iter().map(|v| Ok(v.parse()?)).collect()
+        let tasks = Scan::of(table, "flow viewpoint")?.with(texts([FLOW]));
+        let tasks = db.rows().first(&tasks, usize::MAX)?;
+        let viewpoint = |task: &Record| Viewpoint::from_lexidecimal(task.text("viewpoint")?);
+        let viewpoints = tasks.iter().map(viewpoint);
+        viewpoints.map(|at| Ok(at?.decimal().parse()?)).collect()
     }
 
     fn reserve(&mut self, n: &str) -> Result {
@@ -257,7 +260,7 @@ impl HeapDriver {
         let mut command = Self::cleanup_command()?;
         let task = cleanup::Task {
             flow: FLOW.into(),
-            viewpoint: vp.to_string(),
+            viewpoint: Viewpoint::parse(&vp.to_string())?,
         };
         command.tasks.push(task);
         self.cleanup(command)
@@ -443,21 +446,17 @@ impl HeapDriver {
     /// The marking task queued for the commit at `vp`.
     fn marking_task(&self, vp: i64) -> Result<promotion::Task> {
         let db = self.db().ok_or_else(|| anyhow::anyhow!("no database"))?;
-        let upstream = super::cleanup::strings(
-            &db.native.conn,
-            "SELECT upstream FROM marking_tasks WHERE flow=?1 AND viewpoint=?2",
-            &[FLOW, &vp.to_string()],
-        )?;
-        let upstream = upstream
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("no marking task at {vp}"))?;
+        let viewpoint = Viewpoint::parse(&vp.to_string())?;
+        let key = texts([FLOW, &viewpoint.lexidecimal()]);
+        let task = db.rows().get("marking_tasks", &key)?;
+        let task = task.ok_or_else(|| anyhow::anyhow!("no marking task at {vp}"))?;
         Ok(promotion::Task {
             flow: FLOW.into(),
             revision: db
                 .flow_revision(FLOW)?
                 .ok_or_else(|| anyhow::anyhow!("Flow has no revision"))?,
-            viewpoint: vp.to_string(),
-            upstream: crate::lexidecimal::decode(upstream)?
+            viewpoint,
+            upstream: crate::lexidecimal::decode(task.text("upstream")?)?
                 .to_biguint()
                 .ok_or_else(|| anyhow::anyhow!("negative upstream"))?,
         })

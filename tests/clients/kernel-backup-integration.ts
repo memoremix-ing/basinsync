@@ -94,7 +94,8 @@ try {
   const competitors=await Promise.all([f.server(racing,{BASINSYNC_BACKUP_INTERVAL_MS:"200"}),f.server(racing,{BASINSYNC_BACKUP_INTERVAL_MS:"200"})]);
   await eventually(()=>latest(racing),Boolean);await Bun.sleep(250);
   const roots=await committedObjects(f.s3,racing,objectKeys.basinEpilogue);assert.equal(roots.filter(o=>o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`)).length,1);
-  for(const app of competitors){if(app.process.exitCode===null)await f.stop(app.process);else assert.equal(app.process.exitCode,1);}
+  // One that lost may be about to exit when it is told to stop.
+  for(const app of competitors){app.process.kill("SIGINT");assert([0,1].includes(await within(app.process.exited,"exited")));}
   assert.equal((await f.recover(racing,"sequential")).flows.race,"1");
   // Ambiguous root replies are resolved by reading the immutable root back.
   const ambiguous=await f.bucket();let lost=0;

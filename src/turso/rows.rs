@@ -46,7 +46,7 @@ const COLLECTIONS: &[Described] = &[
         super::ID,
         "bulk_orders",
         "bulk_orders",
-        "*flow *lowest highest coordinate bulkmanifest_start:int base_crc32c crc32c update_id:bytes manifest:bytes etag=",
+        "*flow *lowest highest coordinate bulkmanifest_start:int base_crc32c crc32c update_id:bytes etag=",
         &["etag flow lowest"],
     ),
     (
@@ -136,6 +136,14 @@ const COLLECTIONS: &[Described] = &[
         "erasure_tasks",
         "*flow *viewpoint until after through prioritized",
         &["prioritized flow viewpoint"],
+    ),
+    (
+        15,
+        super::ID,
+        "bulk_manifests",
+        "bulk_manifests",
+        "*flow *lowest manifest:bytes",
+        &[],
     ),
     (
         20,
@@ -401,12 +409,7 @@ impl Read for Rows {
                 wanted.push(format!("{name}{sign}?{}", at + 1));
             }
             let fields = scan.of.fields.iter();
-            let columns: Vec<_> = fields
-                .map(|field| match scan.without {
-                    Some(without) if without == field.id => "NULL",
-                    _ => &field.name,
-                })
-                .collect();
+            let columns: Vec<_> = fields.map(|field| field.name.as_str()).collect();
             let sql = format!(
                 "SELECT {} FROM {}{}{} ORDER BY {} LIMIT ?{}",
                 columns.join(","),

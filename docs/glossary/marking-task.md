@@ -16,7 +16,8 @@ A queued depth-first, postorder traversal of a *Reservoir*[~][reservoir] *Viewpo
 *CommitMarker*[~][commit-marker] graph. Stored in `marking_tasks`, keyed by
 `(flow, viewpoint)` and indexed by `prioritized`. The owner is a *Flow*[~][flow]
 or the internal `basin` owner for *Basin*[~][basin] backups. Its `upstream` column records the
-committing *upstream*[~][upstream] *Milestone*[~][milestone] in *Lexidecimal*[~][lexidecimal]. Mark each *node*[~][node]
+committing *upstream*[~][upstream] *Milestone*[~][milestone], in *Lexidecimal*[~][lexidecimal]
+as its `viewpoint` is. Mark each *node*[~][node]
 only after its children, skipping any that another graph's traversal already marked.
 Queue every committed graph, including an empty one;
 remove the task only after the entire graph has completed *promotion*[~][node-promotion]

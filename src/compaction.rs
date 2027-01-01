@@ -6,7 +6,7 @@ use crate::{
     epilogue, erasure, flow_orders,
     lexidecimal::Viewpoint,
     object_read, rounds,
-    store::{Read, texts},
+    store::Read,
     timeline::Snapshot,
     turso::Rows,
 };
@@ -150,9 +150,7 @@ pub fn swept(snapshot: &Snapshot, tasks: &[crate::cleanup::Task]) -> Result<BTre
     let mut swept = BTreeSet::new();
     for task in tasks {
         if !rounds::progress(rows, &task.flow)?.viewpoint.is_none()
-            && rows
-                .get("sweeping_tasks", &texts([&task.flow, &task.viewpoint]))?
-                .is_none()
+            && rows.get("sweeping_tasks", &task.key())?.is_none()
         {
             swept.insert(task.flow.clone());
         }

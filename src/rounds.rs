@@ -92,16 +92,15 @@ pub(crate) fn recheck(rows: &impl Read, flow: &str) -> Result<Option<String>> {
 
 /// Whether something at or before a Viewpoint is still to be swept or marked.
 pub(crate) fn unsettled(rows: &impl Read, flow: &str, through: &Viewpoint) -> Result<bool> {
-    let mut found = false;
     for tasks in ["sweeping_tasks", "marking_tasks"] {
         let tasks = Scan::of(tasks, "flow viewpoint")?.with(texts([flow]));
-        // These have decimal, which isn't in order.
-        rows.pass(&tasks, |task| {
-            found |= Viewpoint::parse(task.text("viewpoint")?)? <= *through;
-            Ok(!found)
-        })?;
+        if let [first, ..] = &rows.first(&tasks, 1)?[..]
+            && Viewpoint::from_lexidecimal(first.text("viewpoint")?)? <= *through
+        {
+            return Ok(true);
+        }
     }
-    Ok(found)
+    Ok(false)
 }
 
 /// What a Flow's marker covers, or zero for Viewpoint zero.
@@ -334,4 +333,33 @@ fn keep(draft: &mut Draft<impl Read>, flow: &str, kept: &Kept) -> Result<()> {
         band.store(&mut range)?;
     }
     draft.put(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turso;
+
+    /// Its tasks are in the order of their Viewpoints, where the tenth is after the second.
+    #[test]
+    fn a_flow_is_settled_before_its_first_task() -> Result<()> {
+        let state = turso::State::genesis()?.writable()?;
+        let at = |n: u32| Viewpoint::parse(&n.to_string()).unwrap();
+        for tasks in ["sweeping_tasks", "marking_tasks"] {
+            turso::rows::decide(turso::ID, state.connection(), |draft| {
+                for (flow, n) in [("f", 10), ("f", 2), ("e", 1)] {
+                    let mut task = Record::new(tasks, texts([flow, &at(n).lexidecimal()]))?;
+                    for field in &task.of.fields[2..] {
+                        task.set(&field.name, "0")?;
+                    }
+                    draft.put(task)?;
+                }
+                let found = [1, 2, 9, 10].map(|n| unsettled(draft, "f", &at(n)).unwrap());
+                assert_eq!(found, [false, true, true, true], "{tasks}");
+                anyhow::bail!("for the next")
+            })
+            .unwrap_err();
+        }
+        Ok(())
+    }
 }

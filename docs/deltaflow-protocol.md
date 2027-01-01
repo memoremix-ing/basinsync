@@ -210,11 +210,16 @@ CREATE TABLE bulk_orders (
   base_crc32c TEXT NOT NULL,
   crc32c TEXT NOT NULL,
   update_id BLOB NOT NULL,
-  manifest BLOB NOT NULL,
   etag TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (flow, lowest)
 );
 CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest);
+CREATE TABLE bulk_manifests (
+  flow TEXT NOT NULL,
+  lowest TEXT NOT NULL,
+  manifest BLOB NOT NULL,
+  PRIMARY KEY (flow, lowest)
+);
 ```
 
 A *Flow's*[~][flow] first event inserts its row in `flow_tails`. *Milestones*[~][milestone]
@@ -225,8 +230,10 @@ there are positive *Lexidecimal*[~][lexidecimal], and coordinates decimal. `coor
 *compaction*[~][compaction-protocol] erased, with where that run was then. A `bulk_orders` row has what its *object key*[~][object-keys]
 and metadata need: `lowest` and the exclusive `highest`, the `coordinate` and the
 *CRC32C*[~][crc32c] at its start and exclusive end, and its last *update id*[~][update-id].
-`manifest` is its *BulkManifest*[~][bulk-manifest], for
-*readers*[~][flow-reads]. An empty `etag` means that its object may not exist yet.
+An empty `etag` means that its object may not exist yet.
+`bulk_manifests` has its *BulkManifest*[~][bulk-manifest], for
+*readers*[~][flow-reads], in a row of its own, as it may be long and most
+changes and lookups don't need it.
 
 ## Recent events
 

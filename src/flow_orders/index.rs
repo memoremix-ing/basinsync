@@ -13,7 +13,7 @@ use num_bigint::BigUint;
 use std::ops::Range;
 use uuid::Uuid;
 
-/// A row of `bulk_orders`.
+/// A row of `bulk_orders`, with that of `bulk_manifests`, which may be long.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
     pub flow: String,
@@ -26,10 +26,13 @@ pub struct Planned {
     pub etag: String,
 }
 impl Planned {
-    fn read(row: &Record) -> Result<Self> {
+    fn read(rows: &impl Read, row: &Record) -> Result<Self> {
+        let manifest = rows
+            .get("bulk_manifests", &row.key)?
+            .context("no manifest")?;
         Ok(Self {
             flow: row.text("flow")?.into(),
-            manifest: Index::decode(row.bytes("manifest")?.context("no manifest")?)?,
+            manifest: Index::decode(manifest.bytes("manifest")?.context("no manifest")?)?,
             run: Run {
                 before: checksum::parse(row.text("base_crc32c")?)?,
                 after: checksum::parse(row.text("crc32c")?)?,
@@ -38,18 +41,21 @@ impl Planned {
             etag: row.text("etag")?.into(),
         })
     }
-    fn record(&self) -> Result<Record> {
+    fn put(&self, draft: &mut Draft<impl Read>) -> Result<()> {
         let (flow, manifest) = (&self.flow, &self.manifest);
-        let mut row = Record::new("bulk_orders", texts([flow, &positive(&manifest.lowest)]))?;
+        let key = texts([flow, &positive(&manifest.lowest)]);
+        let mut long = Record::new("bulk_manifests", key.clone())?;
+        long.set_bytes("manifest", &manifest.encode()?)?;
+        draft.put(long)?;
+        let mut row = Record::new("bulk_orders", key)?;
         row.set("highest", &positive(&manifest.order().highest))?;
         row.set("coordinate", &manifest.coordinate.to_string())?;
         row.set_int("bulkmanifest_start", manifest.length().try_into()?)?;
         row.set("base_crc32c", &checksum::format(self.run.before))?;
         row.set("crc32c", &checksum::format(self.run.after))?;
         row.set_bytes("update_id", &self.update)?;
-        row.set_bytes("manifest", &manifest.encode()?)?;
         row.set("etag", &self.etag)?;
-        Ok(row)
+        draft.put(row)
     }
     /// Of one that is ready to upload.
     pub(crate) fn of(flow: &str, sealed: &Sealed) -> Self {
@@ -88,12 +94,11 @@ fn order(row: &Record) -> Result<Order> {
         highest: milestone(row, "highest")?,
     })
 }
-/// A Flow's rows without their manifests, which may be long, from the last that has this event or begins
+/// A Flow's rows from the last that has this event or begins
 /// before it, or from the last of all, to the first.
 fn briefs(flow: &str, event: Option<&BigUint>) -> Result<Scan> {
     let rows = Scan::of("bulk_orders", "flow lowest")?.with(texts([flow]));
-    let rows = rows.through(event.map_or(vec![], |event| texts([&positive(event)])));
-    rows.without("manifest")
+    Ok(rows.through(event.map_or(vec![], |event| texts([&positive(event)]))))
 }
 
 /// Where a Flow's next BulkOrder starts.
@@ -130,7 +135,7 @@ pub(crate) fn compacted(rows: &impl Read, flow: &str) -> Result<End> {
 /// Every BulkOrder.
 pub(crate) fn all(rows: &impl Read) -> Result<Vec<Planned>> {
     let all = rows.first(&Scan::of("bulk_orders", "flow lowest")?, usize::MAX)?;
-    all.iter().map(Planned::read).collect()
+    all.iter().map(|row| Planned::read(rows, row)).collect()
 }
 /// Those whose objects are not known to be there, of every Flow.
 fn waiting() -> Result<Scan> {
@@ -139,14 +144,14 @@ fn waiting() -> Result<Scan> {
 /// Every BulkOrder whose object is not known to be there.
 pub(crate) fn unfinished(rows: &impl Read) -> Result<Vec<Planned>> {
     let all = rows.first(&waiting()?, usize::MAX)?;
-    all.iter().map(Planned::read).collect()
+    all.iter().map(|row| Planned::read(rows, row)).collect()
 }
 /// Whether there is no such BulkOrder.
 pub(crate) fn is_finished(rows: &impl Read) -> Result<bool> {
-    Ok(rows.first(&waiting()?.without("manifest")?, 1)?.is_empty())
+    Ok(rows.first(&waiting()?, 1)?.is_empty())
 }
 
-/// A row without its manifest.
+/// What one is, without its manifest.
 pub(super) struct Brief {
     pub order: Order,
     pub etag: String,
@@ -175,7 +180,7 @@ pub(super) fn meeting(
 }
 pub(super) fn row(rows: &impl Read, flow: &str, order: &Order) -> Result<Planned> {
     let found = rows.get("bulk_orders", &texts([flow, &positive(&order.lowest)]))?;
-    let found = found.as_ref().map(Planned::read).transpose()?;
+    let found = found.map(|row| Planned::read(rows, &row)).transpose()?;
     found
         .filter(|row| row.manifest.order() == *order)
         .with_context(|| format!("no such BulkOrder of Flow {flow:?}"))
@@ -204,7 +209,7 @@ pub(crate) fn archived(rows: &impl Read, flow: &str, through: &BigUint) -> Resul
         return Ok(false);
     }
     let missing = Scan::of("bulk_orders", "etag flow lowest")?.with(texts(["", flow]));
-    let missing = rows.first(&missing.without("manifest")?, 1)?;
+    let missing = rows.first(&missing, 1)?;
     (missing.first()).map_or(Ok(true), |first| Ok(milestone(first, "lowest")? > *through))
 }
 /// Whether any BulkOrder has a Flow's events after the first of these and through the other.
@@ -341,7 +346,7 @@ pub(crate) fn insert(draft: &mut Draft<impl Read>, planned: &Planned) -> Result<
         !planned.update.is_empty() && (last < at.milestone || planned.update == at.update),
         "a BulkOrder of Flow {flow:?} ends with another delta than it has"
     );
-    draft.put(planned.record()?)
+    planned.put(draft)
 }
 /// Record that the object of a Flow's BulkOrder is there.
 pub(crate) fn complete(
@@ -408,10 +413,11 @@ pub(crate) fn cut(
     ensure!(at.milestone == *through, "a BulkOrder that ends elsewhere");
     for Brief { order, .. } in &met {
         let key = texts([flow, &positive(&order.lowest)]);
+        draft.delete(&Record::new("bulk_manifests", key.clone())?)?;
         draft.delete(&Record::new("bulk_orders", key)?)?;
     }
     for new in trimmed {
-        draft.put(new.record()?)?;
+        new.put(draft)?;
     }
     if compacted(draft, flow)?.milestone < *through {
         let tail = draft.get("flow_tails", &texts([flow]))?;

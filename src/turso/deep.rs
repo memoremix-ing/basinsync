@@ -641,7 +641,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         revision: w.db().flow_revision("graph")?.unwrap(),
         upstream: w.writer.prefix().milestone().clone(),
         flow: "graph".into(),
-        viewpoint: "2".into(),
+        viewpoint: Viewpoint::first().next(),
     };
     let mut wrong_upstream = task.clone();
     wrong_upstream.upstream += 1u8;
@@ -814,7 +814,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
         revision: w.db().flow_revision("empty")?.unwrap(),
         upstream: w.writer.prefix().milestone().clone(),
         flow: "empty".into(),
-        viewpoint: "1".into(),
+        viewpoint: Viewpoint::first(),
     };
     let work = crate::promotion::scan(w.snapshot.as_ref().unwrap(), 1, 1)?;
     assert_eq!(work.ready, vec![empty.clone()]);

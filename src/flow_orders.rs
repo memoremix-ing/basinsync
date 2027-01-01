@@ -240,6 +240,7 @@ mod tests {
         deltaflow::{Append, Leases, MAX_STRENGTH, Position, encode},
         envbuf,
         kernel::{self, Commit, Graph, Node, Operation},
+        store::{Read, Scan},
         timeline::{Prepared, Stager, State},
         turso,
     };
@@ -512,6 +513,13 @@ mod tests {
     fn check(snapshot: &Snapshot, model: &Model) -> Result<()> {
         let source = source(snapshot)?;
         let edition = crate::flow_reads::Edition::of(snapshot);
+        let [orders, manifests] = ["bulk_orders", "bulk_manifests"].map(|of| {
+            let all = source
+                .index
+                .first(&Scan::of(of, "flow lowest")?, usize::MAX)?;
+            anyhow::Ok(all.into_iter().map(|row| row.key).collect::<Vec<_>>())
+        });
+        assert_eq!(manifests?, orders?, "one manifest for each");
         for (name, flow) in FLOWS.iter().zip(model) {
             let count = flow.events.len();
             let mut orders = all(&source.index)?;
