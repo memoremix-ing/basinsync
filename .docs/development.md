@@ -4,6 +4,7 @@
 [flow]: <../docs/glossary/flow.md>
 [flow-reads]: <../docs/flow-reads.md>
 [follower]: <../docs/glossary/follower.md>
+[grant]: <../docs/glossary/grant.md>
 [iroh]: <../docs/glossary/iroh.md>
 [milestone]: <../docs/glossary/milestone.md>
 [openfga]: <../docs/glossary/openfga.md>
@@ -75,7 +76,7 @@ compare that with the state that it claims. A debug build of the server does so 
 
 Rules are being moved out of SQL one by one, as the *storage plan*[~][storage-plan] has it. One that is reads rows through `src/store.rs`, which knows no
 engine, and returns what it changes; `src/turso/rows.rs` answers it from Turso's tables and makes the changes. `src/cleanup.rs` decides what is freed, `src/erasure.rs` what a compaction may release and erase,
-and `src/promotion.rs` and `src/kernel/promotion.rs` what is marked and promoted.
+`src/promotion.rs` and `src/kernel/promotion.rs` what is marked and promoted, and `src/auth.rs` what *keys*[~][api-key] and *grants*[~][grant] there are.
 
 Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each
 against those before it, for the leader and for replay. `src/archive.rs` plans and uploads

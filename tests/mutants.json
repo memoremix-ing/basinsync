@@ -780,7 +780,7 @@
   },
   {
     "name": "auth: pages of grants start over",
-    "edits": [["src/auth.rs", "        }) = after\n", "        }) = after.filter(|_| false)\n"]],
+    "edits": [["src/auth.rs", "after.filter(|after| after.object >= *object)", "after.filter(|_| false)"], ["src/auth.rs", "            if wanted && after.is_none_or(|after| grant > *after) {", "            if wanted {"]],
     "scenarios": ["auth-integration", "OpenFGA's own client"]
   },
   {
@@ -1895,7 +1895,7 @@
   },
   {
     "name": "pointers: an administrator is not a reader",
-    "edits": [["src/auth.rs", "relation IN ('admin', 'writer', 'reader')", "relation IN ('writer', 'reader')"]],
+    "edits": [["src/auth.rs", "let gives = [\"admin\", \"writer\", \"reader\"];", "let gives = [\"writer\", \"writer\", \"reader\"];"]],
     "cargo": ["test", "--locked", "--lib", "auth::tests::decisions_follow_the_model"]
   },
   {
@@ -2075,7 +2075,7 @@
   },
   {
     "name": "freeing: nodes that were freed together are looked at once",
-    "edits": [["src/cleanup.rs", "after = texts([last.text(\"freed\")?, last.text(\"id\")?]);", "after = texts([last.text(\"freed\")?]);"]],
+    "edits": [["src/store.rs", "last.place(&scan.by)?.split_off(scan.with.len())", "last.place(&scan.by[..scan.by.len() - 1])?.split_off(scan.with.len())"]],
     "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::nodes_freed_together"]
   },
   {
@@ -2187,8 +2187,8 @@
     "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"]
   },
   {
-    "name": "promoting: nodes behind those that wait are never found",
-    "edits": [["src/promotion.rs", "        for node in page {\n            let id = node.text(\"id\")?;\n", "        if !found.is_empty() {\n            return Ok(found);\n        }\n        for node in page {\n            let id = node.text(\"id\")?;\n"]],
+    "name": "store: nothing after the first page is passed",
+    "edits": [["src/store.rs", "let Some(last) = page.last() else {", "let Some(last) = page.last().filter(|_| next.start == scan.start) else {"]],
     "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"]
   },
   {
@@ -2211,5 +2211,35 @@
     "edits": [["src/kernel/promotion.rs", "            draft.delete(&queued)?;\n", ""]],
     "cargo": ["test", "--locked", "--lib", "kernel::promotion::tests::bounded_phases"],
     "replay": "kernel::compaction::mbt::"
+  },
+  {
+    "name": "auth: a page of grants begins with the last one's end",
+    "edits": [["src/auth.rs", "            if wanted && after.is_none_or(|after| grant > *after) {", "            if wanted && after.is_none_or(|after| grant >= *after) {"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::pages_have_what_matches"]
+  },
+  {
+    "name": "auth: a page of grants goes on past the type that was asked for",
+    "edits": [["src/auth.rs", "true => grant.object.starts_with(object),", "true => true,"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::pages_have_what_matches"]
+  },
+  {
+    "name": "auth: two keys have one verifier",
+    "edits": [["src/auth.rs", "other.is_none_or(|holder| change.keys.contains_key(&*holder.id))", "other.is_none_or(|_| true)"]],
+    "cargo": ["test", "--locked", "--lib", "auth::tests::invalid_changes_are_refused"]
+  },
+  {
+    "name": "auth: a grant that is taken stays",
+    "edits": [["src/auth.rs", "        draft.delete(&Record::new(\"grants\", deleted.place())?)?;\n", "        Record::new(\"grants\", deleted.place())?;\n"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "auth: a key that is deleted stays",
+    "edits": [["src/auth.rs", "None => draft.delete(&Record::new(\"api_keys\", texts([id]))?)?,", "None => {}"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "auth: a key's rows leave out when it expires",
+    "edits": [["src/auth.rs", "            record.set(\"expires\", expires)?;\n", "            let _ = expires;\n"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
   }
 ]

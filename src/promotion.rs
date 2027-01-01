@@ -1,7 +1,7 @@
 //! Postorder marking and restartable, revision-scoped promotion.
 use crate::object_read::Retrying;
 use crate::{
-    cleanup::{PAGE, USERSPACE},
+    cleanup::USERSPACE,
     heap,
     lexidecimal::Viewpoint,
     rows::Changes,
@@ -209,24 +209,17 @@ fn unmarked(rows: &impl Read, tasks: &[Task], limit: usize) -> Result<Vec<Node>>
 }
 /// Marked nodes to promote, those marked first first, all below which are promoted.
 fn promotable(rows: &impl Read, limit: usize) -> Result<Vec<Node>> {
-    let (mut found, mut after) = (vec![], texts([""]));
-    loop {
-        let queue = Scan::of("userspace_nodes", "promoted marked")?.with(texts([""]));
-        let page = rows.first(&queue.after(after), PAGE)?;
-        let Some(last) = page.last() else {
-            return Ok(found);
-        };
-        after = texts([last.text("marked")?, last.text("id")?]);
-        for node in page {
-            let id = node.text("id")?;
-            if node.text("freed")?.is_empty() && USERSPACE.is_ready(rows, id, "promoted")? {
-                found.push(Node::of(&node)?);
-                if found.len() == limit {
-                    return Ok(found);
-                }
-            }
+    let queue = Scan::of("userspace_nodes", "promoted marked")?.with(texts([""]));
+    let mut found = vec![];
+    rows.pass(&queue.after(texts([""])), |node| {
+        let ready = node.text("freed")?.is_empty()
+            && USERSPACE.is_ready(rows, node.text("id")?, "promoted")?;
+        if ready {
+            found.push(Node::of(&node)?);
         }
-    }
+        Ok(found.len() < limit)
+    })?;
+    Ok(found)
 }
 /// What there is to mark, to promote, and to sign. Only its bounded postorder is submitted, and the event checks
 /// that again.

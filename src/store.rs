@@ -11,7 +11,29 @@ pub trait Read {
     fn get(&self, of: &str, key: &[Value]) -> Result<Option<Record>>;
     /// The first rows of a scan, in its order or, if it goes back, the reverse.
     fn first(&self, scan: &Scan, limit: usize) -> Result<Vec<Record>>;
+    /// Pass the rows of a scan for as long as `more` says, a page at a time.
+    fn pass(&self, scan: &Scan, mut more: impl FnMut(Record) -> Result<bool>) -> Result<()>
+    where
+        Self: Sized,
+    {
+        let mut next = scan.clone();
+        loop {
+            let page = self.first(&next, PAGE)?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            next.start = last.place(&scan.by)?.split_off(scan.with.len());
+            next.inclusive = false;
+            for record in page {
+                if !more(record)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
+/// How many rows to read at once where there may be many.
+const PAGE: usize = if cfg!(test) { 2 } else { 256 };
 
 /// The values of a key or an index whose fields are all text.
 pub fn texts<const N: usize>(values: [&str; N]) -> Key {
@@ -26,6 +48,11 @@ pub struct Record {
     pub row: Row,
 }
 impl Record {
+    /// A row that has only its key yet.
+    pub fn new(of: &str, key: Key) -> Result<Self> {
+        let (of, row) = (crate::turso::rows::collection(of)?, Row::new());
+        Ok(Self { of, key, row })
+    }
     fn value(&self, id: u32) -> Result<&Value> {
         if let Some(at) = self.of.key.iter().position(|key| *key == id) {
             return self.key.get(at).context("a short key");
@@ -37,6 +64,13 @@ impl Record {
         match self.value(self.of.named(field)?.id)? {
             Value::Text(text) => Ok(text),
             other => anyhow::bail!("{}.{field} is {other:?}", self.of.name),
+        }
+    }
+    /// None if it is null.
+    pub fn optional(&self, field: &str) -> Result<Option<&str>> {
+        match self.value(self.of.named(field)?.id)? {
+            Value::Null => Ok(None),
+            _ => self.text(field).map(Some),
         }
     }
     /// None if it is null.
@@ -54,14 +88,19 @@ impl Record {
         }
     }
     pub fn set(&mut self, field: &str, text: &str) -> Result<()> {
+        self.fill(field, "text", Value::Text(text.into()))
+    }
+    pub fn set_int(&mut self, field: &str, n: i64) -> Result<()> {
+        self.fill(field, "int", Value::Int(n))
+    }
+    fn fill(&mut self, field: &str, kind: &str, value: Value) -> Result<()> {
         let field = self.of.named(field)?;
         ensure!(
-            field.kind == "text" && !self.of.key.contains(&field.id),
-            "{}.{} can't be set to a text",
+            field.kind == kind && !self.of.key.contains(&field.id),
+            "{}.{} can't be set to a {kind}",
             self.of.name,
             field.name
         );
-        let value = Value::Text(text.into());
         // A row leaves out what is its default.
         if value == field.default {
             self.row.remove(&field.id);

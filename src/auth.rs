@@ -1,7 +1,12 @@
 //! Who may do what: API keys, their grants, and the changes to both.
 //!
 //! A [`Directory`] is what a prefix of the changes leaves.
-use crate::{event, flexbuffer, turso};
+use crate::{
+    event, flexbuffer,
+    rows::{Key, Value as Cell},
+    store::{Draft, Read, Record, Scan, texts},
+    turso,
+};
 use anyhow::{Context, Result, ensure};
 use atomicfga_check::{
     Semantics,
@@ -17,7 +22,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use turso_core::{Connection, Row, Value as Cell};
+use turso_core::Connection;
 
 pub const ID: &str = "auth.turso";
 pub const COMMAND: &str = "sts/0/databasin/commitauth";
@@ -282,28 +287,40 @@ impl Change {
     }
 }
 
-fn read_key(row: &Row) -> Result<(String, AuthKey)> {
-    let key = AuthKey {
-        verifier: row.get(1)?,
-        name: row.get(2)?,
-        attributes: serde_json::from_str(&row.get::<String>(3)?)?,
-        expires: optional(row, 4)?,
-        disabled: row.get::<i64>(5)? != 0,
-    };
-    Ok((row.get(0)?, key))
+impl AuthKey {
+    fn of(record: &Record) -> Result<(String, Self)> {
+        let key = Self {
+            attributes: serde_json::from_str(record.text("attributes")?)?,
+            disabled: record.int("disabled")? != 0,
+            expires: record.optional("expires")?.map(Into::into),
+            name: record.text("name")?.into(),
+            verifier: record.text("verifier")?.into(),
+        };
+        Ok((record.text("id")?.into(), key))
+    }
+    fn record(&self, id: &str) -> Result<Record> {
+        let mut record = Record::new("api_keys", texts([id]))?;
+        record.set("attributes", &serde_json::to_string(&self.attributes)?)?;
+        record.set_int("disabled", self.disabled.into())?;
+        if let Some(expires) = &self.expires {
+            record.set("expires", expires)?;
+        }
+        record.set("name", &self.name)?;
+        record.set("verifier", &self.verifier)?;
+        Ok(record)
+    }
 }
-fn read_grant(row: &Row) -> Result<Grant> {
-    Ok(Grant {
-        object: row.get(0)?,
-        relation: row.get(1)?,
-        user: row.get(2)?,
-    })
-}
-fn optional(row: &Row, index: usize) -> Result<Option<String>> {
-    Ok(match row.get_value(index) {
-        Cell::Null => None,
-        _ => Some(row.get(index)?),
-    })
+impl Grant {
+    fn of(record: &Record) -> Result<Self> {
+        Ok(Self {
+            object: record.text("object")?.into(),
+            relation: record.text("relation")?.into(),
+            user: record.text("user")?.into(),
+        })
+    }
+    fn place(&self) -> Key {
+        texts([&self.object, &self.relation, &self.user])
+    }
 }
 
 #[derive(Default)]
@@ -313,7 +330,7 @@ struct Known {
 }
 
 /// Which grants to list. What is empty matches all.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Filter {
     /// An object, or a type with its colon.
     pub object: String,
@@ -354,59 +371,50 @@ impl Directory {
             known: Mutex::default(),
         })
     }
-    fn select<T>(
-        &self,
-        sql: &str,
-        values: impl IntoIterator<Item = Cell>,
-        read: impl FnMut(&Row) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        let rows = self.rows.as_ref();
-        rows.map_or(Ok(vec![]), |rows| rows.select(sql, values, read))
-    }
     /// Every key, by id.
     pub fn keys(&self) -> Result<Vec<(String, AuthKey)>> {
-        let sql =
-            "SELECT id, verifier, name, attributes, expires, disabled FROM api_keys ORDER BY id";
-        self.select(sql, [], read_key)
+        let found = self.first(&Scan::of("api_keys", "id")?, usize::MAX)?;
+        found.iter().map(AuthKey::of).collect()
     }
     pub fn key(&self, id: &str) -> Result<Option<AuthKey>> {
-        let sql =
-            "SELECT id, verifier, name, attributes, expires, disabled FROM api_keys WHERE id = ?1";
-        let found = self.select(sql, [text(id)], read_key)?;
-        Ok(found.into_iter().next().map(|(_, key)| key))
+        let found = self.get("api_keys", &texts([id]))?;
+        Ok((found.as_ref().map(AuthKey::of).transpose()?).map(|(_, key)| key))
     }
     fn holder(&self, verifier: &str) -> Result<Option<Holder>> {
-        let sql = "SELECT id, expires, disabled FROM api_keys WHERE verifier = ?1";
-        let found = self.select(sql, [text(verifier)], |row| {
+        let keys = Scan::of("api_keys", "verifier")?.with(texts([verifier]));
+        let found = self.first(&keys, 1)?;
+        let holder = |record: &Record| {
             Ok(Holder {
-                id: row.get::<String>(0)?.into(),
-                expires: optional(row, 1)?,
-                disabled: row.get::<i64>(2)? != 0,
+                id: record.text("id")?.into(),
+                expires: record.optional("expires")?.map(Into::into),
+                disabled: record.int("disabled")? != 0,
             })
-        })?;
-        Ok(found.into_iter().next())
+        };
+        found.first().map(holder).transpose()
     }
     fn has(&self, grant: &Grant) -> Result<bool> {
-        let sql = "SELECT object, relation, user FROM grants WHERE object = ?1 AND relation = ?2 AND user = ?3";
-        let found = self.select(sql, triple(grant), read_grant)?;
-        Ok(!found.is_empty())
+        Ok(self.get("grants", &grant.place())?.is_some())
     }
     /// Every grant, in order.
     pub fn grants(&self) -> Result<Vec<Grant>> {
-        self.grants_like(&Filter::default(), None, usize::MAX >> 1)
+        self.grants_like(&Filter::default(), None, usize::MAX)
     }
     /// Those of key `id`, in order.
     pub fn grants_of(&self, id: &str) -> Result<Vec<Grant>> {
-        let sql =
-            "SELECT object, relation, user FROM grants WHERE user = ?1 ORDER BY object, relation";
-        self.select(sql, [text(&format!("key:{id}"))], read_grant)
+        let found = self.first(&to(&format!("key:{id}"))?, usize::MAX)?;
+        found.iter().map(Grant::of).collect()
     }
     /// Whether key `id` may read anything: the Datashed, or some Flow in it.
     fn reads(&self, id: &str) -> Result<bool> {
         // By the model, only these relations give `reader`, each on its own object at least.
-        let sql = "SELECT object FROM grants WHERE user = ?1 AND relation IN ('admin', 'writer', 'reader') LIMIT 1";
-        let found = self.select(sql, [text(&format!("key:{id}"))], |row| Ok(row.get(0)?))?;
-        Ok((found.iter()).any(|object: &String| self.allows(id, "reader", object)))
+        let gives = ["admin", "writer", "reader"];
+        let mut reads = false;
+        self.pass(&to(&format!("key:{id}"))?, |grant| {
+            reads = gives.contains(&grant.text("relation")?)
+                && self.allows(id, "reader", grant.text("object")?);
+            Ok(!reads)
+        })?;
+        Ok(reads)
     }
     /// The first `limit` that match and come after one, in order.
     pub fn grants_like(
@@ -415,41 +423,39 @@ impl Directory {
         after: Option<&Grant>,
         limit: usize,
     ) -> Result<Vec<Grant>> {
-        let mut values = vec![];
-        let mut sql = "SELECT object, relation, user FROM grants WHERE 1".to_owned();
-        let mut and = |terms: &str, given: &[&str]| {
-            let mut terms = terms.to_owned();
-            for value in given {
-                values.push(text(value));
-                terms = terms.replacen("??", &format!("?{}", values.len()), 1);
-            }
-            sql.push_str(&terms);
-        };
-        if let Some(kind) = filter.object.strip_suffix(':') {
-            and(" AND object >= ??", &[&filter.object]);
-            and(" AND object < ??", &[&format!("{kind};")]);
-        } else if !filter.object.is_empty() {
-            and(" AND object = ??", &[&filter.object]);
-        }
-        if !filter.relation.is_empty() {
-            and(" AND relation = ??", &[&filter.relation]);
-        }
-        if !filter.user.is_empty() {
-            and(" AND user = ??", &[&filter.user]);
-        }
-        if let Some(Grant {
+        let Filter {
             object,
             relation,
             user,
-        }) = after
-        {
-            and(
-                " AND object >= ?? AND (object > ?? OR relation > ?? OR (relation = ?? AND user > ??))",
-                &[object, object, relation, relation, user],
-            );
+        } = filter;
+        let of_type = object.is_empty() || object.ends_with(':');
+        let all = match user.is_empty() {
+            true => Scan::of("grants", "object relation user")?,
+            false => to(user)?,
+        };
+        // Either way, by object and then relation.
+        let mut start = texts([object]);
+        if let Some(after) = after.filter(|after| after.object >= *object) {
+            start = after.place();
+            start.truncate(all.by.len() - all.with.len());
         }
-        sql.push_str(&format!(" ORDER BY object, relation, user LIMIT {limit}"));
-        self.select(&sql, values, read_grant)
+        let mut found = vec![];
+        self.pass(&all.from(start), |grant| {
+            let grant = Grant::of(&grant)?;
+            let within = match of_type {
+                true => grant.object.starts_with(object),
+                false => grant.object == *object,
+            };
+            if !within || found.len() == limit {
+                return Ok(false);
+            }
+            let wanted = relation.is_empty() || grant.relation == *relation;
+            if wanted && after.is_none_or(|after| grant > *after) {
+                found.push(grant);
+            }
+            Ok(true)
+        })?;
+        Ok(found)
     }
 
     /// Whether what `change` names is there, once it is made. An error says why it can't
@@ -575,7 +581,7 @@ impl Directory {
     }
     /// What an OpenFGA `Write` would change, or OpenFGA's error.
     pub fn plan(&self, request: &Value) -> Result<Change, Value> {
-        let draft = Draft {
+        let draft = Planned {
             base: self,
             change: RefCell::default(),
         };
@@ -597,6 +603,20 @@ fn named(request: &Value) -> Value {
         fields.insert(MODEL_ID.into(), FIXED.into());
     }
     request
+}
+/// What a user has, by object and then relation.
+fn to(user: &str) -> Result<Scan> {
+    Ok(Scan::of("grants", "user object relation")?.with(texts([user])))
+}
+impl Read for Directory {
+    fn get(&self, of: &str, key: &[Cell]) -> Result<Option<Record>> {
+        let rows = self.rows.as_ref();
+        rows.map_or(Ok(None), |rows| rows.get(of, key))
+    }
+    fn first(&self, scan: &Scan, limit: usize) -> Result<Vec<Record>> {
+        let rows = self.rows.as_ref();
+        rows.map_or(Ok(vec![]), |rows| rows.first(scan, limit))
+    }
 }
 fn implicit(object: &str, relation: &str) -> bool {
     relation == "datashed" && object.starts_with("flow:")
@@ -634,11 +654,11 @@ impl Store for Directory {
 }
 
 /// Records what a `Write` would do. It reads all it needs before it does any.
-struct Draft<'a> {
+struct Planned<'a> {
     base: &'a Directory,
     change: RefCell<Change>,
 }
-impl Store for Draft<'_> {
+impl Store for Planned<'_> {
     fn tuple(
         &self,
         store: &str,
@@ -658,7 +678,7 @@ impl Store for Draft<'_> {
         self.base.latest_model(store)
     }
 }
-impl StoreMut for Draft<'_> {
+impl StoreMut for Planned<'_> {
     fn put_tuple(
         &self,
         _: &str,
@@ -690,56 +710,19 @@ impl StoreMut for Draft<'_> {
     }
 }
 
-/// Bind text, or null, in order from the first parameter, and run.
-fn run(conn: &Arc<Connection>, sql: &str, values: impl IntoIterator<Item = Cell>) -> Result<()> {
-    let mut statement = conn.prepare(sql)?;
-    for (index, value) in values.into_iter().enumerate() {
-        statement.bind_at((index + 1).try_into()?, value)?;
-    }
-    statement.run_ignore_rows()?;
-    Ok(())
-}
-fn text(text: &str) -> Cell {
-    Cell::build_text(text.to_owned())
-}
-
-fn triple(grant: &Grant) -> [Cell; 3] {
-    [&grant.object, &grant.relation, &grant.user].map(|part| text(part))
-}
-
 /// Make a change that has been checked.
-pub(crate) fn store(conn: &Arc<Connection>, change: &Change) -> Result<()> {
+pub(crate) fn store(draft: &mut Draft<impl Read>, change: &Change) -> Result<()> {
     for deleted in &change.deletes {
-        run(
-            conn,
-            "DELETE FROM grants WHERE object = ?1 AND relation = ?2 AND user = ?3",
-            triple(deleted),
-        )?;
-    }
-    for id in change.keys.keys() {
-        run(conn, "DELETE FROM api_keys WHERE id = ?1", [text(id)])?;
+        draft.delete(&Record::new("grants", deleted.place())?)?;
     }
     for (id, key) in &change.keys {
-        let Some(key) = key else { continue };
-        run(
-            conn,
-            "INSERT INTO api_keys (id, verifier, name, attributes, expires, disabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            [
-                text(id),
-                text(&key.verifier),
-                text(&key.name),
-                text(&serde_json::to_string(&key.attributes)?),
-                key.expires.as_deref().map_or(Cell::Null, text),
-                Cell::from_i64(key.disabled.into()),
-            ],
-        )?;
+        match key {
+            Some(key) => draft.put(key.record(id)?)?,
+            None => draft.delete(&Record::new("api_keys", texts([id]))?)?,
+        }
     }
     for written in &change.writes {
-        run(
-            conn,
-            "INSERT INTO grants (object, relation, user) VALUES (?1, ?2, ?3)",
-            triple(written),
-        )?;
+        draft.put(Record::new("grants", written.place())?)?;
     }
     Ok(())
 }
@@ -882,7 +865,7 @@ mod tests {
         let genesis = turso::State::genesis_schema(ID, SCHEMA)?.writable()?;
         let conn = genesis.connection();
         Directory::open(conn.clone())?.accepts(&change)?;
-        store(conn, &change)?;
+        turso::rows::decide(ID, conn, |draft| store(draft, &change))?;
         Directory::open(conn.clone())
     }
 
@@ -931,6 +914,60 @@ mod tests {
             prop_assert_eq!(gate.decide(&auth, Some(&stranger), []), Err(Refusal::Unauthenticated));
             prop_assert_eq!(gate.reads(&auth, Some(&stranger)), Err(Refusal::Unauthenticated));
         }
+    }
+
+    /// A page of grants has those that match and come after a place, whether or not that is a grant.
+    #[test]
+    fn pages_have_what_matches() {
+        let grant = |(object, relation, user): (usize, usize, usize)| Grant {
+            object: [DATASHED, "flow:a", "flow:a1", "flow:b"][object].into(),
+            relation: RELATIONS[relation].into(),
+            user: format!("key:{user:016x}"),
+        };
+        let one = || (0..4usize, 0..RELATIONS.len(), 0..3usize).prop_map(grant);
+        // An object or a type of it, a relation, and a user, or any.
+        let filter = (one(), 0..3usize, any::<bool>(), any::<bool>()).prop_map(
+            |(grant, object, relation, user)| Filter {
+                object: match object {
+                    0 => String::new(),
+                    1 => format!("{}:", grant.object.split_once(':').unwrap().0),
+                    _ => grant.object,
+                },
+                relation: if relation {
+                    grant.relation
+                } else {
+                    String::new()
+                },
+                user: if user { grant.user } else { String::new() },
+            },
+        );
+        let asked = (filter, prop::option::of(one()), 0..8usize);
+        let asked = prop::collection::vec(asked, 32);
+        let granted = prop::collection::btree_set(one(), 0..24);
+        let cases = std::env::var("PROPTEST_CASES").ok();
+        let cases = cases.and_then(|cases| cases.parse().ok()).unwrap_or(32);
+        proptest!(ProptestConfig::with_cases(cases), |(granted in granted, asked in asked)| {
+            let keys = (0..3).map(|n| format!("{n:016x}"));
+            let directory = after(Change {
+                keys: keys.map(|id| (id.clone(), Some(key(&id)))).collect(),
+                deletes: vec![],
+                writes: granted.iter().cloned().collect(),
+            });
+            let directory = directory.unwrap();
+            for (filter, after, limit) in asked {
+                let matches = |grant: &&Grant| {
+                    let Filter { object, relation, user } = &filter;
+                    (object.is_empty() || grant.object == *object
+                        || object.ends_with(':') && grant.object.starts_with(object))
+                        && (relation.is_empty() || grant.relation == *relation)
+                        && (user.is_empty() || grant.user == *user)
+                        && after.as_ref().is_none_or(|after| *grant > after)
+                };
+                let wanted: Vec<_> = granted.iter().filter(matches).take(limit).cloned().collect();
+                let found = directory.grants_like(&filter, after.as_ref(), limit).unwrap();
+                prop_assert_eq!(found, wanted);
+            }
+        });
     }
 
     /// Whatever breaks a rule changes nothing.

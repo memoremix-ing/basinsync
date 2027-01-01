@@ -567,10 +567,9 @@ impl Stager {
                 Some(database) => database,
                 none => none.insert(auth_genesis()?),
             };
-            changes.then(
-                database
-                    .transaction_at(&state.milestone + 1u8, |conn| auth::store(conn, change))?,
-            )?;
+            changes.then(database.transaction_at(&state.milestone + 1u8, |conn| {
+                crate::turso::rows::decide(auth::ID, conn, |draft| auth::store(draft, change))
+            })?)?;
             // However the next changes them.
             state.auth = Arc::new(Directory::open(database.snapshot()?.connect()?)?);
             let mut chunks = event::FlowChunks::new(&[])?;

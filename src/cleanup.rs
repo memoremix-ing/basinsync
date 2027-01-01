@@ -138,23 +138,15 @@ impl Heap {
     }
     /// Nodes with no edge, after one in order.
     pub(crate) fn idle(&self, rows: &impl Read, after: &str, limit: usize) -> Result<Vec<Record>> {
-        let (mut found, mut after) = (vec![], after.to_owned());
-        loop {
-            let nodes = Scan::of(self.nodes, "id")?.after(texts([&after]));
-            let page = rows.first(&nodes, limit)?;
-            let Some(last) = page.last() else {
-                return Ok(found);
-            };
-            after = last.text("id")?.to_owned();
-            for node in page {
-                if self.is_idle(rows, node.text("id")?)? {
-                    found.push(node);
-                    if found.len() == limit {
-                        return Ok(found);
-                    }
-                }
+        let nodes = Scan::of(self.nodes, "id")?.after(texts([after]));
+        let mut found = vec![];
+        rows.pass(&nodes, |node| {
+            if found.len() < limit && self.is_idle(rows, node.text("id")?)? {
+                found.push(node);
             }
-        }
+            Ok(found.len() < limit)
+        })?;
+        Ok(found)
     }
     /// Forget those of these nodes that have no edge.
     pub(crate) fn forget(&self, draft: &mut Draft<impl Read>, nodes: &[String]) -> Result<()> {
@@ -271,17 +263,10 @@ fn look(rows: &impl Read, tasks: usize, nodes: usize) -> Result<Work> {
             viewpoint: task.text("viewpoint")?.into(),
         });
     }
-    let mut after = texts([""]);
-    while work.freed.len() < nodes || work.detaching.len() < nodes {
-        let queue = Scan::of(USERSPACE.nodes, "freed id")?.after(after);
-        let page = rows.first(&queue, PAGE)?;
-        let Some(last) = page.last() else { break };
-        after = texts([last.text("freed")?, last.text("id")?]);
-        for node in page {
-            let id = node.text("id")?;
-            if USERSPACE.retains(rows, id)? {
-                continue;
-            }
+    let freed = Scan::of(USERSPACE.nodes, "freed id")?.after(texts([""]));
+    rows.pass(&freed, |node| {
+        let id = node.text("id")?;
+        if !USERSPACE.retains(rows, id)? {
             let alone = USERSPACE.held(rows, id, 1)?.is_empty();
             let found = if alone {
                 &mut work.freed
@@ -297,12 +282,10 @@ fn look(rows: &impl Read, tasks: usize, nodes: usize) -> Result<Work> {
                 });
             }
         }
-    }
+        Ok(work.freed.len() < nodes || work.detaching.len() < nodes)
+    })?;
     Ok(work)
 }
-/// Rows to read at once of a queue.
-pub(crate) const PAGE: usize = if cfg!(test) { 2 } else { 256 };
-
 pub fn now() -> Result<String> {
     Ok(time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?)
 }
