@@ -1,7 +1,8 @@
 #![allow(dead_code)] // each includer uses part of it
 //! An in-process S3 for model-based tests. Several buckets, one per simulated
 //! server, share one store, and a gate holds every object request on keys under
-//! the given prefixes until the test releases it. Writes and conditions follow
+//! the given prefixes until the test releases it. A LIST counts as one on `?` and
+//! its prefix. Writes and conditions follow
 //! S3: a PUT honours `If-None-Match: *` and `If-Match`, reads honour `If-Match`
 //! and `If-None-Match`, and zero bytes take the empty MD5 ETag.
 //!
@@ -33,6 +34,7 @@ pub enum Kind {
     PutMatch,
     Head,
     Get,
+    List,
     Other,
 }
 
@@ -81,6 +83,7 @@ impl Held {
 /// When every object was last modified.
 const MODIFIED: &str = "Thu, 01 Jan 2026 00:00:00 GMT";
 
+#[derive(Clone)]
 pub struct Object {
     pub bytes: Vec<u8>,
     pub etag: String,
@@ -330,6 +333,30 @@ struct Shared {
     prefixes: Vec<String>,
 }
 
+impl Shared {
+    fn gates(&self, key: &str) -> bool {
+        self.prefixes.iter().any(|prefix| key.starts_with(prefix))
+    }
+}
+
+/// What the test says to do with a request, unless it drops it, as a crashed server's.
+async fn hold(
+    gate: &mpsc::UnboundedSender<Held>,
+    kind: Kind,
+    key: String,
+    body: Bytes,
+) -> Option<Verdict> {
+    let (release, released) = oneshot::channel();
+    let held = Held {
+        kind,
+        key,
+        body,
+        release,
+    };
+    gate.send(held).ok()?;
+    released.await.ok()
+}
+
 async fn object(
     State(shared): State<Arc<Shared>>,
     method: Method,
@@ -340,32 +367,20 @@ async fn object(
     let Some(gate) = shared.gates.get(&bucket) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let gated = shared.prefixes.iter().any(|prefix| key.starts_with(prefix));
-    let verdict = if gated {
-        let kind = match method {
-            Method::PUT if headers.contains_key(header::IF_NONE_MATCH) => Kind::PutNew,
-            Method::PUT if headers.contains_key(header::IF_MATCH) => Kind::PutMatch,
-            Method::HEAD => Kind::Head,
-            Method::GET => Kind::Get,
-            _ => Kind::Other,
-        };
-        let (release, released) = oneshot::channel();
-        let held = Held {
-            kind,
-            key: key.clone(),
-            body: body.clone(),
-            release,
-        };
-        if gate.send(held).is_err() {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        // A crashed server's request is dropped, never served.
-        match released.await {
-            Ok(verdict) => verdict,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    } else {
-        Verdict::Serve
+    let kind = match method {
+        Method::PUT if headers.contains_key(header::IF_NONE_MATCH) => Kind::PutNew,
+        Method::PUT if headers.contains_key(header::IF_MATCH) => Kind::PutMatch,
+        Method::HEAD => Kind::Head,
+        Method::GET => Kind::Get,
+        _ => Kind::Other,
+    };
+    let gated = shared.gates(&key);
+    let verdict = match gated {
+        true => match hold(gate, kind, key.clone(), body.clone()).await {
+            Some(verdict) => verdict,
+            None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        false => Verdict::Serve,
     };
     let (verdict, landing) = match verdict {
         Verdict::Land { stored, answer } => (Verdict::Serve, Some((stored, answer))),
@@ -391,8 +406,18 @@ async fn listing(
     Path(bucket): Path<String>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
-    if !shared.gates.contains_key(&bucket) {
+    let Some(gate) = shared.gates.get(&bucket) else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let key = format!("?{}", query.get("prefix").map_or("", String::as_str));
+    if shared.gates(&key) {
+        match hold(gate, Kind::List, key, Bytes::new()).await {
+            Some(Verdict::Fail { .. }) => {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            Some(_) => {}
+            None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
     }
     shared.store.lock().unwrap().list(&bucket, &query)
 }

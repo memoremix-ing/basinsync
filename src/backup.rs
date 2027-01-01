@@ -114,7 +114,7 @@ pub(crate) async fn internal(
     complete.await.context("backup handler stopped")?
 }
 
-async fn publish_roots(
+pub(crate) async fn publish_roots(
     bucket: &Bucket,
     snapshot: &Snapshot,
     cache: &mut crate::kernel::roots::Cache,
@@ -194,7 +194,7 @@ impl Cadence {
 
 /// What calls for a backup.
 #[derive(Clone, Copy)]
-enum Urgency<'a> {
+pub(crate) enum Urgency<'a> {
     Cadence(&'a Cadence),
     /// The last before shutdown.
     Final,
@@ -203,7 +203,7 @@ enum Urgency<'a> {
 }
 
 #[tracing::instrument(skip_all, name = "backup")]
-async fn backup_graph(
+pub(crate) async fn backup_graph(
     bucket: &Bucket,
     snapshot: &Snapshot,
     queue: &tokio::sync::mpsc::Sender<crate::kernel::Request>,

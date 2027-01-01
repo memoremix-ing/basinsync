@@ -12,6 +12,8 @@ use branching::text;
 use num_bigint::BigUint;
 
 #[cfg(test)]
+mod mbt;
+#[cfg(test)]
 mod tests;
 
 fn first<T>(found: Vec<T>) -> Option<T> {

@@ -21,6 +21,8 @@ pub mod follower;
 pub mod heap;
 pub mod json0;
 pub mod lexidecimal;
+#[cfg(test)]
+mod mbt;
 pub mod object_read;
 pub mod promotion;
 pub mod range_get;

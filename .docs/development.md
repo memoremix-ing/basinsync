@@ -34,7 +34,7 @@ both read them. Dependencies build optimized in the dev profile. Set
 `specs/` holds the protocols' Quint specs; change a protocol there before the
 server. The checks need the Quint CLI (`quint`, 0.33) on `PATH`: `specs/check.py`
 checks types, invariants, witnesses, mutants, and the proof of a spec that has one, and records what passed in
-`specs/evidence.json`. That takes about 45 minutes from nothing, and nothing for a spec that hasn't changed since. Five
+`specs/evidence.json`. That takes about 45 minutes from nothing, and nothing for a spec that hasn't changed since. These
 drivers replay the specs' traces against this server, comparing state after
 every step:
 
@@ -48,16 +48,25 @@ every step:
   backup's reservation into its `commitkernel` event, so the driver leaves
   reservations out of the Timeline it compares and numbers Milestones as the
   spec does;
+- `src/turso/compaction/mbt/` runs `specs/leases_server.qnt`, `compaction_server.qnt`, and
+  `branching_server.qnt` against the events that append, commit, branch, and compact, each
+  prepared by one state and replayed by another, and `compaction_server.qnt` also against
+  BulkOrders and markers in S3;
+- `src/kernel/compaction/mbt.rs` runs `specs/kernel_server.qnt` against two servers that
+  publish, back up, compact the Basin, and recover, stopping them between two of their
+  requests to S3 where the spec has one wait or crash. It drives the library, not a
+  `Worker`, and has them recover from the Timeline alone;
 - `rsocket/src/connection/mbt.rs` runs `specs/rsocket.qnt` against two of the
   `rsocket/` crate's connections, from each of the spec's starting states;
 - `rsocket/typescript/traces.test.ts` does the same with the TypeScript client's
   `Connection`, which plays both roles there.
 
-The Epilogue and Timeline drivers share an in-process S3 (`src/fake_s3.rs`) that holds requests
-until the trace's step releases them. A `*_server.qnt` module pins the choices
-the server makes deterministically. `BASINSYNC_MBT_TRACES` (default 20)
+The Epilogue, Timeline, and compaction drivers share an in-process S3 (`src/fake_s3.rs`), which can hold requests
+until the trace's step releases them. A mutant with `"replay"` in `tests/mutants.json` breaks a rule of a spec, and
+both its own test and that replay must catch it. A `*_server.qnt` module pins the choices
+the server makes deterministically. `BASINSYNC_MBT_TRACES` (default 10 or 20)
 deepens these runs and `QUINT_SEED` reproduces one; the pipeline's take about
-a second a trace.
+a second a trace, and the kernel's two.
 
 At their end the client suites follow each Timeline from its `ingestrows` alone with `tests/clients/rows.ts`, a reader that
 shares nothing with the server's, and compare every state that events claim. The library's own tests also count all rows after each event, and

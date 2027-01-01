@@ -6,7 +6,8 @@ Usage: scripts/mutants.py [--all] [--jobs N] [NAME-SUBSTRING...]
 Each mutant lists exact replacements, each matching its file exactly once, and the tests
 that must fail with them applied: "cargo" or "bun" arguments, or "scenarios" as [suite, label
 substring], where every matching scenario of tests/clients/<suite>.ts must fail. Add a
-mutant here with each new test, showing the test fails when its behavior breaks.
+mutant here with each new test, showing the test fails when its behavior breaks. One with
+"replay" breaks a rule of a spec, and is judged once more by that replay of the spec's traces.
 
 One build has all the Rust mutants. In a copy of the repository under .local/mutants, each
 function that some mutants change has a body for each of them, and the environment's MUTANT
@@ -23,6 +24,7 @@ those of their tests are the same. Other code that the tests run may have change
 before relying on the result.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -225,19 +227,42 @@ class Load:
                 process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                            text=True, errors="replace", start_new_session=True)
                 running.add(process)
+            ended = []
+
+            def end(why):
+                ended.append(why)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            late = threading.Timer(timeout, end, ["timeout"])
+            late.start()
             try:
-                out, code = process.communicate(timeout=timeout)[0], process.returncode
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                out, code = process.communicate()[0], "timeout"
+                lines = []
+                for line in process.stdout:
+                    lines.append(line)
+                    # One failure is enough to catch a mutant, and another test may never end with it.
+                    if env.get("MUTANT") and not ended and re.match(r"test \S+ \.\.\. FAILED$", line):
+                        end(101)
+                code = process.wait()
             finally:
+                late.cancel()
+                process.stdout.close()
                 with starting:
                     running.discard(process)
-            return code, out, time.monotonic() - started
+            return ended[0] if ended else code, "".join(lines), time.monotonic() - started
         finally:
             with self.changed:
                 self.free += weight
                 self.changed.notify_all()
+
+
+def listed():
+    """Every mutant, and again those that a replay must catch too."""
+    for mutant in json.loads((ROOT / "tests" / "mutants.json").read_text(encoding="utf-8")):
+        replay = mutant.pop("replay", None)
+        yield mutant
+        if replay:
+            own = {"name": mutant["name"] + " (replay)", "edits": mutant["edits"]}
+            yield {**own, "cargo": ["test", "--locked", "--lib", replay]}
 
 
 def key(mutant):
@@ -322,8 +347,20 @@ def test(load, builds, mutant, timeout, whole=False, **env):
         weight = 1 if target == "lib" else 4
         code, out, took = load.run(room(weight), [builds.programs[package, target], *filters], cwd, timeout, **env)
     ran = sum(int(n) for n in re.findall(r"^running (\d+) test", out, re.M))
-    ended = code == "timeout" or "test result" in out or "panicked" in out or (isinstance(code, int) and code < 0)
+    signs = ("test result", "panicked", "... FAILED")
+    ended = code == "timeout" or any(sign in out for sign in signs) or (isinstance(code, int) and code < 0)
     return code != 0 and ended, f"exited {code}" if ended else "did not run:\n" + out[-1500:], took, ran
+
+
+def imported(specs):
+    """These specs, and all that they import."""
+    known, left = set(), list(specs)
+    while left:
+        spec = left.pop()
+        if spec not in known:
+            known.add(spec)
+            left += re.findall(r'from "\./(\w+)"', (ROOT / "specs" / f"{spec}.qnt").read_text(encoding="utf-8"))
+    return sorted(known)
 
 
 def sources(mutant):
@@ -343,6 +380,10 @@ def sources(mutant):
             path = f"{base}src/{'/'.join(parts)}.rs"
             if (ROOT / path).is_file():
                 found.append(path)
+                if "/mbt" in path:  # and the specs that it replays, and what it shares with others
+                    specs = re.findall(r'"(\w+_server)"', (ROOT / path).read_text(encoding="utf-8"))
+                    found.extend(f"specs/{spec}.qnt" for spec in imported(specs))
+                    found.append(path[:path.index("/mbt")] + "/mbt.rs")
                 break
             parts.pop()
     # The crate's own, if the filter names no module.
@@ -373,7 +414,7 @@ def main():
     began = time.monotonic()
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, stop)
-    everything = json.loads((ROOT / "tests" / "mutants.json").read_text(encoding="utf-8"))
+    everything = list(listed())
     mutants = {n: m for n, m in enumerate(everything, 1) if not args.names or any(a in m["name"] for a in args.names)}
     record = evidence()
     known = set(json.loads(record.read_text())) if record.exists() else set()

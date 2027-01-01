@@ -10,7 +10,8 @@ and converged on 2026-12-10; change a protocol here before changing the server.
   recovery;
 - `heap.qnt`: reservations, sweeping, reclamation, marking, promotion, signs, and what a
   compaction releases;
-- `heap_server.qnt` and `timeline_server.qnt`: the Heap and Timeline narrowed to
+- `heap_server.qnt`, `timeline_server.qnt`, `leases_server.qnt`, `compaction_server.qnt`,
+  `branching_server.qnt`, and `kernel_server.qnt`: the specs of the same names narrowed to
   the choices this server makes deterministically, for the `quint-connect`
   drivers that replay them against it (`../.docs/development.md` lists them);
 - `rsocket.qnt`: one RSocket connection, following `../docs/rsocket.md`; no clean
@@ -32,17 +33,15 @@ and converged on 2026-12-10; change a protocol here before changing the server.
 - `leases.qnt`: Heap nodes that a Flow's events rely on before any CommitMarker, and the
   compaction that releases them, but for those that a kept range needs, following
   `../docs/lease-protocol.md`. It takes the pipeline from `deltaflow.qnt` and reclamation
-  from `heap.qnt`, and has no driver or clean room yet;
+  from `heap.qnt`, and has no clean room yet;
 - `compaction.qnt`: compacting a Flow, following `../docs/compaction-protocol.md`: rounds,
   the ranges that locks keep, erasure tasks that shorten BulkOrders on either side, DELETEs
   and uploads that land late, tombstones, and servers that stop between any two steps. It
-  leaves leases to `leases.qnt` and freed nodes to `heap.qnt`, and has no driver or clean
-  room yet;
+  leaves leases to `leases.qnt` and freed nodes to `heap.qnt`, and has no clean room yet;
 - `branching.qnt`: branches of a Flow, and branches of those, following
   `../docs/branching-protocol.md`: branch points with no marker after them yet, what each
   branch can still read, its first marker, and compactions that keep what is locked until
-  it no longer is. It takes erasing a range as one step, and has no driver or clean room
-  yet;
+  it no longer is. It takes erasing a range as one step, and has no clean room yet;
 - `branch_leases.qnt`: what the states and events of branches, and of a branch of a branch,
   refer to, following `../docs/branching-protocol.md` and `../docs/lease-protocol.md`: markers
   that leave nodes to leases, nodes that events drop, first markers, and compactions of any of
@@ -51,7 +50,7 @@ and converged on 2026-12-10; change a protocol here before changing the server.
 - `kernel.qnt`: compacting the Basin's own Timeline, Analogue, and backups, following
   `../docs/kernel-compaction-protocol.md`: servers that race, start, and stall meanwhile,
   writes whose outcome was never heard, damaged backups, and uploads that land late. It has
-  no driver or clean room yet;
+  no clean room yet;
 - `orders.qnt`: that enough happens, where the others check that nothing wrong does. Once
   servers stop failing, every client event reaches a BulkOrder, and the servers then stop
   journaling too. It follows `../docs/basin-backup.md`;

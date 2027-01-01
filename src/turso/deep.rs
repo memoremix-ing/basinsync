@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    analogue::Sealed,
     archive::Change,
     batch, cleanup,
     deltaflow::{Append, Leases, Request, encode},
@@ -8,12 +9,45 @@ use crate::{
     heap, kernel, timeline,
 };
 use anyhow::Context;
+use num_bigint::BigUint;
 use std::collections::BTreeSet;
+
+/// One server's S3.
+pub(crate) struct Store {
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) fake: crate::fake_s3::Fake,
+    pub(crate) bucket: s3::Bucket,
+}
+impl Store {
+    pub(crate) fn new() -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (fake, gates) = crate::fake_s3::Fake::start(&runtime, &[], &["s"]);
+        let bucket = fake.bucket(&gates["s"].0);
+        Self {
+            runtime,
+            fake,
+            bucket,
+        }
+    }
+    /// Returns the ETag of a Flow's BulkOrder.
+    pub(super) fn upload(
+        &self,
+        flow: &str,
+        revision: uuid::Uuid,
+        sealed: &Sealed,
+    ) -> Result<String> {
+        let prefix = flow_orders::prefix(flow, &revision);
+        let create = crate::analogue::create(&self.bucket, &prefix, sealed);
+        self.runtime.block_on(create)
+    }
+}
 
 pub(super) struct World {
     pub(super) writer: timeline::Stager,
     pub(super) replay: timeline::State,
     pub(super) snapshot: Option<timeline::Snapshot>,
+    /// Where events and BulkOrders go, if anything is to read them.
+    pub(super) store: Option<Store>,
     /// Every event so far.
     log: Vec<Vec<u8>>,
 }
@@ -23,6 +57,7 @@ impl World {
             writer: timeline::State::default().into_stager(),
             replay: timeline::State::default(),
             snapshot: None,
+            store: None,
             log: vec![],
         }
     }
@@ -38,6 +73,10 @@ impl World {
     pub(super) fn apply(&mut self, prepared: timeline::Prepared) -> Result<()> {
         self.snapshot = Some(prepared.snapshot());
         self.log.push(prepared.bytes().to_vec());
+        if let Some(store) = &self.store {
+            let key = timeline::key(prepared.milestone())?;
+            store.fake.store().place(key, prepared.bytes().to_vec());
+        }
         self.replay
             .apply_entry(prepared.milestone().clone(), prepared.bytes())
     }
@@ -59,46 +98,80 @@ impl World {
         flow: &str,
         deltas: Vec<(Option<Leases>, Vec<u8>)>,
     ) -> Result<()> {
+        let event = Self::event()?;
+        let deltas = deltas.into_iter().map(|(leases, strength)| Append {
+            events: vec![event.clone()],
+            leases,
+            strength,
+            ..Default::default()
+        });
+        let accepted = self.deliver(flow, deltas.collect())?;
+        assert!(accepted);
+        Ok(())
+    }
+    pub(super) fn event() -> Result<Vec<u8>> {
+        envbuf::nest(&envbuf::wrap(b"event")?)
+    }
+    /// Append deltas that begin where the Flow ends, and give each a BulkOrder of its own.
+    /// Returns whether they were accepted.
+    pub(super) fn deliver(&mut self, flow: &str, deltas: Vec<Append>) -> Result<bool> {
+        if !self.append(flow, deltas)? {
+            return Ok(false);
+        }
+        for sealed in self.order(flow, 1)? {
+            let etag = match &self.store {
+                Some(store) => store.upload(flow, self.revision(flow)?, &sealed)?,
+                None => "\"order\"".into(),
+            };
+            self.complete(flow, &sealed.index.lowest, etag)?;
+        }
+        Ok(true)
+    }
+    pub(super) fn revision(&self, flow: &str) -> Result<uuid::Uuid> {
+        flow_revision(self.db().connection(), flow)?.context("no such Flow")
+    }
+    /// The same, without BulkOrders.
+    pub(super) fn append(&mut self, flow: &str, deltas: Vec<Append>) -> Result<bool> {
         let mut draft = batch::Draft::default();
-        for (leases, strength) in deltas {
+        for delta in deltas {
             let at = draft.tail(flow, &self.writer)?.context("no such Flow")?.at;
             let append = Append {
                 update: (&at.milestone + 1u8).to_bytes_be(),
                 at,
-                events: vec![envbuf::nest(&envbuf::wrap(b"event")?)?],
-                leases,
-                strength,
+                ..delta
             };
             let request = Request::decode(encode(&BTreeMap::from([(flow.into(), append)]))?)?;
-            let verdict = draft.append(request, &self.writer)?;
-            assert_eq!(verdict, batch::Verdict::Accepted);
+            if draft.append(request, &self.writer)? != batch::Verdict::Accepted {
+                return Ok(false);
+            }
         }
         let prepared = self.writer.prepare_batch(&draft)?;
         self.apply(prepared)?;
+        Ok(true)
+    }
+    /// Index BulkOrders of all that a Flow has and the index does not, none of more than
+    /// `target` bytes that could have less.
+    pub(super) fn order(&mut self, flow: &str, target: usize) -> Result<Vec<Sealed>> {
         let source = flow_orders::Source::of(self.snapshot.as_ref().unwrap())?;
-        let sealed = source.plan(flow, 1)?;
-        let planned = sealed.iter().map(|sealed| Planned::of(flow, sealed));
-        let planned: Vec<_> = planned.collect();
-        let done = planned.iter().map(|planned| {
-            let lowest = planned.manifest.lowest.clone();
-            (flow.into(), lowest, "\"order\"".into())
-        });
-        let done = done.collect();
-        for change in [
-            Change::Plan {
-                flows: planned,
-                basin: vec![],
-            },
-            Change::Complete {
-                flows: done,
-                basin: vec![],
-            },
-        ] {
-            let change = kernel::Operation::Orders(change);
-            let (prepared, _) = self.writer.prepare_kernel(change)?;
-            self.apply(prepared)?;
-        }
-        Ok(())
+        let sealed = source.plan(flow, target)?;
+        let flows = sealed.iter().map(|sealed| Planned::of(flow, sealed));
+        self.orders(Change::Plan {
+            flows: flows.collect(),
+            basin: vec![],
+        })?;
+        Ok(sealed)
+    }
+    /// Record that the object of a BulkOrder is there.
+    pub(super) fn complete(&mut self, flow: &str, lowest: &BigUint, etag: String) -> Result<()> {
+        self.orders(Change::Complete {
+            flows: vec![(flow.into(), lowest.clone(), etag)],
+            basin: vec![],
+        })
+    }
+    fn orders(&mut self, change: Change) -> Result<()> {
+        let change = kernel::Operation::Orders(change);
+        let (prepared, _) = self.writer.prepare_kernel(change)?;
+        self.apply(prepared)
     }
     fn request(flow: &str, nodes: Vec<heap::Node>) -> heap::Request {
         heap::tests::held(heap::tests::stage(flow, Viewpoint::first().next()), nodes)

@@ -481,6 +481,8 @@ impl Rounds {
 }
 
 #[cfg(test)]
+mod mbt;
+#[cfg(test)]
 mod tests {
     use super::*;
 

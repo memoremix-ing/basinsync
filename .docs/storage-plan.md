@@ -244,12 +244,12 @@ Each is a PR, with every check of the *development notes*[~][development].
 | --- | --- | --- |
 | 1, done | Write `ingestrows` beside the pages, with the schema apart | In every test, each event replayed from its rows gives what its pages give, in all tables. The spike never saw two: `kernel_compactions` and the kernel's `bulk_orders`. Random changes of schema among edits of rows replay, undo, and add up |
 | 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
-| 3 | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
+| 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
 | 4 | The interface, over Turso, then one rule at a time with its proof, beside its SQL. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite |
 | 5 | redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 The third comes before the port because it guards it: the port rewrites the rules that delete data, and the *specs of
-those*[~][diy/0zgf/261230-test-suite-audit] aren't tied to the server yet.
+those*[~][diy/0zgf/261230-test-suite-audit] weren't tied to the server before.
 
 ## Replay without pages
 
