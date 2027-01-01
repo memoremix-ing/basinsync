@@ -6,11 +6,8 @@ use std::{
 };
 use turso_core::{
     Buffer, CheckpointMode, Completion, ConnectOpts, Connection, Database, File, IO, OpenFlags,
-    OpenOptions, SqliteDialect, StepResult, Value,
-    mvcc::persistent_storage::{
-        DurableStorage, Storage,
-        logical_log::{LOG_HDR_SIZE, LogTxFrameInfo},
-    },
+    OpenOptions, SqliteDialect, Value,
+    mvcc::persistent_storage::{DurableStorage, Storage},
 };
 
 mod cleanup;
@@ -30,134 +27,8 @@ pub const VERSION: &str = "0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88"
 pub const PAGE_SIZE: usize = 16384;
 pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); CREATE TABLE flows (id TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), source TEXT, source_milestone TEXT, source_strength BLOB); CREATE INDEX flows_source ON flows(source, source_milestone, id); CREATE TABLE flow_tails (flow TEXT PRIMARY KEY NOT NULL, milestone TEXT NOT NULL, update_id BLOB NOT NULL, strength BLOB NOT NULL, coordinate TEXT NOT NULL, crc32c TEXT NOT NULL, compacted TEXT NOT NULL DEFAULT '0zg0', compacted_coordinate TEXT NOT NULL DEFAULT '0', compacted_crc32c TEXT NOT NULL DEFAULT '00000000'); CREATE TABLE bulk_orders (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, update_id BLOB NOT NULL, manifest BLOB NOT NULL, etag TEXT NOT NULL DEFAULT '', PRIMARY KEY (flow, lowest)); CREATE INDEX bulk_orders_etag ON bulk_orders (etag, flow, lowest); CREATE TABLE flow_locks (holder TEXT PRIMARY KEY NOT NULL, target TEXT NOT NULL, milestone TEXT NOT NULL, created DATETIME NOT NULL); CREATE INDEX flow_locks_target ON flow_locks (target, milestone, holder); CREATE TABLE marker_ranges (flow TEXT NOT NULL, downstream TEXT NOT NULL, upstream TEXT NOT NULL, blob_offset INTEGER NOT NULL CHECK(blob_offset>=0), content_length INTEGER NOT NULL CHECK(content_length>=0), sha384 TEXT NOT NULL, covers TEXT NOT NULL, weakest BLOB, strongest BLOB, PRIMARY KEY(flow, downstream)); CREATE INDEX marker_ranges_upstream ON marker_ranges(upstream); CREATE TABLE userspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL, etag TEXT NOT NULL, promoted DATETIME NOT NULL, revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}'); CREATE INDEX userspace_nodes_promotion ON userspace_nodes(promoted,marked); CREATE INDEX userspace_nodes_freed ON userspace_nodes(freed,id); CREATE TABLE sweeping_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL, PRIMARY KEY(flow,viewpoint)); CREATE INDEX sweeping_tasks_prioritized ON sweeping_tasks(prioritized,flow,viewpoint); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE userspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node, retainer), CHECK(retainer<node)); CREATE TABLE staging_areas (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, opened DATETIME NOT NULL, heartbeat DATETIME NOT NULL); CREATE INDEX staging_areas_heartbeat ON staging_areas(heartbeat, flow); CREATE INDEX userspace_edges_retainer ON userspace_edges(retainer, node); CREATE TABLE flow_compactions (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, finished TEXT NOT NULL, floor BLOB NOT NULL); CREATE TABLE compaction_tasks (flow TEXT PRIMARY KEY NOT NULL, viewpoint TEXT NOT NULL, prioritized DATETIME NOT NULL); CREATE INDEX compaction_tasks_prioritized ON compaction_tasks (prioritized, flow); CREATE TABLE kept_ranges (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, after TEXT NOT NULL, through TEXT NOT NULL, weakest BLOB, strongest BLOB, PRIMARY KEY (flow, viewpoint)); CREATE TABLE erasure_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, until TEXT NOT NULL, after TEXT NOT NULL, through TEXT NOT NULL, prioritized DATETIME NOT NULL, PRIMARY KEY (flow, viewpoint)); CREATE INDEX erasure_tasks_prioritized ON erasure_tasks (prioritized, flow, viewpoint); INSERT INTO basin VALUES (1, '0');";
 
-/// It keeps what each transaction logs, which says which rows it touched.
-#[derive(Debug)]
-struct CapturedStorage {
-    inner: Arc<dyn DurableStorage>,
-    frames: Mutex<Vec<Vec<u8>>>,
-}
-impl CapturedStorage {
-    fn take(&self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut *self.frames.lock().unwrap())
-    }
-}
-impl turso_core::mvcc::persistent_storage::DurableStorage for CapturedStorage {
-    fn serialize_row_version(
-        &self,
-        log_record: &mut turso_core::mvcc::database::LogRecord,
-        row_version: &turso_core::mvcc::database::RowVersion,
-        portable_extension: Option<&[u8]>,
-    ) -> turso_core::Result<()> {
-        self.inner
-            .serialize_row_version(log_record, row_version, portable_extension)
-    }
-
-    fn serialize_database_header(
-        &self,
-        log_record: &mut turso_core::mvcc::database::LogRecord,
-        header: &turso_core::storage::sqlite3_ondisk::DatabaseHeader,
-    ) -> turso_core::Result<()> {
-        self.inner.serialize_database_header(log_record, header)
-    }
-
-    fn log_tx(
-        &self,
-        m: turso_core::mvcc::database::LogRecord,
-        on_serialization_complete: Option<
-            &dyn Fn(turso_core::SharedBufferData, LogTxFrameInfo) -> turso_core::Result<()>,
-        >,
-    ) -> turso_core::Result<(turso_core::Completion, u64)> {
-        let capture = |bytes: turso_core::SharedBufferData, info: LogTxFrameInfo| {
-            if let Some(observer) = on_serialization_complete {
-                observer(bytes.clone(), info)?;
-            }
-            let start = if info.logical_start_offset == 0 {
-                LOG_HDR_SIZE
-            } else {
-                0
-            };
-            self.frames
-                .lock()
-                .unwrap()
-                .push(bytes.as_slice()[start..].to_vec());
-            Ok(())
-        };
-        self.inner.log_tx(m, Some(&capture))
-    }
-
-    fn sync(
-        &self,
-        sync_type: turso_core::io::FileSyncType,
-    ) -> turso_core::Result<turso_core::Completion> {
-        self.inner.sync(sync_type)
-    }
-
-    fn update_header(&self) -> turso_core::Result<turso_core::Completion> {
-        self.inner.update_header()
-    }
-
-    fn truncate(
-        &self,
-        checkpointed_through_ts: u64,
-    ) -> turso_core::Result<(
-        turso_core::Completion,
-        turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
-    )> {
-        self.inner.truncate(checkpointed_through_ts)
-    }
-
-    fn reset_to_fresh_header(&self) -> turso_core::Result<turso_core::Completion> {
-        self.inner.reset_to_fresh_header()
-    }
-
-    fn get_logical_log_file(&self) -> Arc<dyn turso_core::File> {
-        self.inner.get_logical_log_file()
-    }
-
-    fn logical_log_offset(&self) -> u64 {
-        self.inner.logical_log_offset()
-    }
-
-    fn should_checkpoint(&self) -> bool {
-        self.inner.should_checkpoint()
-    }
-
-    fn set_checkpoint_threshold(&self, threshold: i64) {
-        self.inner.set_checkpoint_threshold(threshold)
-    }
-
-    fn checkpoint_threshold(&self) -> i64 {
-        self.inner.checkpoint_threshold()
-    }
-
-    fn upgrade_header_for_log_tx(
-        &self,
-        m: &turso_core::mvcc::database::LogRecord,
-    ) -> turso_core::Result<Option<turso_core::Completion>> {
-        self.inner.upgrade_header_for_log_tx(m)
-    }
-
-    fn advance_logical_log_offset_after_success(&self, bytes: u64) -> turso_core::Result<()> {
-        self.inner.advance_logical_log_offset_after_success(bytes)
-    }
-
-    fn discard_pending_log_write(&self) -> turso_core::Result<()> {
-        self.inner.discard_pending_log_write()
-    }
-
-    fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
-        self.inner
-            .restore_logical_log_state_after_recovery(offset, running_crc)
-    }
-
-    fn set_header(&self, header: turso_core::mvcc::persistent_storage::logical_log::LogHeader) {
-        self.inner.set_header(header)
-    }
-}
-
 pub use crate::commits::Location;
 
-/// How strong a lease of the Flow's must be, or none if there is no such Flow.
 /// One version of a database, on disk, or the one that a writer is making.
 pub struct State {
     native: Native,
@@ -194,7 +65,9 @@ impl State {
             "invalid database length"
         );
         ensure!(view.page_size()? == PAGE_SIZE, "expected 16 KiB pages");
-        let native = Native::read(&view)?;
+        let native = Native {
+            conn: view.connect()?,
+        };
         ensure!(
             native.conn.pragma_query("journal_mode")? == vec![vec![Value::build_text("mvcc")]],
             "expected MVCC"
@@ -226,27 +99,13 @@ impl State {
     }
     /// Every Flow, with zero for one that has no commit yet.
     pub fn flows(&self) -> Result<BTreeMap<String, Viewpoint>> {
-        let mut query = self
-            .native
-            .conn
-            .query("SELECT id, viewpoint FROM flows ORDER BY id")?
-            .unwrap();
-        let mut result = BTreeMap::new();
-        loop {
-            match query.step()? {
-                StepResult::Row => {
-                    let row = query.row().unwrap();
-                    result.insert(
-                        row.get::<String>(0)?,
-                        Viewpoint::parse(&row.get::<String>(1)?)?,
-                    );
-                }
-                StepResult::Done => break,
-                StepResult::IO => self.native.io.step()?,
-                other => anyhow::bail!("unexpected query result: {other:?}"),
-            }
-        }
-        Ok(result)
+        use crate::store::{Read, Scan};
+        let flows = self.rows.first(&Scan::of("flows", "id")?, usize::MAX)?;
+        let flow = |flow: &crate::store::Record| {
+            let viewpoint = Viewpoint::parse(flow.text("viewpoint")?)?;
+            Ok((flow.text("id")?.into(), viewpoint))
+        };
+        flows.iter().map(flow).collect()
     }
 
     /// The Flow's latest committed Viewpoint, if it exists and has one.
@@ -279,28 +138,13 @@ impl State {
         crate::commits::location(&self.rows, flow, viewpoint)
     }
 
+    /// Of the last event that changed it.
     pub fn milestone(&self) -> Result<String> {
-        let mut query = self
-            .native
-            .conn
-            .query("SELECT milestone FROM basin WHERE id = 1")?
-            .unwrap();
-        ensure!(
-            matches!(
-                ready_step(&*self.native.io, || query.step())?,
-                StepResult::Row
-            ),
-            "missing applied Milestone"
-        );
-        let value = query.row().unwrap().get::<String>(0)?;
-        ensure!(
-            matches!(
-                ready_step(&*self.native.io, || query.step())?,
-                StepResult::Done
-            ),
-            "duplicate applied Milestone"
-        );
-        Ok(value)
+        let sql = "SELECT milestone FROM basin";
+        let found = self.rows.select(sql, [], |row| Ok(row.get(0)?))?;
+        let [milestone] = <[String; 1]>::try_from(found)
+            .map_err(|found| anyhow::anyhow!("{} applied Milestones", found.len()))?;
+        Ok(milestone)
     }
 }
 
@@ -360,7 +204,7 @@ impl Rows {
     }
 }
 
-/// A branch of a database that no event or backup has, so nothing captures it.
+/// A branch of a database that no event or backup has.
 pub(crate) struct Branch {
     native: Native,
     store: Arc<cow::Store>,
@@ -368,7 +212,7 @@ pub(crate) struct Branch {
 impl Branch {
     pub(crate) fn of(view: Arc<cow::View>, name: &str) -> Result<Self> {
         let store = cow::Store::fork_as(view, name)?;
-        let native = Native::connect_at(store.io(), store.path().into(), false)?;
+        let native = Native::connect(&store)?;
         native.conn.pragma_update("cache_size", -2048)?;
         Ok(Self { native, store })
     }
@@ -392,29 +236,20 @@ impl Branch {
 
 struct Native {
     conn: Arc<Connection>,
-    /// To connect again, unless it only reads.
-    database: Option<Arc<Database>>,
-    io: Arc<dyn IO>,
-    storage: Arc<CapturedStorage>,
 }
 impl Native {
     /// To change what `store` has.
     fn connect(store: &Arc<cow::Store>) -> Result<Self> {
-        Self::connect_at(store.io(), store.path().into(), true)
+        Self::connect_by(store.io(), store.path())
     }
-    fn read(view: &Arc<cow::View>) -> Result<Self> {
-        let (conn, io) = view.open()?;
-        // Never written, as the connection cannot write.
-        let log = io.open_file("unused-log", OpenFlags::default(), false)?;
-        Ok(Self {
-            conn,
-            database: None,
-            storage: Arc::new(CapturedStorage {
-                inner: Arc::new(Storage::new(log, io.clone(), None)),
-                frames: Mutex::default(),
-            }),
-            io,
-        })
+    fn connect_by(io: Arc<dyn IO>, path: &str) -> Result<Self> {
+        let log = io.open_file(&format!("{path}-log"), OpenFlags::default(), false)?;
+        let storage: Arc<dyn DurableStorage> = Arc::new(Storage::new(log, io.clone(), None));
+        // It is checkpointed when a writer says.
+        storage.set_checkpoint_threshold(-1);
+        let options = OpenOptions::new(Arc::new(SqliteDialect)).durable_storage(storage);
+        let conn = Database::open(io, path, options)?.connect(ConnectOpts::new())?;
+        Ok(Self { conn })
     }
     /// Checkpoint, close, and read what `store` then has.
     fn settle(self, store: &Arc<cow::Store>) -> Result<State> {
@@ -423,55 +258,10 @@ impl Native {
         store.seal();
         State::latest_in(store)
     }
-    fn connect_at(io: Arc<dyn IO>, path: String, capture: bool) -> Result<Self> {
-        let log_file = io.open_file(&format!("{path}-log"), OpenFlags::default(), false)?;
-        let storage = Arc::new(CapturedStorage {
-            inner: Arc::new(Storage::new(log_file, io.clone(), None)),
-            frames: Mutex::default(),
-        });
-        storage.set_checkpoint_threshold(-1);
-        let db = Database::open(
-            io.clone(),
-            &path,
-            OpenOptions::new(Arc::new(SqliteDialect)).durable_storage(if capture {
-                storage.clone() as Arc<dyn DurableStorage>
-            } else {
-                storage.inner.clone()
-            }),
-        )?;
-        let conn = db.connect(ConnectOpts::new())?;
-        Ok(Self {
-            conn,
-            database: Some(db),
-            io,
-            storage,
-        })
-    }
     fn checkpoint(&self) -> Result<()> {
         self.conn.checkpoint(CheckpointMode::Truncate {
             upper_bound_inclusive: None,
         })?;
         Ok(())
-    }
-}
-pub(crate) fn rows(
-    conn: &Arc<Connection>,
-    sql: &str,
-    mut row: impl FnMut(&turso_core::Row) -> Result<()>,
-) -> Result<()> {
-    conn.prepare(sql)?.run_with_row_callback(|r| {
-        row(r).map_err(|e| turso_core::LimboError::InternalError(e.to_string()))
-    })?;
-    Ok(())
-}
-fn ready_step(
-    io: &dyn IO,
-    mut step: impl FnMut() -> turso_core::Result<StepResult>,
-) -> Result<StepResult> {
-    loop {
-        match step()? {
-            StepResult::IO => io.step()?,
-            result => return Ok(result),
-        }
     }
 }

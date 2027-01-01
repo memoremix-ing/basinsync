@@ -544,14 +544,13 @@ impl Stager {
             let state = &mut this.state;
             state.auth.accepts(change)?;
             let database = state.database.as_mut().unwrap();
-            let mut changes = database.transaction(&state.milestone, |_| Ok(()))?;
+            let mut changes = database.decide(&state.milestone, |_| Ok(()))?;
             let database = match &mut state.auth_database {
                 Some(database) => database,
                 none => none.insert(auth_genesis()?),
             };
-            changes.then(database.transaction_at(&state.milestone + 1u8, |conn| {
-                crate::turso::rows::decide(auth::ID, conn, |draft| auth::store(draft, change))
-            })?)?;
+            let next = &state.milestone + 1u8;
+            changes.then(database.decide_at(&next, |draft| auth::store(draft, change))?)?;
             // However the next changes them.
             state.auth = Arc::new(Directory::open(database.snapshot()?.connect()?)?);
             let mut chunks = event::FlowChunks::new(&[])?;
@@ -770,10 +769,8 @@ impl State {
     ) -> Result<Vec<u8>> {
         let activity = (&self.milestone + 1u8).to_string();
         let kernel = self.kernel_database.as_mut().unwrap();
-        changes.then(kernel.transaction(&self.milestone, |conn| {
-            crate::turso::rows::decide(crate::kernel::ID, conn, |draft| {
-                crate::kernel::be_active(draft, &activity)
-            })
+        changes.then(kernel.decide(&self.milestone, |draft| {
+            crate::kernel::be_active(draft, &activity)
         })?)?;
         let rows = self.ingest_rows(changes)?;
         chunks.finish(&rows, &[], &self.coordinate)
@@ -1498,25 +1495,21 @@ mod group_tests {
                         s.kernel_database.as_mut().unwrap(),
                     )
                 };
-                if phase == 0 {
-                    first.transaction(&s.milestone, |conn| {
-                        conn.execute("UPDATE basin SET milestone='2'; COMMIT")?;
-                        anyhow::bail!("after primary COMMIT, before checkpoint")
-                    })?;
-                } else {
-                    first.transaction(&s.milestone, |_| Ok(()))?;
-                    second.transaction(&s.milestone, |conn| {
-                        if phase == 1 {
-                            anyhow::bail!("second transaction rolls back");
-                        }
-                        if phase == 2 {
-                            conn.execute("UPDATE basin SET milestone='2'; COMMIT")?;
-                            anyhow::bail!("after second COMMIT, before checkpoint");
-                        }
-                        Ok(())
-                    })?;
+                first.decide(&s.milestone, |_| Ok(()))?;
+                ensure!(phase != 0, "after the first");
+                second.decide(&s.milestone, |draft| {
+                    let flow = commits::flow("another", &Viewpoint::default());
+                    ensure!(
+                        phase != 1,
+                        "before the second changes {:?}",
+                        draft.put(flow?)
+                    );
+                    Ok(())
+                })?;
+                if phase == 2 {
+                    first.snapshot()?;
                 }
-                anyhow::bail!("after both checkpoints")
+                anyhow::bail!("after both")
             });
             assert!(failure.is_err());
             assert!(!stager.poisoned());
@@ -1549,16 +1542,14 @@ mod group_tests {
                 .database
                 .as_mut()
                 .unwrap()
-                .transaction(&state.milestone, |conn| {
+                .decide(&state.milestone, |draft| {
                     for n in 0..500 {
-                        conn.execute(format!(
-                            "INSERT INTO flows(id,viewpoint) VALUES ('growth-{n}-{}','1')",
-                            "x".repeat(128)
-                        ))?;
+                        let flow = format!("growth-{n}-{}", "x".repeat(128));
+                        draft.put(commits::flow(&flow, &Viewpoint::first())?)?;
                     }
                     Ok(())
                 })?;
-            Ok(())
+            state.database.as_ref().unwrap().snapshot().map(drop)
         });
         let failure = failure.unwrap_err().to_string();
         assert!(failure.contains("injected"), "{failure}");
@@ -1719,7 +1710,9 @@ mod group_tests {
     fn altered(stager: &Stager, milestone: &BigUint, sql: &str) -> Result<State> {
         let alter = |database: &Option<Writer>, sql: &str| -> Result<Option<Writer>> {
             let mut database = loaded(&database.as_ref().unwrap().snapshot()?)?;
-            database.transaction_at(milestone.clone(), |conn| Ok(conn.execute(sql)?))?;
+            database.follow(milestone, &Default::default())?;
+            database.connection().execute(sql)?;
+            database.keep(milestone, 1)?;
             Ok(Some(database))
         };
         let prefix = stager.prefix();

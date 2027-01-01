@@ -6,7 +6,6 @@
 [deltaflow-protocol]: <deltaflow-protocol.md>
 [follower]: <glossary/follower.md>
 [leader]: <glossary/leader.md>
-[logical-frame]: <glossary/logical-frame.md>
 [milestone]: <glossary/milestone.md>
 [timeline]: <glossary/timeline.md>
 [turso]: <glossary/turso.md>
@@ -29,9 +28,8 @@ Every event's transaction records its *Milestone*[~][milestone] in the `basin` r
 `auth.turso` too, which skips every other. The rows of a new database are those that its schema starts with, and
 its first event says them all.
 
-To know which rows a transaction changed, enable portable logical changes on the connection that leads
-(`connection.set_portable_logical_changes_enabled(true)`) and read the transaction's *logical frame*[~][logical-frame], which names
-them. Take what they were from the version before it, and what they are from the one after, and leave out those that are the same.
+Work out which rows an event changes before any of them does: read them in the version before it, decide what each is to be, and
+leave out those that stay the same. Then make those changes as whoever replays the event does, in one transaction for each database.
 
 ## Files
 

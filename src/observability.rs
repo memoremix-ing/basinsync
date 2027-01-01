@@ -1,9 +1,14 @@
 //! Process-local telemetry. Never pass client data as metric labels or Debug arguments.
-use anyhow::{Context, Result, ensure};
+use crate::{
+    rows::Value,
+    store::{Read, Scan, texts},
+    turso::{Rows, cow::View},
+};
+use anyhow::{Context, Result};
 use axum::{extract::Request, middleware::Next, response::Response};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use tracing::{Instrument, Span};
 
 pub fn init() -> Result<PrometheusHandle> {
@@ -312,82 +317,79 @@ fn oldest_age(text: Option<String>) -> Result<f64> {
         .as_seconds_f64()
         .max(0.))
 }
-fn sample_queue(
-    conn: &std::sync::Arc<turso_core::Connection>,
-    space: &'static str,
-    queue: &'static str,
-    sql: &str,
-) -> Result<()> {
-    crate::turso::rows(conn, sql, |row| {
-        let count = row.get::<i64>(0)?;
-        ensure!(count >= 0, "negative backlog count");
-        let oldest = if matches!(row.get::<&turso_core::Value>(1)?, turso_core::Value::Null) {
-            None
-        } else {
-            Some(row.get::<String>(1)?)
-        };
+/// What waits for a background worker: its name, its rows by when they began to, and what those before it
+/// in that index have where there are others.
+type Queue = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+const USERSPACE: [Queue; 6] = [
+    (
+        "sweeping",
+        "sweeping_tasks",
+        "prioritized flow viewpoint",
+        &[],
+    ),
+    (
+        "marking",
+        "marking_tasks",
+        "prioritized flow viewpoint",
+        &[],
+    ),
+    ("compaction", "compaction_tasks", "prioritized flow", &[]),
+    (
+        "erasure",
+        "erasure_tasks",
+        "prioritized flow viewpoint",
+        &[],
+    ),
+    ("freed", "userspace_nodes", "freed id", &[]),
+    ("promotion", "userspace_nodes", "promoted marked", &[""]),
+];
+const KERNELSPACE: [Queue; 2] = [
+    (
+        "marking",
+        "kernel_marking_tasks",
+        "prioritized flow viewpoint",
+        &[],
+    ),
+    ("promotion", "kernelspace_nodes", "promoted marked", &[""]),
+];
+/// How many wait, and since when the first does.
+fn pending(rows: &impl Read, (queue, of, by, with): Queue) -> Result<(usize, Option<String>)> {
+    let since = by
+        .split(' ')
+        .nth(with.len())
+        .context("a queue without times")?;
+    let with = with.iter().map(|value| Value::Text((*value).into()));
+    // Those with no time don't wait.
+    let waiting = Scan::of(of, by)?.with(with.collect()).after(texts([""]));
+    let (mut count, mut oldest) = (0, None);
+    rows.pass(&waiting, |row| {
+        if queue != "promotion" || row.text("freed")?.is_empty() {
+            count += 1;
+            oldest.get_or_insert(row.text(since)?.to_owned());
+        }
+        Ok(true)
+    })?;
+    Ok((count, oldest))
+}
+fn sample_queues(space: &'static str, view: &Arc<View>, queues: &[Queue]) -> Result<()> {
+    let rows = Rows::of(view.connect()?);
+    for queue in queues {
+        let (count, oldest) = pending(&rows, *queue)?;
+        let queue = queue.0;
         gauge!("basinsync_background_pending", "space"=>space,"queue"=>queue).set(count as f64);
         gauge!("basinsync_background_oldest_age_seconds", "space"=>space,"queue"=>queue)
             .set(oldest_age(oldest)?);
-        Ok(())
-    })
-}
-/// The Basin's own backlogs.
-fn sample_userspace(snapshot: &crate::timeline::Snapshot) -> Result<()> {
-    let user = snapshot.view.connect()?;
-    sample_queue(
-        &user,
-        "userspace",
-        "sweeping",
-        "SELECT count(*),min(prioritized) FROM sweeping_tasks",
-    )?;
-    sample_queue(
-        &user,
-        "userspace",
-        "marking",
-        "SELECT count(*),min(prioritized) FROM marking_tasks",
-    )?;
-    sample_queue(
-        &user,
-        "userspace",
-        "compaction",
-        "SELECT count(*),min(prioritized) FROM compaction_tasks",
-    )?;
-    sample_queue(
-        &user,
-        "userspace",
-        "erasure",
-        "SELECT count(*),min(prioritized) FROM erasure_tasks",
-    )?;
-    sample_queue(
-        &user,
-        "userspace",
-        "freed",
-        "SELECT count(*),min(freed) FROM userspace_nodes WHERE freed>''",
-    )?;
-    sample_queue(
-        &user,
-        "userspace",
-        "promotion",
-        "SELECT count(*),min(marked) FROM userspace_nodes WHERE promoted='' AND marked>'' AND freed=''",
-    )
+    }
+    Ok(())
 }
 fn sample(snapshot: &crate::timeline::Snapshot) -> Result<()> {
-    sample_userspace(snapshot)?;
-    let space = "kernelspace";
-    let kernel = snapshot.kernel_view.connect()?;
-    sample_queue(
-        &kernel,
-        space,
-        "marking",
-        "SELECT count(*),min(prioritized) FROM marking_tasks",
-    )?;
-    sample_queue(
-        &kernel,
-        space,
-        "promotion",
-        "SELECT count(*),min(marked) FROM kernelspace_nodes WHERE promoted='' AND marked>'' AND freed=''",
-    )?;
+    sample_queues("userspace", &snapshot.view, &USERSPACE)?;
+    sample_queues("kernelspace", &snapshot.kernel_view, &KERNELSPACE)?;
     gauge!("basinsync_background_sample_timestamp_seconds")
         .set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
     Ok(())
@@ -493,6 +495,42 @@ mod tests {
                 "leaked gauge: {text}"
             );
         }
+    }
+    /// Only nodes that can be promoted or reclaimed wait for that, from when they were marked or freed.
+    #[test]
+    fn nodes_wait_once_marked_or_freed() -> Result<()> {
+        use crate::{store::Record, turso};
+        let state = turso::State::genesis_schema(turso::ID, turso::SCHEMA)?.writable()?;
+        turso::rows::decide(turso::ID, state.connection(), |draft| {
+            for (id, promoted, marked, freed) in [
+                ("reserved", "", "", ""),
+                ("promoted", "t1", "t1", ""),
+                ("second", "", "t3", ""),
+                ("first", "", "t2", ""),
+                ("given up", "", "t1", "t5"),
+                ("freed", "t1", "t1", "t4"),
+            ] {
+                let mut node = Record::new("userspace_nodes", texts([id]))?;
+                node.set_int("content_length", 1)?;
+                for (field, text) in [
+                    ("reserved", "t0"),
+                    ("etag", ""),
+                    ("revision", "r"),
+                    ("promoted", promoted),
+                    ("marked", marked),
+                    ("freed", freed),
+                ] {
+                    node.set(field, text)?;
+                }
+                draft.put(node)?;
+            }
+            Ok(())
+        })?;
+        for (queue, since) in [(USERSPACE[4], "t4"), (USERSPACE[5], "t2")] {
+            let found = pending(&state.rows(), queue)?;
+            assert_eq!(found, (2, Some(since.into())), "{}", queue.0);
+        }
+        Ok(())
     }
     #[test]
     fn backlog_age_accepts_both_persisted_timestamp_formats() -> Result<()> {

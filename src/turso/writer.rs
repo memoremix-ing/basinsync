@@ -14,9 +14,6 @@ pub struct Writer {
     /// The Milestone of the last event that changed it, or zero if none has.
     cursor: BigUint,
     store: Arc<cow::Store>,
-    /// What rows were before a transaction, and what they are now.
-    before: Rows,
-    after: Rows,
     /// How many rows it has changed that aren't in its file yet, at least one for each event.
     ahead: AtomicUsize,
 }
@@ -44,13 +41,8 @@ impl Writer {
     fn over(store: Arc<cow::Store>) -> Result<Self> {
         let native = Native::connect(&store)?;
         native.conn.pragma_update("cache_size", -2048)?;
-        let database = native.database.as_ref().expect("a writer's database");
-        let before = database.connect(ConnectOpts::new())?;
-        before.pragma_update("cache_size", -512)?;
-        let before = Rows::of(before);
-        let after = Rows::of(native.conn.clone());
         let state = State {
-            rows: Rows::clone(&after),
+            rows: Rows::of(native.conn.clone()),
             view: None,
             native,
         };
@@ -58,8 +50,6 @@ impl Writer {
             cursor: state.milestone()?.parse()?,
             state,
             store,
-            before,
-            after,
             ahead: AtomicUsize::new(0),
         })
     }
@@ -108,56 +98,36 @@ impl Writer {
 
     // What a leader does.
 
-    /// Keep the rows readable as they are now, until the next capture.
-    fn hold(&self) -> Result<()> {
-        let conn = &self.before.conn;
-        // One that failed may still have others.
-        let _ = conn.execute("ROLLBACK");
-        Ok(conn.execute("BEGIN CONCURRENT")?)
-    }
-    /// Make the change that the event after `base` has, and return its rows.
-    pub(crate) fn transaction(
-        &mut self,
-        base: &BigUint,
-        change: impl FnOnce(&Arc<Connection>) -> Result<()>,
-    ) -> Result<Changes> {
-        self.settled_at(base)?;
-        self.transaction_at(base + 1u8, change)
-    }
-    /// Have a rule make the change that the event after `base` has.
+    /// Have a rule make the change that the event after `base` has, and return its rows.
     pub(crate) fn decide(
         &mut self,
         base: &BigUint,
         rule: impl FnOnce(&mut crate::store::Draft<Rows>) -> Result<()>,
     ) -> Result<Changes> {
-        let (name, rows) = (self.name().to_owned(), self.after.clone());
-        self.transaction(base, |_| {
-            let mut draft = crate::store::Draft::over(&rows);
-            rule(&mut draft)?;
-            super::rows::replay(&draft.finish(), &name, &rows)
-        })
+        self.settled_at(base)?;
+        self.decide_at(&(base + 1u8), rule)
     }
-    /// As `transaction`, for a database that not every event changes.
-    pub(crate) fn transaction_at(
+    /// As `decide`, for a database that not every event changes.
+    pub(crate) fn decide_at(
         &mut self,
-        milestone: BigUint,
-        change: impl FnOnce(&Arc<Connection>) -> Result<()>,
+        milestone: &BigUint,
+        rule: impl FnOnce(&mut crate::store::Draft<Rows>) -> Result<()>,
     ) -> Result<Changes> {
-        self.hold()?;
-        let conn = self.connection();
-        conn.set_portable_logical_changes_enabled(true);
-        conn.execute("BEGIN CONCURRENT")?;
-        let result = (|| {
-            change(conn)?;
-            self.advance(&milestone)?;
-            conn.execute("COMMIT")?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = conn.execute("ROLLBACK");
-            return Err(error);
+        let mut draft = crate::store::Draft::over(&self.state.rows);
+        rule(&mut draft)?;
+        let mut changes = draft.finish();
+        if self.is_new() {
+            let mut all = self.contents()?;
+            for (at, (_, after)) in changes.rows {
+                match after {
+                    Some(_) => all.rows.insert(at, (None, after)),
+                    None => all.rows.remove(&at),
+                };
+            }
+            changes = all;
         }
-        self.capture(milestone)
+        self.make(milestone, &changes)?;
+        Ok(changes)
     }
     fn settled_at(&self, base: &BigUint) -> Result<()> {
         ensure!(self.cursor == *base, "unpublished database transaction");
@@ -166,7 +136,7 @@ impl Writer {
     fn advance(&self, milestone: &BigUint) -> Result<()> {
         let milestone = Value::build_text(milestone.to_string());
         let sql = "UPDATE basin SET milestone=?1 WHERE id=1";
-        self.after.each(sql, [milestone], |_| Ok(true))
+        self.state.rows.each(sql, [milestone], |_| Ok(true))
     }
     pub(crate) fn prepare_promotion(
         &mut self,
@@ -174,7 +144,7 @@ impl Writer {
         command: &crate::promotion::Command,
     ) -> Result<Option<Changes>> {
         self.settled_at(base)?;
-        let changes = crate::promotion::decide(&self.after, command)?;
+        let changes = crate::promotion::decide(&self.state.rows, command)?;
         if let Some(changes) = &changes {
             self.make(&(base + 1u8), changes)?;
         }
@@ -202,7 +172,7 @@ impl Writer {
         command: crate::cleanup::Command,
     ) -> Result<Option<Changes>> {
         self.settled_at(base)?;
-        let changes = crate::cleanup::decide(&self.after, &command)?;
+        let changes = crate::cleanup::decide(&self.state.rows, &command)?;
         if let Some(changes) = &changes {
             self.make(&(base + 1u8), changes)?;
         }
@@ -210,7 +180,7 @@ impl Writer {
     }
     /// Make what a rule has decided as the event at `milestone`, as a server that replays it does.
     fn make(&mut self, milestone: &BigUint, changes: &Changes) -> Result<()> {
-        ensure!(!self.is_new(), "a rule can't change what no event has");
+        ensure!(*milestone > self.cursor, "an event that came before");
         if let Err(error) = self.follow(milestone, changes) {
             self.undo();
             return Err(error);
@@ -228,36 +198,17 @@ impl Writer {
         let at = crate::cleanup::now()?;
         self.decide(base, |rows| draft.decide(rows, &(base + 1u8), ranges, &at))
     }
-    /// The rows that the transaction just committed has changed.
-    fn capture(&mut self, milestone: BigUint) -> Result<Changes> {
-        let frames = self.state.native.storage.take();
-        ensure!(
-            frames.len() == 1 && milestone > self.cursor,
-            "expected one captured transaction"
-        );
-        let changes = match self.is_new() {
-            true => self.contents(),
-            false => super::rows::between(self.name(), &frames[0], &self.before, &self.after),
-        }?;
-        self.before.conn.execute("COMMIT")?;
-        self.checkpoint()?;
-        self.cursor = milestone;
-        Ok(changes)
-    }
-
     // What a server that replays does.
 
     /// Begin to change the rows as the event at `milestone` did. It can be read here at once, and has to
     /// be kept or undone.
     pub(crate) fn follow(&self, milestone: &BigUint, changes: &Changes) -> Result<()> {
         let conn = self.connection();
-        // Nobody asks which rows it changes.
-        conn.set_portable_logical_changes_enabled(false);
         conn.execute("BEGIN CONCURRENT")?;
         if self.is_new() {
-            super::rows::clear(self.name(), &self.after)?;
+            super::rows::clear(self.name(), &self.state.rows)?;
         }
-        super::rows::replay(changes, self.name(), &self.after)?;
+        super::rows::replay(changes, self.name(), &self.state.rows)?;
         self.advance(milestone)
     }
     pub(crate) fn undo(&self) {
@@ -267,7 +218,6 @@ impl Writer {
     /// Keep the changes of an event of this many rows.
     pub(crate) fn keep(&mut self, milestone: &BigUint, rows: usize) -> Result<()> {
         self.connection().execute("COMMIT")?;
-        self.state.native.storage.take();
         self.cursor = milestone.clone();
         let ahead = self.ahead.get_mut();
         *ahead += rows.max(1);
@@ -281,7 +231,10 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth;
+    use crate::{
+        auth,
+        store::{Read, Record, Scan, texts},
+    };
     use proptest::prelude::*;
 
     /// What to do to a table with a unique index: give a key this verifier, which another may have, and a
@@ -299,19 +252,24 @@ mod tests {
             1 => (0..40u8).prop_map(Step::Delete),
         ]
     }
-    fn make(conn: &Arc<Connection>, steps: &[Step]) -> Result<()> {
+    fn make(draft: &mut crate::store::Draft<Rows>, steps: &[Step]) -> Result<()> {
         for step in steps {
             match step {
                 Step::Put(key, verifier, length) => {
-                    let (key, verifier) = (format!("'{key}'"), format!("'{verifier}'"));
-                    let name = "x".repeat(*length);
-                    conn.execute(format!(
-                        "DELETE FROM api_keys WHERE id={key} OR verifier={verifier}"
-                    ))?;
-                    conn.execute(format!("INSERT INTO api_keys (id, verifier, name, attributes, expires, disabled) VALUES ({key}, {verifier}, '{name}', '{{}}', NULL, 0)"))?;
+                    let verifier = verifier.to_string();
+                    let keys = Scan::of("api_keys", "verifier")?.with(texts([&verifier]));
+                    for other in draft.first(&keys, 1)? {
+                        draft.delete(&other)?;
+                    }
+                    let mut row = Record::new("api_keys", texts([&key.to_string()]))?;
+                    row.set("verifier", &verifier)?;
+                    row.set("name", &"x".repeat(*length))?;
+                    row.set("attributes", "{}")?;
+                    row.set_int("disabled", 0)?;
+                    draft.put(row)?;
                 }
                 Step::Delete(key) => {
-                    conn.execute(format!("DELETE FROM api_keys WHERE id='{key}'"))?
+                    draft.delete(&Record::new("api_keys", texts([&key.to_string()]))?)?;
                 }
             }
         }
@@ -324,7 +282,7 @@ mod tests {
         let loaded = State::named(auth::ID, &image)?;
         let path = loaded.view()?.path().to_owned();
         let mut writer = Writer::resume(loaded)?;
-        writer.transaction_at(1u8.into(), |conn| make(conn, &[Step::Put(1, 1, 1)]))?;
+        writer.decide_at(&1u8.into(), |draft| make(draft, &[Step::Put(1, 1, 1)]))?;
         assert_eq!(writer.snapshot()?.path(), path);
         Ok(())
     }
@@ -342,12 +300,12 @@ mod tests {
             let mut seen = vec![];
             for (steps, later, undone, read) in events {
                 milestone += later;
-                let failed = leader.transaction_at(milestone.clone(), |conn| {
-                    make(conn, &steps)?;
+                let failed = leader.decide_at(&milestone, |draft| {
+                    make(draft, &steps)?;
                     anyhow::bail!("after every write")
                 });
                 prop_assert!(failed.is_err());
-                let changes = leader.transaction_at(milestone.clone(), |conn| make(conn, &steps)).unwrap();
+                let changes = leader.decide_at(&milestone, |draft| make(draft, &steps)).unwrap();
                 if undone {
                     let before = follower.contents().unwrap();
                     follower.follow(&milestone, &changes).unwrap();

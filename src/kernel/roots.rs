@@ -180,15 +180,10 @@ mod tests {
         cache.remember(vec![8; BYTE_LIMIT + 1]);
         assert_eq!(cache.bytes, BYTE_LIMIT);
         let state = turso::State::genesis_schema(ID, &schema())?;
-        let mut columns = vec![];
-        turso::rows(
-            state.connection(),
-            "PRAGMA table_info(kernel_commits)",
-            |row| {
-                columns.push((row.get::<String>(1)?, row.get::<String>(2)?));
-                Ok(())
-            },
-        )?;
+        let sql = "PRAGMA table_info(kernel_commits)";
+        let columns = state.rows().select(sql, [], |row| {
+            Ok((row.get::<String>(1)?, row.get::<String>(2)?))
+        })?;
         assert!(
             !columns
                 .iter()

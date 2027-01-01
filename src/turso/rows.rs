@@ -2,9 +2,9 @@
 use super::{Rows, writer::Writer};
 use crate::{
     rows::{Change, Changes, Collection, Field, Index, Key, Row, Schemas, Summary, Value},
-    store::{Draft, Read, Record, Scan},
+    store::{Read, Record, Scan},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock},
@@ -463,30 +463,6 @@ pub(crate) fn summarize(
     }
     Ok(summary)
 }
-/// What a transaction changed: what `before` and `after` have for each key that it logged in `frame`.
-pub(crate) fn between(
-    database: &str,
-    frame: &[u8],
-    before: &Rows,
-    after: &Rows,
-) -> Result<Changes> {
-    let mut changes = Changes::default();
-    for (name, key) in touched(database, frame)? {
-        let Some(table) = tables(database).find(|table| table.name == name) else {
-            ensure!(
-                name == "basin",
-                "a change of {name}, which has no collection"
-            );
-            continue;
-        };
-        let at = (table.collection.id, key);
-        let change = (table.get(before, &at.1)?, table.get(after, &at.1)?);
-        if change.0 != change.1 {
-            changes.rows.insert(at, change);
-        }
-    }
-    Ok(changes)
-}
 /// Check that `changes` are of these databases alone, and have the schemas of those that are new.
 pub(crate) fn validate(changes: &Changes, databases: &[&mut Writer]) -> Result<()> {
     let new = databases.iter().filter(|database| database.is_new());
@@ -547,171 +523,17 @@ pub(super) fn replay(changes: &Changes, database: &str, rows: &Rows) -> Result<(
     }
     Ok(())
 }
-/// Have a rule change rows of a database in the transaction that `conn` is in.
+/// Have a rule change rows of a database by itself.
+#[cfg(test)]
 pub(crate) fn decide(
     database: &str,
     conn: &Arc<Connection>,
-    rule: impl FnOnce(&mut Draft<Rows>) -> Result<()>,
+    rule: impl FnOnce(&mut crate::store::Draft<Rows>) -> Result<()>,
 ) -> Result<()> {
     let rows = Rows::of(conn.clone());
-    let mut draft = Draft::over(&rows);
+    let mut draft = crate::store::Draft::over(&rows);
     rule(&mut draft)?;
     replay(&draft.finish(), database, &rows)
-}
-// Turso's logical frames, as far as they say which rows a transaction touched.
-
-fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-    let (some, rest) = bytes.split_at_checked(n).context("a short frame")?;
-    *bytes = rest;
-    Ok(some)
-}
-fn varint(bytes: &mut &[u8]) -> Result<u64> {
-    let (mut n, mut shift) = (0, 0);
-    loop {
-        let byte = take(bytes, 1)?[0];
-        ensure!(shift < 64, "a long varint");
-        n |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(n);
-        }
-        shift += 7;
-    }
-}
-/// As SQLite's records have them.
-fn sqlite_varint(bytes: &mut &[u8]) -> Result<u64> {
-    let mut n = 0;
-    for _ in 0..8 {
-        let byte = take(bytes, 1)?[0];
-        n = n << 7 | u64::from(byte & 0x7f);
-        if byte & 0x80 == 0 {
-            return Ok(n);
-        }
-    }
-    Ok(n << 8 | u64::from(take(bytes, 1)?[0]))
-}
-fn record(bytes: &[u8]) -> Result<Vec<Value>> {
-    let mut head = bytes;
-    let size = usize::try_from(sqlite_varint(&mut head)?)?;
-    let used = bytes.len() - head.len();
-    let mut head = bytes.get(used..size).context("a short record")?;
-    let mut body = &bytes[size..];
-    let mut values = vec![];
-    while !head.is_empty() {
-        let kind = usize::try_from(sqlite_varint(&mut head)?)?;
-        let mut int = |n| -> Result<Value> {
-            let bytes = take(&mut body, n)?;
-            let sign = if bytes[0] & 0x80 == 0 { 0 } else { -1 };
-            Ok(Value::Int(
-                bytes.iter().fold(sign, |n, byte| n << 8 | i64::from(*byte)),
-            ))
-        };
-        values.push(match kind {
-            0 => Value::Null,
-            1..=4 => int(kind)?,
-            5 => int(6)?,
-            6 => int(8)?,
-            8 => Value::Int(0),
-            9 => Value::Int(1),
-            12.. if kind % 2 == 0 => Value::Bytes(take(&mut body, (kind - 12) / 2)?.into()),
-            13.. => Value::Text(std::str::from_utf8(take(&mut body, (kind - 13) / 2)?)?.into()),
-            _ => bail!("a value of serial type {kind}"),
-        });
-    }
-    Ok(values)
-}
-/// The table and key of each row that the frame's transaction wrote or deleted.
-fn touched(database: &str, frame: &[u8]) -> Result<BTreeSet<(String, Key)>> {
-    const HEAD: usize = 40;
-    ensure!(frame.len() >= HEAD, "a short frame");
-    let word = |at: usize| u32::from_le_bytes(frame[at..at + 4].try_into().expect("four bytes"));
-    let long = |at: usize| u64::from_le_bytes(frame[at..at + 8].try_into().expect("eight bytes"));
-    ensure!(word(0) == 0x5845_564D, "a frame without portable changes");
-    let mut rest = &frame[HEAD..];
-    let mut extension = take(&mut rest, long(24).try_into()?)?;
-    let mut operations = take(&mut rest, long(4).try_into()?)?;
-    let mut names = BTreeMap::new();
-    while !extension.is_empty() {
-        let head = take(&mut extension, 8)?;
-        let size = u32::from_le_bytes(head[4..].try_into()?);
-        let mut message = take(&mut extension, size.try_into()?)?;
-        ensure!(
-            varint(&mut message)? as usize == message.len(),
-            "another length of a message"
-        );
-        // Field 12 is a string, and field 13 a table: its id, and which string is its name.
-        let (mut strings, mut tables) = (vec![], vec![]);
-        while !message.is_empty() {
-            let tag = varint(&mut message)?;
-            if tag & 7 != 2 {
-                varint(&mut message)?;
-                continue;
-            }
-            let size = varint(&mut message)?;
-            let mut field = take(&mut message, size.try_into()?)?;
-            match tag >> 3 {
-                12 => strings.push(std::str::from_utf8(field)?),
-                13 => {
-                    varint(&mut field)?;
-                    let id = varint(&mut field)?;
-                    let id = (id >> 1) as i64 ^ -((id & 1) as i64);
-                    varint(&mut field)?;
-                    tables.push((id as i32, varint(&mut field)? as usize));
-                }
-                _ => {}
-            }
-        }
-        for (id, name) in tables {
-            names.insert(id, *strings.get(name).context("a table without a name")?);
-        }
-    }
-    let mut touched = BTreeSet::new();
-    for _ in 0..word(12) {
-        let head = take(&mut operations, 6)?;
-        let id = i32::from_le_bytes(head[2..].try_into()?);
-        let size = sqlite_varint(&mut operations)?;
-        let mut payload = take(&mut operations, size.try_into()?)?;
-        let mut more: &[u8] = &[];
-        if head[1] & 2 != 0 {
-            let size = sqlite_varint(&mut operations)?;
-            more = take(&mut operations, size.try_into()?)?;
-        }
-        // The others are of indexes, or of the database's header.
-        if head[0] > 1 {
-            continue;
-        }
-        let name = *names.get(&id).context("a table without a name")?;
-        let table = tables(database).find(|table| table.name == name);
-        let key = if head[0] == 0 {
-            let rowid = sqlite_varint(&mut payload)? as i64;
-            let row = record(payload)?;
-            // An integer key is the row's number, so the row has it as null.
-            match table {
-                None => vec![],
-                Some(table) => (table.collection.key.iter())
-                    .map(|id| match row.get(*id as usize - 1) {
-                        Some(Value::Null) => Ok(Value::Int(rowid)),
-                        Some(value) => Ok(value.clone()),
-                        None => bail!("a row of {name} without its key"),
-                    })
-                    .collect::<Result<_>>()?,
-            }
-        } else {
-            let mut key = None;
-            while !more.is_empty() {
-                let tag = varint(&mut more)?;
-                let value = varint(&mut more)?;
-                if tag & 7 == 2 {
-                    let field = take(&mut more, value.try_into()?)?;
-                    if tag >> 3 == 2 {
-                        key = Some(record(field)?);
-                    }
-                }
-            }
-            key.context("a delete without its key")?
-        };
-        touched.insert((name.to_owned(), key));
-    }
-    Ok(touched)
 }
 
 #[cfg(test)]

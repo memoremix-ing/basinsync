@@ -354,9 +354,6 @@ impl View {
         Ok(u16::from_be_bytes(bytes).into())
     }
     pub(crate) fn connect(self: &Arc<Self>) -> Result<Arc<Connection>> {
-        Ok(self.open()?.0)
-    }
-    pub(crate) fn open(self: &Arc<Self>) -> Result<(Arc<Connection>, Arc<dyn IO>)> {
         let path = format!("{}.snapshot-{}", self.store.path, self.generation);
         let io: Arc<dyn IO> = Arc::new(ViewIO {
             view: self.clone(),
@@ -364,13 +361,13 @@ impl View {
             sidecars: Arc::new(MemoryIO::new()),
         });
         let db = Database::open(
-            io.clone(),
+            io,
             &path,
             OpenOptions::new(Arc::new(SqliteDialect)).flags(OpenFlags::ReadOnly),
         )?;
         let conn = db.connect(ConnectOpts::new())?;
         conn.pragma_update("cache_size", -2048)?;
-        Ok((conn, io))
+        Ok(conn)
     }
 }
 struct CowIO {
@@ -770,7 +767,7 @@ mod branch_tests {
             inner: Arc::new(Unsyncable(PlatformIO::new()?)),
             store: store.clone(),
         });
-        let native = Native::connect_at(io, store.path().into(), true)?;
+        let native = Native::connect_by(io, store.path())?;
         native
             .conn
             .execute("UPDATE basin SET milestone = '1' WHERE id = 1")?;

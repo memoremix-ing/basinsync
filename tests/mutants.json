@@ -1831,9 +1831,14 @@
     "cargo": ["test", "--locked", "--lib", "turso::writer::tests::followers_have_the_rows_of_the_leader"]
   },
   {
-    "name": "replay: old rows are read after the change",
-    "edits": [["src/turso/writer.rs", "&self.before, &self.after)", "&self.after, &self.after)"]],
-    "cargo": ["test", "--locked", "--lib", "turso::writer::tests::followers_have_the_rows_of_the_leader"]
+    "name": "observability: nodes that were given up wait to be promoted",
+    "edits": [["src/observability.rs", "if queue != \"promotion\" || row.text(\"freed\")?.is_empty() {", "if queue != \"promotion\" || row.text(\"freed\").is_ok() {"]],
+    "cargo": ["test", "--locked", "--lib", "observability::tests::nodes_wait_once_marked_or_freed"]
+  },
+  {
+    "name": "replay: a first event leaves out what its database starts with",
+    "edits": [["src/turso/writer.rs", "let mut all = self.contents()?;", "let schema = self.contents()?.schema;\n            let mut all = Changes { schema, ..Default::default() };"]],
+    "cargo": ["test", "--locked", "--bin", "basinsync", "server_kernel::tests::a_compacted_basin_goes_on_from_a_backup"]
   },
   {
     "name": "replay: a refused event stays in one database",
@@ -1859,11 +1864,6 @@
     "name": "replay: rows needn't be what the commands do",
     "edits": [["src/timeline.rs", "        self.draft.verify(databases[0])?;\n        validate_locations(databases[0], self.milestone, self.ranges)?;\n", ""]],
     "cargo": ["test", "--locked", "--test", "events", "commands_out_of_order_or_of_another_kind_fail_atomically"]
-  },
-  {
-    "name": "replay: a leader's old rows are the ones before the last event",
-    "edits": [["src/turso/writer.rs", "        self.before.conn.execute(\"COMMIT\")?;\n        self.checkpoint()?;\n", "        self.checkpoint()?;\n"]],
-    "cargo": ["test", "--locked", "--test", "events", "batches_replay_at_every_prefix"]
   },
   {
     "name": "pointers: a revision that isn't the allocation's passes",
