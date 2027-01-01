@@ -1,5 +1,10 @@
 //! Branches of Flows: new ones that go on from a point in another's history.
-use crate::lexidecimal::Viewpoint;
+use crate::{
+    erasure, heap,
+    lexidecimal::{Viewpoint, from_natural, natural},
+    store::{Draft, Read, Record, Scan, texts},
+};
+use anyhow::{Result, ensure};
 use num_bigint::BigUint;
 
 /// Where a branch came from.
@@ -60,4 +65,40 @@ impl<T> Default for Page<T> {
             next: None,
         }
     }
+}
+
+/// The lock that a branch has, if it has one.
+pub(crate) fn lock(rows: &impl Read, destination: &str) -> Result<Option<Record>> {
+    rows.get("flow_locks", &texts([&heap::branch_holder(destination)]))
+}
+/// The lowest Milestone from `after` on, and before `until`, that is locked.
+pub(crate) fn locked(
+    rows: &impl Read,
+    target: &str,
+    (after, until): (&BigUint, &BigUint),
+) -> Result<Option<BigUint>> {
+    let locks = Scan::of("flow_locks", "target milestone holder")?.with(texts([target]));
+    let first = rows.first(&locks.from(texts([&natural(after)])), 1)?;
+    let first = first
+        .first()
+        .map(|lock| from_natural(lock.text("milestone")?));
+    Ok(first.transpose()?.filter(|milestone| milestone < until))
+}
+/// Check a Flow's first marker, and end the lock that it stands in for.
+pub(crate) fn first_marker(
+    draft: &mut Draft<impl Read>,
+    flow: &str,
+    covers: &BigUint,
+    at: &str,
+) -> Result<()> {
+    let Some(lock) = lock(draft, flow)? else {
+        return Ok(());
+    };
+    ensure!(
+        *covers == BigUint::ZERO,
+        "a branch's first marker covers its own events"
+    );
+    draft.delete(&lock)?;
+    let milestone = from_natural(lock.text("milestone")?)?;
+    erasure::unlocked(draft, lock.text("target")?, &milestone, at)
 }

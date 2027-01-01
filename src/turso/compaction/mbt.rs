@@ -9,7 +9,9 @@ use super::{
     super::deep::{Store, World},
     *,
 };
-use crate::{batch, branching, cleanup, compaction, deltaflow::Append, event, mbt::replay};
+use crate::{
+    batch, branching, cleanup, compaction, deltaflow::Append, event, mbt::replay, store::Scan,
+};
 use quint_connect::{Driver, State as SpecState, Step as Taken, switch};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,12 +114,14 @@ impl World {
     }
     /// The ranges kept, each with the leases that it relies on.
     fn kept(&self, flow: &str) -> Result<Vec<(Range, Option<Leases>)>> {
-        let sql = "SELECT viewpoint,after,through,weakest,strongest FROM kept_ranges WHERE flow=?1";
-        Rows::of(self.db().connection().clone()).select(sql, [text(flow)], |row| {
-            let (after, through) = (number(row, 1)?, number(row, 2)?);
-            let range = Range::kept(&viewpoint(row, 0)?, &Span { after, through })?;
-            Ok((range, band(row, 3)?))
-        })
+        let kept = Scan::of("kept_ranges", "flow viewpoint")?.with(texts([flow]));
+        let kept = self.db().rows().first(&kept, usize::MAX)?;
+        let kept = kept.iter().map(|kept| {
+            let marker = Viewpoint::from_natural(kept.text("viewpoint")?)?;
+            let range = Range::kept(&marker, &erasure::span(kept)?)?;
+            Ok((range, Leases::of(kept)?))
+        });
+        kept.collect()
     }
     /// The Milestones that are locked.
     fn locks(&self, flow: &str) -> Result<BTreeSet<i64>> {

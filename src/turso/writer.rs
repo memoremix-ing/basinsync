@@ -176,10 +176,12 @@ impl Writer {
         let Some(command) = command else {
             return Ok((None, outcome));
         };
-        let milestone = base + 1u8;
-        self.hold()?;
-        self.transact_heap(&milestone.to_string(), &command)?;
-        Ok((Some((command, self.capture(milestone)?)), outcome))
+        let changes = self.transaction(base, |conn| {
+            super::rows::decide(ID, conn, |draft| {
+                crate::reservation::reserve(draft, &command)
+            })
+        })?;
+        Ok((Some((command, changes)), outcome))
     }
     pub(crate) fn prepare_cleanup(
         &mut self,
@@ -210,9 +212,11 @@ impl Writer {
         ranges: &[crate::event::BlobRange],
     ) -> Result<Changes> {
         ensure!(!draft.commands().is_empty(), "empty command batch");
+        let at = crate::cleanup::now()?;
         self.transaction(base, |conn| {
-            commit(conn, &(base + 1u8), draft.markers(), ranges)?;
-            draft.store(conn)
+            super::rows::decide(ID, conn, |rows| {
+                draft.decide(rows, &(base + 1u8), ranges, &at)
+            })
         })
     }
     /// The rows that the transaction just committed has changed.

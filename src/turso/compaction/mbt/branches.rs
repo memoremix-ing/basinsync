@@ -174,7 +174,7 @@ impl SpecState<Branches> for Branched {
         };
         for flow in FLOWS {
             let name = || flow.to_owned();
-            let tail = crate::deltaflow::Row::load(conn, flow)?;
+            let tail = crate::deltaflow::Row::load(&Rows::of(conn.clone()), flow)?;
             let count = tail
                 .as_ref()
                 .map_or(Ok(0), |tail| int(&tail.at.milestone))?;

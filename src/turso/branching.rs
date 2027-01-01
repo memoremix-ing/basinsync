@@ -2,9 +2,9 @@
 use super::cleanup::{execute, execute_values, strings};
 use super::*;
 use crate::{
-    branching::{Command, Lock, Made, Origin, Page, Refusal},
+    branching::{self, Command, Lock, Made, Origin, Page, Refusal},
     deltaflow::{Leases, Row, above},
-    feeds, flow_orders, heap,
+    erasure, feeds, flow_orders, heap,
     lexidecimal::{from_natural, natural},
 };
 use anyhow::Context;
@@ -22,7 +22,7 @@ pub(crate) fn origin(conn: &Arc<Connection>, flow: &str) -> Result<Option<Origin
     let Some((source, milestone)) = found.into_iter().next() else {
         return Ok(None);
     };
-    let base = if lock(conn, flow)?.is_some() {
+    let base = if branching::lock(&Rows::of(conn.clone()), flow)?.is_some() {
         let base = base(conn, &source, &milestone)?;
         Some(base.context("what a lock is on is gone")?)
     } else {
@@ -34,26 +34,6 @@ pub(crate) fn origin(conn: &Arc<Connection>, flow: &str) -> Result<Option<Origin
         base,
     }))
 }
-/// The Flow that a branch has a lock on, and the Milestone it is on.
-fn lock(conn: &Arc<Connection>, destination: &str) -> Result<Option<(String, BigUint)>> {
-    let sql = "SELECT target,milestone FROM flow_locks WHERE holder=?1";
-    let holder = text(heap::branch_holder(destination));
-    let found = Rows::of(conn.clone()).select(sql, [holder], |row| {
-        Ok((row.get(0)?, from_natural(row.get(1)?)?))
-    })?;
-    Ok(found.into_iter().next())
-}
-/// The lowest Milestone from `after` on, and before `until`, that is locked.
-pub(super) fn locked(
-    conn: &Arc<Connection>,
-    target: &str,
-    (after, until): (&BigUint, &BigUint),
-) -> Result<Option<BigUint>> {
-    let sql = "SELECT milestone FROM flow_locks WHERE target=?1 AND milestone>=?2 AND milestone<?3 ORDER BY milestone LIMIT 1";
-    let found = strings(conn, sql, &[target, &natural(after), &natural(until)])?;
-    found.first().map(|text| from_natural(text)).transpose()
-}
-
 /// The last marker that covers no more than `through`, or zero without one, unless what
 /// follows it is erased or going.
 pub(super) fn base(
@@ -66,7 +46,7 @@ pub(super) fn base(
     let latest = latest.first().context("a base in no Flow")?;
     let mut found = compaction::progress(conn, flow)?.viewpoint;
     if !found.is_none() && *through < covers(&found)? {
-        let kept = compaction::kept_with(conn, flow, through)?;
+        let kept = erasure::kept_with(&Rows::of(conn.clone()), flow, through)?;
         return Ok(kept.map(|(viewpoint, _)| viewpoint));
     }
     // `found` covers no more than that, if it is one, and what is after `last` covers more.
@@ -93,7 +73,7 @@ pub(crate) fn decide(
     if flow_revision(conn, &command.destination)?.is_some() {
         return Ok(Err(Refusal::Exists));
     }
-    let Some(tail) = Row::load(conn, source)? else {
+    let Some(tail) = Row::load(&Rows::of(conn.clone()), source)? else {
         return Ok(Err(Refusal::NoSource));
     };
     let last = tail.at.milestone;
@@ -148,25 +128,6 @@ pub(crate) fn insert(
         "INSERT INTO flow_locks(holder,target,milestone,created) VALUES(?1,?2,?3,?4)",
         &[&heap::branch_holder(destination), source, &milestone, at],
     )
-}
-
-/// Check a Flow's first marker, and end the lock that it stands in for.
-pub(super) fn first_marker(
-    conn: &Arc<Connection>,
-    flow: &str,
-    covers: &BigUint,
-    at: &str,
-) -> Result<()> {
-    if let Some((target, milestone)) = lock(conn, flow)? {
-        ensure!(
-            *covers == BigUint::ZERO,
-            "a branch's first marker covers its own events"
-        );
-        let sql = "DELETE FROM flow_locks WHERE holder=?1";
-        execute(conn, sql, &[&heap::branch_holder(flow)])?;
-        compaction::unlocked(conn, &target, &milestone, at)?;
-    }
-    Ok(())
 }
 
 /// Up to `limit` locks on a Flow after one of them, by Milestone and holder.

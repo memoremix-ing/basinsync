@@ -391,7 +391,8 @@ impl SpecState<Rounds> for Compacted {
                 stored.insert(Order { lo, hi });
             }
         }
-        let tail = crate::deltaflow::Row::load(conn, FLOW)?.context("no Flow")?;
+        let tail =
+            crate::deltaflow::Row::load(&Rows::of(conn.clone()), FLOW)?.context("no Flow")?;
         let marking = "SELECT viewpoint FROM marking_tasks WHERE flow=?1";
         let marking = strings(conn, marking, &[FLOW])?.into_iter();
         let [markers, tombstones, signs] = driver.epilogue()?;

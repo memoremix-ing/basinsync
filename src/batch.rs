@@ -1,15 +1,16 @@
 //! What clients' commands do in one event, each decided against what those before it do.
 use crate::{
+    commits,
     deltaflow::{Latest, Leases, Request, Row},
-    event::{Command, FlowCommand, Marker, Place},
+    event::{BlobRange, Command, FlowCommand, Marker, Place},
     feeds, flow_orders,
     lexidecimal::Viewpoint,
+    store::{self, Read},
     turso,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
-use std::{collections::BTreeMap, sync::Arc};
-use turso_core::Connection;
+use std::collections::BTreeMap;
 
 /// What a batch has to know of Flows as they are before it.
 pub trait Before {
@@ -204,11 +205,17 @@ impl Draft {
     pub(crate) fn appended(&self) -> impl Iterator<Item = &String> {
         self.rows.keys()
     }
-    /// Record where the Flows' events now end.
-    pub(crate) fn store(&self, conn: &Arc<Connection>) -> Result<()> {
-        (self.rows.iter()).try_for_each(|(flow, row)| row.store(conn, flow))
+    /// Change the rows as the event at `upstream` does, each of whose markers is where `ranges` has it.
+    pub(crate) fn decide(
+        &self,
+        rows: &mut store::Draft<impl Read>,
+        upstream: &BigUint,
+        ranges: &[BlobRange],
+        at: &str,
+    ) -> Result<()> {
+        commits::commit(rows, upstream, self.markers(), ranges, at)?;
+        (self.rows.iter()).try_for_each(|(flow, row)| row.store(rows, flow))
     }
-
     /// What its deltaflows add to the feeds, if its commands start here in an event that
     /// starts at `coordinate`.
     pub(crate) fn entries(&self, coordinate: &BigUint, starts: &[usize]) -> Vec<feeds::Entry> {
@@ -252,7 +259,7 @@ impl Draft {
             );
         }
         for (flow, row) in &self.rows {
-            let found = Row::load(after.connection(), flow)?;
+            let found = Row::load(&after.rows(), flow)?;
             ensure!(
                 found.as_ref() == Some(row),
                 "recovered Flow {flow:?} disagrees with its deltaflow"
@@ -268,7 +275,7 @@ impl Before for turso::State {
         turso::State::place(self, flow)
     }
     fn tail(&self, flow: &str) -> Result<Option<Row>> {
-        Row::load(self.connection(), flow)
+        Row::load(&self.rows(), flow)
     }
     fn is_branch(&self, flow: &str) -> Result<bool> {
         let origin = turso::branching::origin(self.connection(), flow);

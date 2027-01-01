@@ -435,6 +435,29 @@ fn child_verification_is_bound_to_the_current_live_revision() -> Result<()> {
     Ok(())
 }
 
+/// A parent waits for its children's objects, and retains the children once it is reserved.
+#[test]
+fn a_parent_retains_children_that_have_their_objects() -> Result<()> {
+    let mut world = World::new();
+    world.commit("f")?;
+    let leaf = node(0, 10, &[]);
+    let parent = node(1, 11, &[&leaf]);
+    world.reserve("f", vec![leaf.clone()])?;
+    let mut request = World::request("f", vec![parent.clone()]);
+    world.inspect(&mut request)?;
+    let verified = request.proofs.clone();
+    let child = request.proofs.get_mut(&leaf.id).unwrap();
+    child.as_mut().unwrap().etag.clear();
+    let (prepared, outcome) = world.writer.prepare_heap(&request)?;
+    assert!(prepared.is_none() && outcome.errors.contains_key(&0));
+    request.proofs = verified;
+    let (prepared, outcome) = world.writer.prepare_heap(&request)?;
+    assert!(outcome.errors.is_empty());
+    world.apply(prepared.context("nothing to reserve")?)?;
+    assert!(world.db().heap_edge(&leaf.id, &parent.id)?);
+    Ok(())
+}
+
 /// However a client names a node to hold it, by its pointer or by an edge, that holds the
 /// allocation that it was given or none, though the node's id has another one by now.
 #[test]
@@ -735,7 +758,7 @@ fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Resul
     w.apply(p)?;
     assert!(!waits(&w, &task)?);
     for n in [&a, &b, &c, &middle, &parent] {
-        assert!(w.db().heap_node(&n.id)?.unwrap().promoted_valid);
+        assert!(w.db().heap_node(&n.id)?.unwrap().is_promoted());
     }
     // A second marker can retain an already marked/promoted graph; only its task needs clearing.
     let edges = BTreeSet::from([parent.id.clone()]);

@@ -117,7 +117,7 @@ impl HeapDriver {
     fn db(&self) -> Option<&State> {
         self.replay.database.as_deref()
     }
-    fn row(&self, name: &str) -> Result<super::heap::HeapNode> {
+    fn row(&self, name: &str) -> Result<crate::reservation::HeapNode> {
         self.db()
             .and_then(|db| db.heap_node(&self.ids[name]).transpose())
             .ok_or_else(|| anyhow::anyhow!("no row for {name}"))?

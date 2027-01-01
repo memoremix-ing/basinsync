@@ -271,7 +271,10 @@ impl SpecState<LeasesDriver> for Leased {
     fn from_driver(driver: &LeasesDriver) -> Result<Self> {
         let world = &driver.world;
         let (db, conn) = (world.db(), driver.conn());
-        let count = Row::load(conn, FLOW)?.context("no Flow")?.at.milestone;
+        let count = Row::load(&Rows::of(conn.clone()), FLOW)?
+            .context("no Flow")?
+            .at
+            .milestone;
         ensure!(int(&count)? == driver.events.len() as i64, "{count} events");
         let mut events = driver.events.clone();
         let mut erased = BTreeSet::new();

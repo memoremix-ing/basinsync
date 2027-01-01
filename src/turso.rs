@@ -1,6 +1,5 @@
 use crate::{
     deltaflow::Leases,
-    event::Marker,
     lexidecimal::Viewpoint,
     store::{Read, texts},
 };
@@ -28,7 +27,6 @@ mod deep;
 mod heap;
 #[cfg(test)]
 mod mbt;
-mod promotion;
 pub(crate) mod rows;
 pub mod writer;
 
@@ -162,16 +160,7 @@ impl turso_core::mvcc::persistent_storage::DurableStorage for CapturedStorage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Location {
-    pub upstream: num_bigint::BigUint,
-    pub offset: u64,
-    pub length: u64,
-    pub sha384: String,
-    pub covers: num_bigint::BigUint,
-    /// What its state relies on where it has no edge.
-    pub leases: Option<Leases>,
-}
+pub use crate::commits::Location;
 
 /// How strong a lease of the Flow's must be, or none if there is no such Flow.
 pub(crate) fn floor(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>>> {
@@ -180,25 +169,10 @@ pub(crate) fn floor(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>
 
 /// How strong a Flow is before its first event, or none if there is no such Flow.
 pub(crate) fn opening(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>>> {
-    let sql = "SELECT source_strength FROM flows WHERE id=?1";
-    let flow = Value::build_text(flow.to_owned());
-    let found = Rows::of(conn.clone()).select(sql, [flow], |row| {
-        Ok(strength(row.get_value(0))?.unwrap_or_default())
-    })?;
-    Ok(found.into_iter().next())
+    crate::commits::opening(&Rows::of(conn.clone()), flow)
 }
 
-/// The band in these two columns, unless they are null.
-pub(crate) fn band(row: &turso_core::Row, column: usize) -> Result<Option<Leases>> {
-    let ends = [column, column + 1].map(|column| strength(row.get_value(column)));
-    let [min, max] = ends;
-    Ok(match (min?, max?) {
-        (Some(min), Some(max)) => Some(Leases { min, max }),
-        (None, None) => None,
-        _ => anyhow::bail!("half a band"),
-    })
-}
-/// What `band` reads.
+/// What a row has of a band, as `weakest` and `strongest`.
 pub(crate) fn ends(band: Option<&Leases>) -> [Value; 2] {
     band.map_or([Value::Null, Value::Null], |band| {
         [&band.min, &band.max].map(|end| Value::from_blob(end.clone()))
@@ -219,69 +193,7 @@ pub(crate) fn location(
     flow: &str,
     viewpoint: &Viewpoint,
 ) -> Result<Option<Location>> {
-    let sql = "SELECT upstream, blob_offset, content_length, sha384, covers, weakest, strongest FROM marker_ranges WHERE flow=?1 AND downstream=?2";
-    let place = [flow.to_owned(), viewpoint.lexidecimal()].map(Value::build_text);
-    let found = Rows::of(conn.clone()).select(sql, place, |row| {
-        let milestone = |column| {
-            crate::lexidecimal::decode(&row.get::<String>(column)?)?
-                .to_biguint()
-                .ok_or_else(|| anyhow::anyhow!("negative Milestone"))
-        };
-        Ok(Location {
-            upstream: milestone(0)?,
-            offset: u64::try_from(row.get::<i64>(1)?)?,
-            length: u64::try_from(row.get::<i64>(2)?)?,
-            sha384: row.get(3)?,
-            covers: milestone(4)?,
-            leases: band(row, 5)?,
-        })
-    })?;
-    Ok(found.into_iter().next())
-}
-
-/// Commit the markers of the event at `upstream`, each of which is where `ranges` has it.
-pub(crate) fn commit<'a>(
-    conn: &Arc<Connection>,
-    upstream: &num_bigint::BigUint,
-    markers: impl IntoIterator<Item = (&'a String, &'a Marker)>,
-    ranges: &[crate::event::BlobRange],
-) -> Result<()> {
-    let upstream = crate::lexidecimal::encode(&upstream.clone().into());
-    let now = crate::cleanup::now()?;
-    for (flow, marker) in markers {
-        promotion::retain_marker(conn, flow, marker, &upstream)?;
-        cleanup::execute(
-            conn,
-            "INSERT INTO flows (id, viewpoint) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET viewpoint = excluded.viewpoint",
-            &[flow, &marker.viewpoint],
-        )?;
-        cleanup::end_staging(conn, flow, &marker.viewpoint, &now)?;
-    }
-    for range in ranges {
-        if range.viewpoint == Viewpoint::first() {
-            branching::first_marker(conn, &range.flow, &range.covers, &now)?;
-        }
-        let [weakest, strongest] = ends(range.leases.as_ref());
-        let mut stmt = conn.prepare("INSERT INTO marker_ranges(flow,downstream,upstream,blob_offset,content_length,sha384,covers,weakest,strongest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
-        for (index, value) in [
-            Value::build_text(range.flow.clone()),
-            Value::build_text(range.viewpoint.lexidecimal()),
-            Value::build_text(upstream.clone()),
-            Value::from_i64(i64::try_from(range.offset)?),
-            Value::from_i64(i64::try_from(range.length)?),
-            Value::build_text(range.sha384.clone()),
-            Value::build_text(crate::lexidecimal::encode(&range.covers.clone().into())),
-            weakest,
-            strongest,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            stmt.bind_at(NonZeroUsize::new(index + 1).unwrap(), value)?;
-        }
-        stmt.run_ignore_rows()?;
-    }
-    Ok(())
+    crate::commits::location(&Rows::of(conn.clone()), flow, viewpoint)
 }
 
 /// Whether a Viewpoint is still to be swept.
@@ -296,28 +208,8 @@ pub(crate) fn flow_revision(
     conn: &std::sync::Arc<turso_core::Connection>,
     flow: &str,
 ) -> Result<Option<uuid::Uuid>> {
-    let mut query = conn.prepare("SELECT revision FROM flows WHERE id=?1")?;
-    query.bind_at(
-        NonZeroUsize::new(1).unwrap(),
-        Value::build_text(flow.to_owned()),
-    )?;
-    let mut revision = None;
-    query.run_with_row_callback(|row| {
-        revision = Some(row.get::<String>(0)?);
-        Ok(())
-    })?;
-    revision.map(|text| self::revision(&text)).transpose()
+    crate::commits::revision(&Rows::of(conn.clone()), flow)
 }
-/// A Flow's canonical UUIDv4.
-pub(crate) fn revision(text: &str) -> Result<uuid::Uuid> {
-    let uuid = uuid::Uuid::parse_str(text)?;
-    ensure!(
-        uuid.get_version_num() == 4 && uuid.to_string() == text,
-        "noncanonical Flow UUIDv4"
-    );
-    Ok(uuid)
-}
-
 /// One version of a database, on disk, or the one that a writer is making.
 pub struct State {
     native: Native,
@@ -407,29 +299,7 @@ impl State {
 
     /// The Flow's latest committed Viewpoint, if it exists and has one.
     pub fn latest(&self, flow: &str) -> Result<Option<Viewpoint>> {
-        let mut query = self
-            .native
-            .conn
-            .prepare("SELECT viewpoint FROM flows WHERE id = ?1")?;
-        query.bind_at(
-            NonZeroUsize::new(1).unwrap(),
-            Value::build_text(flow.to_owned()),
-        )?;
-        match ready_step(&*self.native.io, || query.step())? {
-            StepResult::Row => {
-                let viewpoint = Viewpoint::parse(&query.row().unwrap().get::<String>(0)?)?;
-                ensure!(
-                    matches!(
-                        ready_step(&*self.native.io, || query.step())?,
-                        StepResult::Done
-                    ),
-                    "duplicate Flow"
-                );
-                Ok((!viewpoint.is_none()).then_some(viewpoint))
-            }
-            StepResult::Done => Ok(None),
-            other => anyhow::bail!("unexpected in-memory query result: {other:?}"),
-        }
+        crate::commits::latest(&self.rows(), flow)
     }
 
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {

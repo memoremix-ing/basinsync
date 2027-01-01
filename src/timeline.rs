@@ -90,8 +90,9 @@ impl State {
     }
     /// Where a Flow's own events end, or `None` if there is no such Flow.
     pub fn flow(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
-        self.connection()?
-            .map_or(Ok(None), |conn| crate::deltaflow::Row::load(conn, flow))
+        self.connection()?.map_or(Ok(None), |conn| {
+            crate::deltaflow::Row::load(&crate::turso::Rows::of(conn.clone()), flow)
+        })
     }
     /// The index of Flows' BulkOrders.
     pub fn bulk_orders(&self) -> Result<Vec<crate::flow_orders::Planned>> {

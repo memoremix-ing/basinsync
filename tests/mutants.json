@@ -1,32 +1,32 @@
 [
   {
     "name": "only the last of a batch's commits to a Flow ends its staging area",
-    "edits": [["src/turso.rs", "        cleanup::end_staging(conn, flow, &marker.viewpoint, &now)?;\n", ""]],
+    "edits": [["src/commits.rs", "            draft.delete(&area)?;\n", ""]],
     "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests"]
   },
   {
     "name": "repeated reservations are never recorded",
-    "edits": [["src/turso/heap.rs", "date(&reserved)? - date(&area.heartbeat)? > QUIET", "false"]],
+    "edits": [["src/reservation.rs", "date(at)? - date(&area.heartbeat)? > QUIET", "false"]],
     "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
   },
   {
     "name": "repeated reservations are always recorded",
-    "edits": [["src/turso/heap.rs", "date(&reserved)? - date(&area.heartbeat)? > QUIET", "true"]],
+    "edits": [["src/reservation.rs", "date(at)? - date(&area.heartbeat)? > QUIET", "true"]],
     "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
   },
   {
     "name": "reservations that accept nothing count as activity",
-    "edits": [["src/turso/heap.rs", "            if let Some(error) = error {\n                outcome.errors", "            if let Some(error) = error {\n                changed = true;\n                outcome.errors"]],
+    "edits": [["src/reservation.rs", "        if let Some(error) = error {\n            outcome.errors", "        if let Some(error) = error {\n            changed = true;\n            outcome.errors"]],
     "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
   },
   {
     "name": "a staging area forgets when it was opened",
-    "edits": [["src/turso/heap.rs", "DO UPDATE SET heartbeat=excluded.heartbeat", "DO UPDATE SET opened=excluded.opened,heartbeat=excluded.heartbeat"]],
+    "edits": [["src/reservation.rs", "            Some(area) => area,\n", "            Some(mut area) => {\n                area.set(\"opened\", at)?;\n                area\n            }\n"]],
     "cargo": ["test", "--locked", "--lib", "turso::heap::tests::repeats_are_recorded_hourly"]
   },
   {
     "name": "a reservation does not create its Flow",
-    "edits": [["src/turso/heap.rs", "\"INSERT INTO flows(id,viewpoint) VALUES(?1,'0') ON CONFLICT(id) DO NOTHING\"", "\"DELETE FROM flows WHERE id=?1 AND viewpoint='none'\""]],
+    "edits": [["src/reservation.rs", "            draft.put(flow(id, &Viewpoint::default())?)?;\n", "            flow(id, &Viewpoint::default())?;\n"]],
     "scenarios": ["integration", "a reservation creates its Flow"]
   },
   {
@@ -36,22 +36,22 @@
   },
   {
     "name": "a Flow without a CommitMarker has one at Viewpoint zero",
-    "edits": [["src/turso.rs", "Ok((!viewpoint.is_none()).then_some(viewpoint))", "Ok(Some(viewpoint))"]],
+    "edits": [["src/commits.rs", "Ok((!viewpoint.is_none()).then_some(viewpoint))", "Ok(Some(viewpoint))"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_reservation_creates_its_flow"]
   },
   {
     "name": "a first commit replaces the revision that a reservation gave its Flow",
-    "edits": [["src/turso.rs", "INSERT INTO flows (id, viewpoint) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET viewpoint = excluded.viewpoint\"", "INSERT INTO flows (id, viewpoint) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET viewpoint = excluded.viewpoint, revision = excluded.revision\""]],
+    "edits": [["src/commits.rs", "                latest.set(\"viewpoint\", &viewpoint.decimal())?;\n", "                latest.set(\"viewpoint\", &viewpoint.decimal())?;\n                latest.set(\"revision\", &Uuid::new_v4().to_string())?;\n"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_reservation_creates_its_flow"]
   },
   {
     "name": "reservations are planned at any Viewpoint",
-    "edits": [["src/turso/heap.rs", "let mismatch = *viewpoint != next;", "let mismatch = false;"]],
+    "edits": [["src/reservation.rs", "let mismatch = *viewpoint != next;", "let mismatch = false;"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_reservation_creates_its_flow"]
   },
   {
     "name": "deltaflow: a Flow without a CommitMarker takes no events",
-    "edits": [["src/deltaflow.rs", "crc32c FROM flow_tails WHERE flow = ?1\"", "crc32c FROM flow_tails WHERE flow = ?1 AND flow IN (SELECT id FROM flows WHERE viewpoint <> '0')\""]],
+    "edits": [["src/deltaflow.rs", "            let strength = commits::opening(rows, flow)?;\n", "            let strength = commits::opening(rows, flow)?;\n            let strength = strength.filter(|_| commits::latest(rows, flow).unwrap().is_some());\n"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::answers_account_for_other_servers"]
   },
   {
@@ -1153,29 +1153,29 @@
   },
   {
     "name": "leases: a lease as strong as its Flow is refused",
-    "edits": [["src/turso/heap.rs", "if *strength < least =>", "if *strength <= least =>"]],
+    "edits": [["src/reservation.rs", "if *strength < least =>", "if *strength <= least =>"]],
     "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"],
     "replay": "turso::compaction::mbt::leases::"
   },
   {
     "name": "leases: any lease is strong enough",
-    "edits": [["src/turso/heap.rs", "if *strength < least =>", "if false =>"]],
+    "edits": [["src/reservation.rs", "if *strength < least =>", "if false =>"]],
     "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"],
     "replay": "turso::compaction::mbt::leases::"
   },
   {
     "name": "heap: another retainer of a reserved node is not recorded",
-    "edits": [["src/turso/heap.rs", "                changed |= !self.heap_edge(&node.id, &key)?;\n", ""]],
+    "edits": [["src/reservation.rs", "            changed |= !retains(rows, &wanted.id, &key)?;\n", ""]],
     "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
   },
   {
     "name": "heap: a node keeps only its last mention's retainers",
-    "edits": [["src/turso/heap.rs", "            allocation.retainers.extend(retainers);\n", "            allocation.retainers = retainers;\n"]],
+    "edits": [["src/reservation.rs", "        allocation.retainers.extend(retainers);\n", "        allocation.retainers = retainers;\n"]],
     "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
   },
   {
     "name": "heap: a node is held although a retainer it names is invalid",
-    "edits": [["src/turso/heap.rs", "*root >= request.retainers.len() || outcome.retainers.contains_key(root)", "*root >= request.retainers.len()"]],
+    "edits": [["src/reservation.rs", "*root >= request.retainers.len() || outcome.retainers.contains_key(root)", "*root >= request.retainers.len()"]],
     "cargo": ["test", "--locked", "--lib", "nodes_are_held_by_every_retainer_they_name"]
   },
   {
@@ -1439,13 +1439,13 @@
   },
   {
     "name": "branching: a first marker leaves the lock",
-    "edits": [["src/turso/branching.rs", "execute(conn, sql, &[&heap::branch_holder(flow)])?;", "let _ = sql;"]],
+    "edits": [["src/branching.rs", "    draft.delete(&lock)?;\n", ""]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::branches::"
   },
   {
     "name": "branching: what only a lock kept stays after it",
-    "edits": [["src/turso/branching.rs", "compaction::unlocked(conn, &target, &milestone, at)?;", "let _ = (target, milestone, at);"]],
+    "edits": [["src/branching.rs", "    erasure::unlocked(draft, lock.text(\"target\")?, &milestone, at)\n", "    let _ = (milestone, at);\n    Ok(())\n"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::branches::"
   },
@@ -1737,12 +1737,12 @@
   },
   {
     "name": "leases: a node that is only named may be a new one",
-    "edits": [["src/turso/heap.rs", "            let error = if known {\n", "            let error = if known && current.is_some() {\n"]],
+    "edits": [["src/reservation.rs", "        let error = if rooted.known {\n", "        let error = if rooted.known && current.is_some() {\n"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
   },
   {
     "name": "leases: a HEAD of a named node is forgotten",
-    "edits": [["src/turso/heap.rs", "(row.etag.is_empty(), request.proofs.get(&node.id))", "(row.etag.is_empty() && !known, request.proofs.get(&node.id))"]],
+    "edits": [["src/reservation.rs", "                if row.etag.is_empty() {\n", "                if row.etag.is_empty() && !rooted.known {\n"]],
     "cargo": ["test", "--locked", "--lib", "heap::tests::a_known_node_is_held_by_its_pointer_alone"]
   },
   {
@@ -1845,12 +1845,12 @@
   },
   {
     "name": "pointers: a revision that isn't the allocation's passes",
-    "edits": [["src/turso/heap.rs", "is_some_and(|row| row.revision != *revision)", "is_some_and(|_| false)"]],
+    "edits": [["src/reservation.rs", "is_some_and(|row| row.revision != *revision)", "is_some_and(|_| false)"]],
     "cargo": ["test", "--locked", "--lib", "turso::deep::a_pointer_names_one_allocation_of_its_node"]
   },
   {
     "name": "pointers: only a named node's revision counts",
-    "edits": [["src/turso/heap.rs", "            } else if let Some(error) = self.check_stated(stated)? {\n                Some(error)\n", ""]],
+    "edits": [["src/reservation.rs", "check_stated(rows, stated)?.or_else(|| collides(current, &wanted))", "collides(current, &wanted)"], ["src/reservation.rs", "check_children(rows, &wanted.edges, stated, &request.proofs)?", "check_children(rows, &wanted.edges, &Stated::new(), &request.proofs)?"]],
     "cargo": ["test", "--locked", "--lib", "turso::deep::a_pointer_names_one_allocation_of_its_node"]
   },
   {
@@ -2122,8 +2122,8 @@
   },
   {
     "name": "releasing: what a kept range relies on goes",
-    "edits": [["src/erasure.rs", "(Some(min), Some(max)) => bands.push(Leases {", "(Some(min), Some(max)) => drop(Leases {"]],
-    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
+    "edits": [["src/erasure.rs", "        bands.extend(Leases::of(&kept)?);\n", "        Leases::of(&kept)?;\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_kept_range_has_its_leases"],
     "replay": "turso::compaction::mbt::leases::"
   },
   {
@@ -2146,6 +2146,45 @@
     "name": "store: a draft's own rows come first, going back",
     "edits": [["src/store.rs", "        if scan.back {\n            new.reverse();", "        if scan.back {\n            new.rotate_left(0);"]],
     "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "commits: a marker retains nothing",
+    "edits": [["src/commits.rs", "            retain(draft, node, &owner)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "commits: what a marker refers to isn't promoted",
+    "edits": [["src/commits.rs", "            task.set(\"upstream\", &upstream_key(upstream))?;\n            task.set(\"prioritized\", at)?;\n            draft.put(task)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::marker_graphs"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "commits: what was staged is never swept",
+    "edits": [["src/commits.rs", "            let mut task = Record::new(\"sweeping_tasks\", key)?;\n            task.set(\"prioritized\", at)?;\n            draft.put(task)?;\n", "            Record::new(\"sweeping_tasks\", key)?;\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "reserving: a node doesn't retain its children",
+    "edits": [["src/reservation.rs", "            retain(draft, child, id)?;\n", "            let _ = child;\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::a_parent_retains"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "reserving: a child that was verified and then reserved again counts",
+    "edits": [["src/reservation.rs", "            && self.revision == found.revision\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::"]
+  },
+  {
+    "name": "reserving: a child without an object counts",
+    "edits": [["src/reservation.rs", "            && !found.etag.is_empty()\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::a_parent_retains"]
+  },
+  {
+    "name": "branching: what another branch has a lock on goes too",
+    "edits": [["src/erasure.rs", "    if branching::locked(draft, flow, (&span.after, &span.through))?.is_some() {\n", "    if branching::locked(draft, flow, (&span.after, &span.through))?.is_some() && false {\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_range_is_kept_for_each_of_its_branches"]
   },
   {
     "name": "promoting: a node is marked before what it retains",

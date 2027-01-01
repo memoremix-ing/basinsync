@@ -1008,6 +1008,28 @@ fn a_kept_range_has_its_leases() -> Result<()> {
     }
     model.finish()
 }
+/// Two branches begin in a range, and it is kept until both have markers of their own.
+#[test]
+fn a_range_is_kept_for_each_of_its_branches() -> Result<()> {
+    let mut model = Model::new()?;
+    model.feed(0, &[(0, None)])?;
+    model.commit(0, &BTreeSet::new(), [(Covers::All, None)])?;
+    for branch in [MADE, MADE + 1] {
+        model.branch((branch, 0), None)?;
+    }
+    model.feed(0, &[(0, None)])?;
+    model.commit(0, &BTreeSet::new(), [(Covers::All, None)])?;
+    model.world.settle()?;
+    model.ask(0, 2)?;
+    for branch in [MADE, MADE + 1] {
+        while model.round(0, 1, false)? {
+            model.check()?;
+        }
+        model.commit(branch, &BTreeSet::new(), [(Covers::Last, None)])?;
+        model.check()?;
+    }
+    model.finish()
+}
 /// A marker leaves a node to a lease, and a branch begins there. The Flow goes on until it is
 /// stronger than that lease, and is compacted. No event that the branch has kept relies on the
 /// lease, but the state it begins from does.

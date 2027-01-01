@@ -715,6 +715,7 @@ impl Command {
     }
 }
 
+#[derive(Debug)]
 pub struct Reserved {
     pub context: BTreeMap<String, String>,
     pub id: String,
@@ -723,7 +724,7 @@ pub struct Reserved {
     pub write: bool,
     pub preview: bool,
 }
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Outcome {
     pub retainers: BTreeMap<usize, RetainerError>,
     pub errors: BTreeMap<usize, NodeError>,

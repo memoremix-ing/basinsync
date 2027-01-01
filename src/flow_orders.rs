@@ -387,7 +387,8 @@ impl Planned {
                 && self.etag.is_empty(),
             "a BulkOrder of Flow {flow:?} does not follow its last"
         );
-        let row = Row::load(conn, flow)?.with_context(|| format!("no Flow {flow:?}"))?;
+        let row = Row::load(&Rows::of(conn.clone()), flow)?
+            .with_context(|| format!("no Flow {flow:?}"))?;
         ensure!(
             self.end().milestone <= row.at.milestone,
             "a BulkOrder of Flow {flow:?} passes its last event"
@@ -618,7 +619,8 @@ impl Source {
     }
     /// Plan BulkOrders of all that the Flow has and the index does not.
     pub fn plan(&self, flow: &str, target: usize) -> Result<Vec<Sealed>> {
-        let row = Row::load(&self.index, flow)?.with_context(|| format!("no Flow {flow:?}"))?;
+        let row = Row::load(&Rows::of(self.index.clone()), flow)?
+            .with_context(|| format!("no Flow {flow:?}"))?;
         let mut end = end(&self.index, flow)?;
         let mut made = vec![];
         let mut draft = None;
@@ -674,7 +676,8 @@ impl Waiting {
         if !flows.is_empty() {
             let conn = snapshot.view.connect()?;
             for flow in flows {
-                let row = Row::load(&conn, &flow)?.with_context(|| format!("no Flow {flow:?}"))?;
+                let row = Row::load(&Rows::of(conn.clone()), &flow)?
+                    .with_context(|| format!("no Flow {flow:?}"))?;
                 if row.coordinate >= end(&conn, &flow)?.coordinate + target {
                     due.insert(flow);
                 }

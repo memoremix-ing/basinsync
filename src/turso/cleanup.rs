@@ -1,24 +1,6 @@
 use super::*;
 use crate::cleanup::Task;
 
-/// What was staged for a Viewpoint is over once that is committed.
-pub(super) fn end_staging(
-    conn: &Arc<Connection>,
-    flow: &str,
-    viewpoint: &str,
-    now: &str,
-) -> Result<()> {
-    execute(
-        conn,
-        "DELETE FROM staging_areas WHERE flow=?1 AND viewpoint=?2",
-        &[flow, viewpoint],
-    )?;
-    execute(
-        conn,
-        "INSERT INTO sweeping_tasks(flow,viewpoint,prioritized) VALUES(?1,?2,?3) ON CONFLICT(flow,viewpoint) DO NOTHING",
-        &[flow, viewpoint, now],
-    )
-}
 pub(super) fn execute(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Result<()> {
     let values = values.iter().map(|value| (*value).to_owned());
     execute_values(conn, sql, values.map(Value::build_text))

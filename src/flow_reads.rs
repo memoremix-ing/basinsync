@@ -225,7 +225,7 @@ impl Edition {
         let flow = request.flow.as_str();
         let sql = "SELECT f.revision, t.milestone, t.update_id, coalesce(t.strength, f.source_strength, x''), t.compacted FROM flows f LEFT JOIN flow_tails t ON t.flow = f.id WHERE f.id = ?1";
         let found = rows.select(sql, [Value::build_text(flow.to_owned())], |row| {
-            let revision = turso::revision(row.get::<&str>(0)?)?;
+            let revision = crate::commits::canonical(row.get::<&str>(0)?)?;
             let strength = turso::strength(row.get_value(3))?.unwrap_or_default();
             // Nothing has been appended yet.
             if matches!(row.get_value(1), Value::Null) {

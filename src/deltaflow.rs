@@ -2,18 +2,17 @@
 //! against, and replies.
 use crate::{
     auth::Refusal,
-    checksum, envbuf, event,
+    checksum, commits, envbuf, event,
     flexbuffer::{self, Extension},
     lexidecimal,
-    turso::{self, Rows},
+    store::{Draft, Read, Record, texts},
 };
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use flexbuffers::{FlexBufferType, MapReader, Reader};
 use num_bigint::{BigInt, BigUint};
 use serde::{Serialize, ser::SerializeSeq};
-use std::{collections::BTreeMap, num::NonZeroUsize, ops::Range, sync::Arc};
-use turso_core::{Connection, Value};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 pub const COMMAND: &str = "sts/0/databasin/deltaflow";
 const MAX_UPDATE_ID: usize = 64;
@@ -65,6 +64,21 @@ impl Leases {
         let min = Some(&self.min).filter(|min| **min != self.max);
         let ends = min.into_iter().chain([&self.max]);
         ends.map(|end| serde_bytes::Bytes::new(end))
+    }
+    /// What a row has as `weakest` and `strongest`, unless they are null.
+    pub(crate) fn of(row: &Record) -> Result<Option<Self>> {
+        match (row.bytes("weakest")?, row.bytes("strongest")?) {
+            (Some(min), Some(max)) => Ok(Some(Self {
+                min: min.into(),
+                max: max.into(),
+            })),
+            (None, None) => Ok(None),
+            _ => anyhow::bail!("half a band"),
+        }
+    }
+    pub(crate) fn store(&self, row: &mut Record) -> Result<()> {
+        row.set_bytes("weakest", &self.min)?;
+        row.set_bytes("strongest", &self.max)
     }
     /// Those of both.
     pub(crate) fn with(self, other: Self) -> Self {
@@ -363,58 +377,44 @@ impl Row {
     }
 
     /// `None` if there is no such Flow.
-    pub(crate) fn load(conn: &Arc<Connection>, flow: &str) -> Result<Option<Self>> {
-        let sql = "SELECT milestone, update_id, strength, coordinate, crc32c FROM flow_tails WHERE flow = ?1";
-        let flow_id = Value::build_text(flow.to_owned());
-        let found = Rows::of(conn.clone()).select(sql, [flow_id], |row| {
-            let blob = |n| match row.get_value(n) {
-                Value::Blob(bytes) => Ok(bytes.to_vec()),
-                _ => anyhow::bail!("an update id or a strength must be a blob"),
-            };
-            let coordinate: BigUint = row.get::<&str>(3)?.parse()?;
-            ensure!(
-                coordinate.to_string() == row.get::<&str>(3)?,
-                "invalid coordinate"
-            );
-            Ok(Self {
-                at: Position {
-                    milestone: lexidecimal::decode(row.get::<&str>(0)?)?
-                        .to_biguint()
-                        .context("negative Flow Milestone")?,
-                    update: blob(1)?,
-                },
-                strength: blob(2)?,
-                coordinate,
-                crc32c: checksum::parse(row.get::<&str>(4)?)?,
-            })
-        })?;
-        Ok(match found.into_iter().next() {
+    pub(crate) fn load(rows: &impl Read, flow: &str) -> Result<Option<Self>> {
+        let Some(row) = rows.get("flow_tails", &texts([flow]))? else {
             // One that nothing has been appended to has no row.
-            None => turso::opening(conn, flow)?.map(|strength| Self {
+            let strength = commits::opening(rows, flow)?;
+            return Ok(strength.map(|strength| Self {
                 strength,
                 ..Self::default()
-            }),
-            found => found,
-        })
+            }));
+        };
+        let coordinate: BigUint = row.text("coordinate")?.parse()?;
+        ensure!(
+            coordinate.to_string() == row.text("coordinate")?,
+            "invalid coordinate"
+        );
+        let milestone = lexidecimal::decode(row.text("milestone")?)?.to_biguint();
+        Ok(Some(Self {
+            at: Position {
+                milestone: milestone.context("negative Flow Milestone")?,
+                update: row.bytes("update_id")?.context("no update id")?.into(),
+            },
+            strength: row.bytes("strength")?.context("no strength")?.into(),
+            coordinate,
+            crc32c: checksum::parse(row.text("crc32c")?)?,
+        }))
     }
-
-    pub(crate) fn store(&self, conn: &Arc<Connection>, flow: &str) -> Result<()> {
-        let mut query = conn.prepare("INSERT INTO flow_tails (flow, milestone, update_id, strength, coordinate, crc32c) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (flow) DO UPDATE SET milestone = excluded.milestone, update_id = excluded.update_id, strength = excluded.strength, coordinate = excluded.coordinate, crc32c = excluded.crc32c")?;
-        for (index, value) in [
-            Value::build_text(flow.to_owned()),
-            Value::build_text(positive(&self.at.milestone)),
-            Value::from_blob(self.at.update.clone()),
-            Value::from_blob(self.strength.clone()),
-            Value::build_text(self.coordinate.to_string()),
-            Value::build_text(checksum::format(self.crc32c)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            query.bind_at(NonZeroUsize::new(index + 1).unwrap(), value)?;
-        }
-        query.run_ignore_rows()?;
-        Ok(())
+    /// Record where a Flow's events now end.
+    pub(crate) fn store(&self, draft: &mut Draft<impl Read>, flow: &str) -> Result<()> {
+        let key = texts([flow]);
+        let mut row = match draft.get("flow_tails", &key)? {
+            Some(row) => row,
+            None => Record::new("flow_tails", key)?,
+        };
+        row.set("milestone", &positive(&self.at.milestone))?;
+        row.set_bytes("update_id", &self.at.update)?;
+        row.set_bytes("strength", &self.strength)?;
+        row.set("coordinate", &self.coordinate.to_string())?;
+        row.set("crc32c", &checksum::format(self.crc32c))?;
+        draft.put(row)
     }
 }
 

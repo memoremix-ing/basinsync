@@ -76,7 +76,7 @@ compare that with the state that it claims. A debug build of the server does so 
 
 Rules are being moved out of SQL one by one, as the *storage plan*[~][storage-plan] has it. One that is reads rows through `src/store.rs`, which knows no
 engine, and returns what it changes; `src/turso/rows.rs` answers it from Turso's tables and makes the changes. `src/cleanup.rs` decides what is freed, `src/erasure.rs` what a compaction may release and erase,
-`src/promotion.rs` and `src/kernel/promotion.rs` what is marked and promoted, `src/auth.rs` what *keys*[~][api-key] and *grants*[~][grant] there are, and `src/kernel.rs` and its modules all that `kernel.turso` has.
+`src/promotion.rs` and `src/kernel/promotion.rs` what is marked and promoted, `src/reservation.rs` what may be reserved, `src/commits.rs` what a commit changes, `src/auth.rs` what *keys*[~][api-key] and *grants*[~][grant] there are, and `src/kernel.rs` and its modules all that `kernel.turso` has.
 
 Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each
 against those before it, for the leader and for replay. `src/archive.rs` plans and uploads

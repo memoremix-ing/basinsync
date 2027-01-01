@@ -5,7 +5,7 @@ use crate::{
     compaction::{Command, Erasure, Kept, Progress, Span, Step},
     deltaflow::Leases,
     erasure, flow_orders,
-    lexidecimal::{from_natural, natural},
+    lexidecimal::natural,
 };
 use anyhow::Context;
 use branching::text;
@@ -18,9 +18,6 @@ mod tests;
 
 fn first<T>(found: Vec<T>) -> Option<T> {
     found.into_iter().next()
-}
-fn number(row: &turso_core::Row, column: usize) -> Result<BigUint> {
-    from_natural(row.get(column)?)
 }
 fn viewpoint(row: &turso_core::Row, column: usize) -> Result<Viewpoint> {
     Viewpoint::from_natural(row.get(column)?)
@@ -135,7 +132,9 @@ pub(crate) fn locked(
 ) -> Result<Vec<(Viewpoint, Span)>> {
     let (mut after, end) = (covers(conn, flow, from)?, covers(conn, flow, until)?);
     let mut found = vec![];
-    while let Some(milestone) = branching::locked(conn, flow, (&after, &end))? {
+    while let Some(milestone) =
+        crate::branching::locked(&Rows::of(conn.clone()), flow, (&after, &end))?
+    {
         let base = branching::base(conn, flow, &milestone)?;
         let base = base.context("what a lock is on is gone")?;
         let span = Span {
@@ -146,61 +145,6 @@ pub(crate) fn locked(
         found.push((base, span));
     }
     Ok(found)
-}
-/// The range kept of a Flow's history whose marker and events lead up to a Milestone.
-pub(crate) fn kept_with(
-    conn: &Arc<Connection>,
-    flow: &str,
-    milestone: &BigUint,
-) -> Result<Option<(Viewpoint, Span)>> {
-    let sql = "SELECT viewpoint,after,through FROM kept_ranges WHERE flow=?1 AND after<=?2 ORDER BY viewpoint DESC LIMIT 1";
-    let values = [flow, &natural(milestone)].map(text);
-    let found = Rows::of(conn.clone()).select(sql, values, |row| {
-        let (after, through) = (number(row, 1)?, number(row, 2)?);
-        Ok((viewpoint(row, 0)?, Span { after, through }))
-    })?;
-    Ok(first(found).filter(|(_, span)| *milestone < span.through))
-}
-/// Now that a lock on this Milestone is gone, have what it alone kept erased.
-pub(super) fn unlocked(
-    conn: &Arc<Connection>,
-    flow: &str,
-    milestone: &BigUint,
-    at: &str,
-) -> Result<()> {
-    let Some((viewpoint, span)) = kept_with(conn, flow, milestone)? else {
-        return Ok(());
-    };
-    if branching::locked(conn, flow, (&span.after, &span.through))?.is_some() {
-        return Ok(());
-    }
-    let sql = "DELETE FROM kept_ranges WHERE flow=?1 AND viewpoint=?2";
-    execute(conn, sql, &[flow, &viewpoint.natural()])?;
-    let until = viewpoint.next();
-    queue(
-        conn,
-        flow,
-        &Erasure {
-            viewpoint,
-            until,
-            span,
-        },
-        at,
-    )
-}
-fn queue(conn: &Arc<Connection>, flow: &str, erasure: &Erasure, at: &str) -> Result<()> {
-    let Erasure {
-        viewpoint,
-        until,
-        span,
-    } = erasure;
-    let ends = [viewpoint.natural(), until.natural()];
-    let events = [natural(&span.after), natural(&span.through)];
-    execute(
-        conn,
-        "INSERT INTO erasure_tasks(flow,viewpoint,until,after,through,prioritized) VALUES(?1,?2,?3,?4,?5,?6)",
-        &[flow, &ends[0], &ends[1], &events[0], &events[1], at],
-    )
 }
 /// Whether a command has anything to do. Another may have come first.
 pub(crate) fn applies(conn: &Arc<Connection>, command: &Command) -> Result<bool> {
@@ -373,16 +317,12 @@ fn between(
         return Ok(());
     }
     let span = Span { after, through };
-    queue(
-        conn,
-        flow,
-        &Erasure {
-            viewpoint,
-            until,
-            span,
-        },
-        at,
-    )
+    let erasure = Erasure {
+        viewpoint,
+        until,
+        span,
+    };
+    rows::decide(ID, conn, |draft| erasure::queue(draft, flow, &erasure, at))
 }
 fn keep(conn: &Arc<Connection>, flow: &str, kept: &Kept) -> Result<()> {
     let [weakest, strongest] = ends(kept.band.as_ref());

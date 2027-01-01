@@ -93,6 +93,9 @@ impl Record {
     pub fn set_int(&mut self, field: &str, n: i64) -> Result<()> {
         self.fill(field, "int", Value::Int(n))
     }
+    pub fn set_bytes(&mut self, field: &str, bytes: &[u8]) -> Result<()> {
+        self.fill(field, "bytes", Value::Bytes(bytes.into()))
+    }
     fn fill(&mut self, field: &str, kind: &str, value: Value) -> Result<()> {
         let field = self.of.named(field)?;
         ensure!(
