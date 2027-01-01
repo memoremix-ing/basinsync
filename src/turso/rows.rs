@@ -1,6 +1,9 @@
 //! What is in the Basin's tables as rows that any engine can take.
 use super::{Rows, writer::Writer};
-use crate::rows::{Change, Changes, Collection, Field, Index, Key, Row, Schemas, Summary, Value};
+use crate::{
+    rows::{Change, Changes, Collection, Field, Index, Key, Row, Schemas, Summary, Value},
+    store::{Draft, Read, Record, Scan},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -215,6 +218,7 @@ struct Table {
     database: &'static str,
     name: &'static str,
     collection: Collection,
+    columns: String,
     /// To read one row, or all.
     one: String,
     all: String,
@@ -282,6 +286,7 @@ static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| {
                 values.join(",")
             ),
             delete: format!("DELETE FROM {table} WHERE {wanted}"),
+            columns,
             collection: Collection {
                 id: *id,
                 name: (*name).into(),
@@ -300,6 +305,14 @@ fn tables(database: &str) -> impl Iterator<Item = &'static Table> {
     TABLES
         .iter()
         .filter(move |table| table.database == database)
+}
+/// The collection of this name.
+pub(crate) fn collection(name: &str) -> Result<&'static Collection> {
+    Ok(&table(name)?.collection)
+}
+fn table(name: &str) -> Result<&'static Table> {
+    let found = TABLES.iter().find(|table| table.collection.name == name);
+    found.with_context(|| format!("no collection {name}"))
 }
 /// The schemas that a database has from its first edit on.
 pub(crate) fn schemas(database: &str) -> Schemas {
@@ -346,6 +359,61 @@ impl Table {
         })?;
         ensure!(found.len() < 2, "two rows of {} with one key", self.name);
         Ok(found.into_iter().next())
+    }
+}
+
+impl Read for Rows {
+    fn get(&self, of: &str, key: &[Value]) -> Result<Option<Record>> {
+        let table = table(of)?;
+        let row = table.get(self, key)?;
+        Ok(row.map(|row| Record {
+            of: &table.collection,
+            key: key.into(),
+            row,
+        }))
+    }
+    fn first(&self, scan: &Scan, limit: usize) -> Result<Vec<Record>> {
+        let table = table(&scan.of.name)?;
+        let names = scan.by.iter().map(|id| Ok(&*scan.of.field(*id)?.name));
+        let names = names.collect::<Result<Vec<_>>>()?;
+        let values: Vec<_> = scan.with.iter().chain(&scan.after).collect();
+        ensure!(
+            values.len() <= names.len() && !values.contains(&&Value::Null),
+            "a scan that no index has"
+        );
+        let mut found = vec![];
+        // After (a, b) is first what has a and is after b, and then what is after a. One query for both would
+        // look at every row.
+        let (most, least) = (values.len(), (scan.with.len() + 1).min(values.len()));
+        for some in (least..=most).rev() {
+            let mut wanted = vec![];
+            for (at, name) in names[..some].iter().enumerate() {
+                let last = at + 1 == some && !scan.after.is_empty();
+                wanted.push(format!("{name}{}?{}", if last { ">" } else { "=" }, at + 1));
+            }
+            let sql = format!(
+                "SELECT {} FROM {}{}{} ORDER BY {} LIMIT ?{}",
+                table.columns,
+                table.name,
+                if wanted.is_empty() { "" } else { " WHERE " },
+                wanted.join(" AND "),
+                names.join(","),
+                some + 1,
+            );
+            // One text of it for any limit, as each is kept.
+            let most = i64::try_from(limit - found.len()).unwrap_or(i64::MAX);
+            let values = values[..some].iter().map(|value| bound(value));
+            let values = values.chain([turso_core::Value::from_i64(most)]);
+            found.extend(self.select(&sql, values, |row| {
+                let (key, row) = table.read(row)?;
+                let of = &table.collection;
+                Ok(Record { of, key, row })
+            })?);
+            if found.len() == limit {
+                break;
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -462,6 +530,17 @@ pub(super) fn replay(changes: &Changes, database: &str, rows: &Rows) -> Result<(
         rows.each(&table.put, values, |_| Ok(true))?;
     }
     Ok(())
+}
+/// Have a rule change rows of a database in the transaction that `conn` is in.
+pub(crate) fn decide(
+    database: &str,
+    conn: &Arc<Connection>,
+    rule: impl FnOnce(&mut Draft<Rows>) -> Result<()>,
+) -> Result<()> {
+    let rows = Rows::of(conn.clone());
+    let mut draft = Draft::over(&rows);
+    rule(&mut draft)?;
+    replay(&draft.finish(), database, &rows)
 }
 // Turso's logical frames, as far as they say which rows a transaction touched.
 

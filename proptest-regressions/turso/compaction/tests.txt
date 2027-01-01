@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e046b062b5c6a575f2d62f3dc12d19b82e8deb17b9ab818c0c357e030315820f # shrinks to opening = [Feed(0, [(0, None)]), Feed(0, [(0, None)]), Commit { flow: 0, nodes: {}, markers: [(Any(Index(0)), None)] }, Feed(0, [(0, None)]), Commit { flow: 0, nodes: {}, markers: [(Any(Index(454492)), Some((1, 2)))] }, Branch { destination: 2, source: 0, milestone: Some(Index(4516315914698007510)) }, Branch { destination: 2, source: 0, milestone: Some(Index(13863927202999802848)) }, Branch { destination: 3, source: 0, milestone: Some(Index(10081981017570504767)) }, Compact(0, Index(392045761962971921), true), Round { flow: 0, steps: [false, true, false, true, false, true], limit: 2 }, Compact(0, Index(14315514400935806826), false), Round { flow: 0, steps: [false, true, false, true, false, true], limit: 2 }], steps = [Branch { destination: 5, source: 0, milestone: Some(Index(1529232814202823830)) }, Branch { destination: 3, source: 2, milestone: Some(Index(9827043085027703641)) }, Round { flow: 0, steps: [false, true, false, false, true], limit: 2 }, Feed(5, [(1, None), (3, Some((2, 1)))])]

@@ -8,6 +8,7 @@
  * - a freed parent releases its lowest child id first;
  * - a compacted marker does too, and is forgotten in the same transaction once it has
  *   none left; one round is finished before the next begins;
+ * - erasing a node that still retains others is asked for too, and refused;
  * - `verify` alone is left out: the server caches a child's ETag only in a
  *   request that also uses it.
  *
@@ -21,6 +22,28 @@ module heap_server {
   pure def first(ns: Set[str]): str = ORDER.select(n => ns.contains(n)).head()
   def staged(vp: int): Set[str] = edges.filter(e => e._2 == STAGING.get(vp)).map(e => e._1)
   def held(p: str): Set[str] = edges.filter(e => e._2 == p).map(e => e._1)
+
+  // A parent's id in use for the second time, and freed again but still holding its children, while DELETEs
+  // of its first objects may still land and be acknowledged.
+  action start_reused = all {
+    rows' = Map(
+      "a" -> { rev: 1, verified: true, freed: false, marked: false, promoted: false },
+      "b" -> { rev: 2, verified: true, freed: false, marked: false, promoted: false },
+      "c" -> { rev: 4, verified: false, freed: true, marked: false, promoted: false },
+    ),
+    edges' = Set(("a", "c"), ("b", "c")), young' = Set(("a", 1), ("b", 2)), old' = Set(), viewpoint' = 3,
+    sweeping' = Set(), marking' = Set(1, 2), signs' = Set(), committed' = Map(1 -> Set(), 2 -> Set()),
+    issued' = Set(("a", 1), ("b", 2), ("c", 3), ("c", 4)), deletes' = Set(("c", 3)), deleted' = Set(("c", 3)),
+    retired' = Set(), revisions' = 5, happened' = Set(),
+    oldest' = 0, kept' = 1, oldDeletes' = Set(), oldDeleted' = Set(),
+  }
+
+  action refuseErase(n: str): bool = all {
+    live(n), rows.get(n).freed, holds(n),
+    rows' = rows, edges' = edges, young' = young, old' = old, viewpoint' = viewpoint, sweeping' = sweeping,
+    marking' = marking, signs' = signs, committed' = committed, issued' = issued, deletes' = deletes,
+    deleted' = deleted, revisions' = revisions, sameCompaction, happened' = happened, retired' = retired,
+  }
 
   // sweepEdge(vp, n) on the last staged node, then finishSweep(vp).
   action sweepLast(vp: int, n: str): bool = all {
@@ -81,6 +104,8 @@ module heap_server {
     serverRelease(p),
     nondet n = NODES.oneOf()
     issueErase(n),
+    nondet n = NODES.oneOf()
+    refuseErase(n),
     nondet n = NODES.oneOf()
     nondet rev = REVISIONS.oneOf()
     landErase(n, rev),

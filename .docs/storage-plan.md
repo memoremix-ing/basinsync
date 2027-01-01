@@ -195,6 +195,8 @@ trait Engine {
 }
 ```
 
+- Rules don't see it. They name a collection and the fields of its key or of an index, and get rows, through
+  `Read` in `src/store.rs`. Over Turso's tables that is SQL for now, and once engines hold keys and values, one function over this interface.
 - A key's first byte is its table or index. The engine knows neither; one function above it derives index entries.
 - Keys in the store are the key's values in *FoundationDB's tuple encoding*[~][tuple-layer], whose bytes sort as the values do. That stays within a
   server and in what `state` hashes: no event has it. An image does, so it belongs to what `engine` names.
@@ -202,7 +204,8 @@ trait Engine {
   `recent.turso` stays apart: it is each server's own index of the events that it has on disk, and no event or backup has it.
 - The store has only what is published. The one or two batches that are prepared but not published wait in memory as edits,
   and reads of them look there first. A lost race drops them, so nothing has to be rolled back.
-- There is one writer. Rules read a version and return edits, without I/O, so a test can run one on any version, and a replay of a spec's trace step by step.
+- There is one writer. Rules read a version and make their changes in a `Draft` of the next, without I/O, so a test can run one on any version, and a
+  replay of a spec's trace step by step. What a rule decides is what the event has, and the leader makes it as a follower does.
 - redb, SQLite, and Turso each hold one table of keys and values. Each is a Cargo feature, and `BASINSYNC_ENGINE` picks one
   that was built in. Tests build all three; a release has only the default unless asked. redb by itself built in 9 s, and Turso in 97.
 - Known limits: redb's file grows while an old version is held, and its cache size must be set. SQLite's log
@@ -247,6 +250,16 @@ Each is a PR, with every check of the *development notes*[~][development].
 | 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
 | 4 | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
 | 5 | redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
+
+Of the fourth, these rules are done:
+
+| Rule | Where | Guarded by the replay of |
+| --- | --- | --- |
+| No node is freed, or forgotten, while something retains it, or while it retains others | Cleanups (`src/cleanup.rs`), and the steps of compactions that release edges | `heap_server.qnt`, `leases_server.qnt`, `kernel_server.qnt` |
+
+Each goes in two steps. First SQL still decides, and an event fails if the rule differs, while every suite runs. Then the SQL goes, so that
+planted bugs are caught by the tests and the replays alone. For this rule the two were compared 15,166 times, 4,429 of them with something to decide, and
+never differed.
 
 The third comes before the port because it guards it: the port rewrites the rules that delete data, and the *specs of
 those*[~][diy/0zgf/261230-test-suite-audit] weren't tied to the server before.

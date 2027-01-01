@@ -8,6 +8,7 @@
 [milestone]: <../docs/glossary/milestone.md>
 [openfga]: <../docs/glossary/openfga.md>
 [rsocket]: <../docs/glossary/rsocket.md>
+[storage-plan]: <storage-plan.md>
 [turso]: <../docs/glossary/turso.md>
 
 # Repository development
@@ -71,6 +72,9 @@ a second a trace, and the kernel's two.
 At their end the client suites follow each Timeline from its `ingestrows` alone with `tests/clients/rows.ts`, a reader that
 shares nothing with the server's, and compare every state that events claim. The library's own tests also count all rows after each event, and
 compare that with the state that it claims. A debug build of the server does so once, when it has recovered.
+
+Rules are being moved out of SQL one by one, as the *storage plan*[~][storage-plan] has it. One that is reads rows through `src/store.rs`, which knows no
+engine, and returns what it changes; `src/turso/rows.rs` answers it from Turso's tables and makes the changes. `src/cleanup.rs`, which decides what is freed, is the first.
 
 Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each
 against those before it, for the leader and for replay. `src/archive.rs` plans and uploads

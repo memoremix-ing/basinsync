@@ -1195,7 +1195,7 @@
   },
   {
     "name": "leases: a sweep takes every edge there is",
-    "edits": [["src/turso/cleanup.rs", "            let edges = held(conn, &owner, budget)?;\n", "            let mut edges = held(conn, &owner, budget)?;\n            for (node, _) in edges.clone() {\n                let sql = \"SELECT retainer FROM userspace_edges WHERE node=?1 AND retainer>='_w_'\";\n                let others = strings(conn, sql, &[&node])?;\n                edges.extend(others.into_iter().map(|other| (node.clone(), other)));\n            }\n"]],
+    "edits": [["src/cleanup.rs", "    draft.delete(edge)?;\n    let id = edge.text(\"node\")?;\n", "    let id = edge.text(\"node\")?;\n    let all = Scan::of(USERSPACE.edges, \"node retainer\")?.with(texts([id]));\n    for edge in draft.first(&all, 99)? {\n        draft.delete(&edge)?;\n    }\n"]],
     "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::sweeps_leave_leased_nodes"]
   },
   {
@@ -1587,7 +1587,7 @@
   },
   {
     "name": "kernel compaction: a node that a backup has is forgotten",
-    "edits": [["src/kernel/compaction.rs", "DELETE FROM kernelspace_nodes WHERE id={} AND {IDLE}", "DELETE FROM kernelspace_nodes WHERE id={} AND ({IDLE} OR 1)"]],
+    "edits": [["src/cleanup.rs", "                && self.is_idle(draft, id)?\n", ""]],
     "cargo": ["test", "--locked", "--lib", "kernel::compaction::tests::steps_keep"],
     "replay": "kernel::compaction::mbt::"
   },
@@ -2037,5 +2037,75 @@
     "name": "rows: a backup may lack a table",
     "edits": [["tests/clients/rows.ts", ".filter(name => databaseOf(name) === database)", ".filter(name => databaseOf(name) === database && Object.keys(image).map(of).includes(name))"]],
     "bun": ["test", "tests/clients/rows.test.ts", "-t", "a backup has every table"]
+  },
+  {
+    "name": "freeing: a node goes that something else retains",
+    "edits": [["src/cleanup.rs", "    if USERSPACE.retains(draft, id)? {\n", "    if false {\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::sweeps_leave_leased"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "freeing: a node that nothing retains stays",
+    "edits": [["src/cleanup.rs", "        node.set(\"freed\", at)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::queued_sweeps"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "freeing: a sweep ends before its edges do",
+    "edits": [["src/cleanup.rs", "        if release_from(&mut draft, &stage, &mut budget, at)? {", "        if release_from(&mut draft, &stage, &mut budget, at)? || true {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::queued_sweeps"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "freeing: a late DELETE takes the next allocation",
+    "edits": [["src/cleanup.rs", "node.text(\"revision\")? == freed.revision && node", "freed.revision.len() > 1 && node"], ["src/cleanup.rs", "node.text(\"freed\")? == freed.freed;", "!node.text(\"id\")?.is_empty();"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::queued_sweeps"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "freeing: a node is forgotten while it retains others",
+    "edits": [["src/cleanup.rs", "            && USERSPACE.is_idle(&draft, &freed.id)?\n", "            && !USERSPACE.retains(&draft, &freed.id)?\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::"],
+    "replay": "turso::mbt::"
+  },
+  {
+    "name": "freeing: an event releases more edges than it may",
+    "edits": [["src/cleanup.rs", "edges.iter().take(*budget)", "edges.iter().take(*budget + 1)"]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::"]
+  },
+  {
+    "name": "freeing: nodes that were freed together are looked at once",
+    "edits": [["src/cleanup.rs", "after = texts([last.text(\"freed\")?, last.text(\"id\")?]);", "after = texts([last.text(\"freed\")?]);"]],
+    "cargo": ["test", "--locked", "--lib", "turso::cleanup::tests::nodes_freed_together"]
+  },
+  {
+    "name": "freeing: nodes are found that still retain others",
+    "edits": [["src/cleanup.rs", "let alone = USERSPACE.held(rows, id, 1)?.is_empty();", "let alone = true;"]],
+    "cargo": ["test", "--locked", "--lib", "turso::deep::"]
+  },
+  {
+    "name": "store: a draft reads what it has deleted",
+    "edits": [["src/store.rs", "limit.saturating_add(gone)", "limit"]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "store: a draft finds a row where it no longer is",
+    "edits": [["src/store.rs", "(record.place(&scan.by)? == *place).then_some(record)", "Some(record)"]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "store: a draft's own rows come last",
+    "edits": [["src/store.rs", "        new.sort_by(|a, b| a.0.cmp(&b.0));\n        new.trunc", "        new.reverse();\n        new.trunc"]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "store: a scan begins with what it is to be after",
+    "edits": [["src/turso/rows.rs", "if last { \">\" }", "if last { \">=\" }"]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "store: a scan ends with the first field's value",
+    "edits": [["src/turso/rows.rs", "for some in (least..=most).rev() {", "for some in (least.max(most)..=most).rev() {"]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
   }
 ]

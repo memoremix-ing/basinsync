@@ -69,9 +69,13 @@ pub struct Collection {
 pub type Schemas = BTreeMap<u32, Collection>;
 
 impl Collection {
-    fn field(&self, id: u32) -> Result<&Field> {
+    pub(crate) fn field(&self, id: u32) -> Result<&Field> {
         let found = self.fields.iter().find(|field| field.id == id);
         found.with_context(|| format!("{} has no field {id}", self.name))
+    }
+    pub(crate) fn named(&self, name: &str) -> Result<&Field> {
+        let found = self.fields.iter().find(|field| field.name == name);
+        found.with_context(|| format!("{} has no field {name}", self.name))
     }
     fn names(&self) -> BTreeMap<&str, &Field> {
         self.fields.iter().map(|f| (f.name.as_str(), f)).collect()

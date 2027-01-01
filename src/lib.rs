@@ -32,6 +32,7 @@ pub mod rows;
 pub mod scratch;
 pub mod sequence;
 pub mod spool;
+pub mod store;
 pub mod timeline;
 
 pub mod analogue;

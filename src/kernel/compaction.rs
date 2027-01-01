@@ -3,8 +3,10 @@
 use super::*;
 use crate::{
     analogue,
+    cleanup::KERNELSPACE,
     compaction::{Span, delete_orders_in},
     epilogue, object_read,
+    store::Record,
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{
@@ -132,12 +134,7 @@ pub(crate) fn apply(conn: &Arc<Connection>, step: &Step, upstream: &BigUint) -> 
             }
         }
         Step::Forget { nodes } => {
-            for node in nodes {
-                conn.execute(format!(
-                    "DELETE FROM kernelspace_nodes WHERE id={} AND {IDLE}",
-                    q(node)
-                ))?;
-            }
+            turso::rows::decide(ID, conn, |draft| KERNELSPACE.forget(draft, nodes))?;
         }
         Step::Finish { recheck } => {
             ensure!(now.begun(), "no round to finish");
@@ -147,9 +144,6 @@ pub(crate) fn apply(conn: &Arc<Connection>, step: &Step, upstream: &BigUint) -> 
     }
     Ok(())
 }
-
-/// Whether a node has no edge left.
-const IDLE: &str = "NOT EXISTS(SELECT 1 FROM kernelspace_edges WHERE node=kernelspace_nodes.id OR retainer=kernelspace_nodes.id)";
 
 /// Whether a marking task is left for this backup or one before it.
 fn unmarked(conn: &Arc<Connection>, viewpoint: &Viewpoint) -> Result<bool> {
@@ -186,24 +180,18 @@ fn before(conn: &Arc<Connection>, viewpoint: &Viewpoint, limit: usize) -> Result
 }
 /// Nodes with no edge left, after one in order.
 fn idle(conn: &Arc<Connection>, after: &str, limit: usize) -> Result<Vec<Node>> {
-    let mut found = vec![];
-    turso::rows(
-        conn,
-        &format!(
-            "SELECT id,revision,content_length,sha384 FROM kernelspace_nodes WHERE id>{} AND {IDLE} ORDER BY id LIMIT {limit}",
-            q(after)
-        ),
-        |row| {
-            found.push(Node {
-                id: row.get(0)?,
-                revision: row.get(1)?,
-                length: u64::try_from(row.get::<i64>(2)?)?,
-                sha384: row.get(3)?,
-            });
-            Ok(())
-        },
-    )?;
-    Ok(found)
+    let found = KERNELSPACE.idle(&turso::Rows::of(conn.clone()), after, limit)?;
+    found.iter().map(Node::of).collect()
+}
+impl Node {
+    fn of(record: &Record) -> Result<Self> {
+        Ok(Self {
+            id: record.text("id")?.into(),
+            revision: record.text("revision")?.into(),
+            length: record.int("content_length")?.try_into()?,
+            sha384: record.text("sha384")?.into(),
+        })
+    }
 }
 
 /// Requests under way at once, and keys that a LIST gives.

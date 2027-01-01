@@ -1,7 +1,8 @@
 //! What compacting Flows changes in the Basin.
-use super::cleanup::{execute, held, release, strings};
+use super::cleanup::{execute, strings};
 use super::*;
 use crate::{
+    cleanup::{release_all, release_from},
     compaction::{Command, Erasure, Kept, Progress, Span, Step},
     deltaflow::Leases,
     flow_orders, heap,
@@ -377,27 +378,29 @@ pub(crate) fn apply(conn: &Arc<Connection>, command: &Command) -> Result<()> {
         Step::Cut { erasure, trimmed } => {
             flow_orders::cut(conn, flow, about(erasure)?.span.ends(), trimmed)
         }
-        Step::Leases => release(conn, &releasable(conn, flow, *edge_limit)?, at),
+        Step::Leases => {
+            let edges = releasable(conn, flow, *edge_limit)?;
+            rows::decide(ID, conn, |draft| release_all(draft, &edges, at))
+        }
         Step::Markers { erasure, through } => {
             let mut budget = *edge_limit;
-            for viewpoint in markers(conn, flow, &about(erasure)?, budget)? {
-                if viewpoint > *through || budget == 0 {
-                    break;
+            let markers = markers(conn, flow, &about(erasure)?, budget)?;
+            rows::decide(ID, conn, |draft| {
+                for viewpoint in markers {
+                    if viewpoint > *through || budget == 0 {
+                        break;
+                    }
+                    let (owner, before) = (heap::marker_retainer(flow, &viewpoint), budget);
+                    if release_from(draft, &owner, &mut budget, at)? {
+                        let key = texts([flow, &viewpoint.lexidecimal()]);
+                        let marker = draft.get("marker_ranges", &key)?;
+                        draft.delete(&marker.context("no such marker")?)?;
+                    }
+                    // One without any edge takes something too.
+                    budget = budget.min(before - 1);
                 }
-                let owner = heap::marker_retainer(flow, &viewpoint);
-                let edges = held(conn, &owner, budget)?;
-                release(conn, &edges, at)?;
-                // One without any takes something too.
-                budget = budget.saturating_sub(edges.len().max(1));
-                if held(conn, &owner, 1)?.is_empty() {
-                    execute(
-                        conn,
-                        "DELETE FROM marker_ranges WHERE flow=?1 AND downstream=?2",
-                        &[flow, &viewpoint.lexidecimal()],
-                    )?;
-                }
-            }
-            Ok(())
+                Ok(())
+            })
         }
         Step::Done { erasure, recheck } => {
             let sql = "DELETE FROM erasure_tasks WHERE flow=?1 AND viewpoint=?2";

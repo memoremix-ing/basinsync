@@ -189,13 +189,20 @@ impl Writer {
         command: crate::cleanup::Command,
     ) -> Result<Option<Changes>> {
         self.settled_at(base)?;
-        let Some(command) = self.plan_cleanup(command)? else {
-            return Ok(None);
-        };
-        let milestone = base + 1u8;
-        self.hold()?;
-        self.transact_cleanup(&milestone.to_string(), &command)?;
-        self.capture(milestone).map(Some)
+        let changes = crate::cleanup::decide(&self.after, &command)?;
+        if let Some(changes) = &changes {
+            self.make(&(base + 1u8), changes)?;
+        }
+        Ok(changes)
+    }
+    /// Make what a rule has decided as the event at `milestone`, as a server that replays it does.
+    fn make(&mut self, milestone: &BigUint, changes: &Changes) -> Result<()> {
+        ensure!(!self.is_new(), "a rule can't change what no event has");
+        if let Err(error) = self.follow(milestone, changes) {
+            self.undo();
+            return Err(error);
+        }
+        self.keep(milestone, changes.rows.len())
     }
     /// Do what a draft of the next event has.
     pub(crate) fn prepare_batch(

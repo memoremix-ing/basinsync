@@ -1,4 +1,9 @@
-use crate::{deltaflow::Leases, event::Marker, lexidecimal::Viewpoint};
+use crate::{
+    deltaflow::Leases,
+    event::Marker,
+    lexidecimal::Viewpoint,
+    store::{Read, texts},
+};
 use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -287,8 +292,10 @@ pub(crate) fn commit<'a>(
 
 /// Whether a Viewpoint is still to be swept.
 pub(crate) fn sweeping_task(conn: &Arc<Connection>, task: &crate::cleanup::Task) -> Result<bool> {
-    let sql = "SELECT viewpoint FROM sweeping_tasks WHERE flow=?1 AND viewpoint=?2";
-    Ok(!cleanup::strings(conn, sql, &[&task.flow, &task.viewpoint])?.is_empty())
+    let key = texts([&task.flow, &task.viewpoint]);
+    Ok(Rows::of(conn.clone())
+        .get("sweeping_tasks", &key)?
+        .is_some())
 }
 
 pub(crate) fn flow_revision(

@@ -378,6 +378,11 @@ fn deep_graphs_retain_shared_children_and_reclaim_in_bounded_transactions() -> R
             world.maintenance(work.tasks, vec![], vec![])?;
         }
         if !work.detaching.is_empty() {
+            let parents = work.detaching.clone();
+            assert!(
+                !world.maintenance(vec![], vec![], parents)?,
+                "no row goes before its outgoing edges"
+            );
             detached += 1;
             world.maintenance(vec![], work.detaching, vec![])?;
         }

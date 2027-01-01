@@ -273,6 +273,37 @@ impl HeapDriver {
         self.erasing.insert((n.into(), rev), freed);
         Ok(())
     }
+    fn refuse_erase(&mut self, n: &str) -> Result {
+        let mut command = Self::cleanup_command()?;
+        command.erased.push(self.freed(n)?);
+        let prepared = self.writer.prepare_cleanup(command)?;
+        ensure!(prepared.is_none(), "{n} is gone while it retains others");
+        Ok(())
+    }
+    /// Erase `c`, and then have it in use and freed again.
+    fn reuse(&mut self) -> Result {
+        *self = Self::new();
+        for (leaf, rev) in [("a", 1), ("b", 2)] {
+            self.reserve(leaf)?;
+            self.young.insert((leaf.into(), rev));
+        }
+        for vp in [1, 2] {
+            self.reserve("c")?;
+            self.commit(BTreeSet::new())?;
+            for _ in NAMES {
+                self.sweep(vp)?;
+            }
+            if vp == 1 {
+                self.reserve("a")?;
+                self.reserve("b")?;
+                self.release("c")?;
+                self.release("c")?;
+                self.issue_erase("c")?;
+                self.ack_erase("c".into(), 3)?;
+            }
+        }
+        Ok(())
+    }
     fn ack_erase(&mut self, n: String, rev: i64) -> Result {
         let freed = self.erasing[&(n, rev)].clone();
         let mut command = Self::cleanup_command()?;
@@ -421,6 +452,7 @@ impl Driver for HeapDriver {
     fn step(&mut self, step: &Step) -> Result {
         switch!(step {
             init => *self = Self::new(),
+            start_reused => self.reuse()?,
             reserve(n: String) => self.reserve(&n)?,
             upload(n: String, rev: i64) => {
                 self.young.insert((n, rev));
@@ -429,6 +461,7 @@ impl Driver for HeapDriver {
             serverSweep(vp: i64) => self.sweep(vp)?,
             serverRelease(p: String) => self.release(&p)?,
             issueErase(n: String) => self.issue_erase(&n)?,
+            refuseErase(n: String) => self.refuse_erase(&n)?,
             landErase(n: String, rev: i64) => {
                 self.young.remove(&(n, rev));
             },
@@ -527,25 +560,16 @@ impl SpecState<HeapDriver> for HeapState {
 
 #[test]
 fn heap_traces() {
-    // The runner directly rather than #[quint_run], whose seed is fixed at compile time.
-    let env = |name: &str| std::env::var(name).ok();
-    let config = quint_connect::runner::Config {
-        test_name: "heap_traces".into(),
-        gen_config: quint_connect::runner::RunConfig {
-            spec: concat!(env!("CARGO_MANIFEST_DIR"), "/specs/heap_server.qnt").into(),
-            main: Some("heap_server".into()),
-            init: None,
-            step: Some("serverStep".into()),
-            max_samples: Some(
-                env("BASINSYNC_MBT_TRACES")
-                    .map_or(Ok(40), |n| n.parse())
-                    .unwrap(),
-            ),
-            max_steps: Some(60),
-            seed: env("QUINT_SEED").unwrap_or_else(quint_connect::runner::gen_random_seed),
-        },
-    };
-    if let Err(error) = quint_connect::runner::run_test(HeapDriver::new(), config) {
-        panic!("{error:#}");
-    }
+    crate::mbt::replay(HeapDriver::new(), "heap_traces", (SPEC, None), (40, 60));
 }
+#[test]
+fn reused_heap_traces() {
+    let start = Some("start_reused");
+    crate::mbt::replay(
+        HeapDriver::new(),
+        "reused_heap_traces",
+        (SPEC, start),
+        (20, 30),
+    );
+}
+const SPEC: &str = "heap_server";

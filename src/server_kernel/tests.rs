@@ -554,28 +554,45 @@ fn a_damaged_backup_is_passed_over() -> Result<()> {
             kept.map(|(key, object)| (key.clone(), object.bytes.clone()))
                 .collect()
         };
+        let images = archive.iter().map(|(key, _)| key.clone());
+        let images: BTreeSet<_> =
+            (images.filter(|key| !key.starts_with(analogue::PREFIX))).collect();
+        assert!(!images.is_empty());
+        // Those come once the round has deleted all of these, and before the last look.
+        let mut left = images.clone();
+        one.when(move |held| {
+            if held.kind == Kind::Other {
+                left.remove(&held.key);
+            }
+            match left.is_empty() && held.kind == Kind::PutNew {
+                true => Action::Hold,
+                false => Action::Serve,
+            }
+        });
         one.settings.backup_interval = Duration::ZERO;
         one.start().await?;
         let asked = json!(format!("{last:#x}"));
         assert_eq!(compact(&one, asked).await?.0, 202);
-        let through = finished(&one).await?;
-        assert!(through > last);
-        let found = find(&one.fake)?;
-        found.recoverable()?;
-        found.compacted(through);
-        let images = archive.iter().map(|(key, _)| key.clone());
-        let images: Vec<_> = (images.filter(|key| !key.starts_with(analogue::PREFIX))).collect();
-        assert!(!images.is_empty());
+        // That takes a whole round, as `finished` does.
+        let held = tokio::time::timeout(PATIENCE * 2, one.next_held()).await?;
         for (key, bytes) in archive {
             one.fake.store().place(key, bytes);
         }
+        one.serve();
+        held.serve();
+        let through = finished(&one).await?;
+        assert!(through > last);
         until("nothing late", || {
             let found = find(&one.fake).unwrap();
             let store = one.fake.store();
             found.orders.iter().all(|(lowest, _)| *lowest > through)
                 && !images.iter().any(|key| store.objects.contains_key(key))
         })
-        .await
+        .await?;
+        let found = find(&one.fake)?;
+        found.recoverable()?;
+        found.compacted(through);
+        Ok(())
     })
 }
 
