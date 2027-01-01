@@ -1306,13 +1306,13 @@
   },
   {
     "name": "compaction: an erasure ends before its markers are gone",
-    "edits": [["src/turso/compaction.rs", "\n                    && markers(conn, flow, &erasure, 1)?.is_empty()", ""]],
+    "edits": [["src/erasure.rs", "Ok(is_erased(rows, flow, erasure)? && releasable(rows, flow, 1)?.is_empty())", "Ok(!readable(rows, flow, &erasure.span)? && releasable(rows, flow, 1)?.is_empty())"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::rounds::"
   },
   {
     "name": "compaction: an erasure ends before its leases are gone",
-    "edits": [["src/turso/compaction.rs", "\n                    && releasable(conn, flow, 1)?.is_empty()", ""]],
+    "edits": [["src/erasure.rs", "is_erased(rows, flow, erasure)? && releasable(rows, flow, 1)?.is_empty()", "is_erased(rows, flow, erasure)?"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::leases::"
   },
@@ -1323,7 +1323,7 @@
   },
   {
     "name": "compaction: the marker that a round is for goes too",
-    "edits": [["src/turso/compaction.rs", "downstream<?3 ORDER BY", "downstream<=?3 ORDER BY"]],
+    "edits": [["src/erasure.rs", "if viewpoint >= erasure.until {", "if viewpoint > erasure.until {"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::rounds::"
   },
@@ -1499,7 +1499,7 @@
   },
   {
     "name": "branching: leases go while what relies on them can be read",
-    "edits": [["src/turso/compaction.rs", "if readable(conn, flow, &erasure.span)? ||", "if"]],
+    "edits": [["src/erasure.rs", "Ok(!readable(rows, flow, &erasure.span)? && markers(rows, flow, erasure, 1)?.is_empty())", "Ok(markers(rows, flow, erasure, 1)?.is_empty())"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::leases_wait_for_the_events_that_rely_on_them"],
     "replay": "turso::compaction::mbt::leases::"
   },
@@ -1758,7 +1758,7 @@
   },
   {
     "name": "branching: leases go before the markers that rely on them",
-    "edits": [["src/turso/compaction.rs", " || !markers(conn, flow, &erasure, 1)?.is_empty() {", " {"]],
+    "edits": [["src/erasure.rs", "Ok(!readable(rows, flow, &erasure.span)? && markers(rows, flow, erasure, 1)?.is_empty())", "Ok(!readable(rows, flow, &erasure.span)?)"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::leases_wait_for_the_markers_that_rely_on_them"],
     "replay": "turso::compaction::mbt::leases::"
   },
@@ -2095,17 +2095,56 @@
   },
   {
     "name": "store: a draft's own rows come last",
-    "edits": [["src/store.rs", "        new.sort_by(|a, b| a.0.cmp(&b.0));\n        new.trunc", "        new.reverse();\n        new.trunc"]],
+    "edits": [["src/store.rs", "        new.sort_by(|a, b| a.0.cmp(&b.0));\n", "        new.reverse();\n"]],
     "cargo": ["test", "--locked", "--lib", "store::tests::"]
   },
   {
     "name": "store: a scan begins with what it is to be after",
-    "edits": [["src/turso/rows.rs", "if last { \">\" }", "if last { \">=\" }"]],
+    "edits": [["src/turso/rows.rs", "(_, false, false) => \">\",", "(_, false, false) => \">=\","]],
     "cargo": ["test", "--locked", "--lib", "store::tests::"]
   },
   {
     "name": "store: a scan ends with the first field's value",
     "edits": [["src/turso/rows.rs", "for some in (least..=most).rev() {", "for some in (least.max(most)..=most).rev() {"]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "releasing: markers go while their events can be read",
+    "edits": [["src/erasure.rs", "        !readable(rows, flow, &erasure.span)?\n            && first.first()", "        first.first()"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
+    "replay": "turso::compaction::mbt::leases::"
+  },
+  {
+    "name": "releasing: a marker goes that still retains nodes",
+    "edits": [["src/erasure.rs", "if release_from(draft, &owner, &mut budget, at)? {", "if release_from(draft, &owner, &mut budget, at)? || true {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::a_later_request_follows_a_round"],
+    "replay": "turso::compaction::mbt::leases::"
+  },
+  {
+    "name": "releasing: what a kept range relies on goes",
+    "edits": [["src/erasure.rs", "(Some(min), Some(max)) => bands.push(Leases {", "(Some(min), Some(max)) => drop(Leases {"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
+    "replay": "turso::compaction::mbt::leases::"
+  },
+  {
+    "name": "releasing: events next to those that are to go hold them",
+    "edits": [["src/erasure.rs", "> &span.after + 1u8)", ">= &span.after + 1u8)"]],
+    "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
+    "replay": "turso::compaction::mbt::leases::"
+  },
+  {
+    "name": "store: a scan back begins at the first",
+    "edits": [["src/turso/rows.rs", "if scan.back { \" DESC\" }", "if scan.back { \"\" }"]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "store: a scan back leaves out where it begins",
+    "edits": [["src/turso/rows.rs", "(_, true, true) => \"<=\",", "(_, true, true) => \"<\","]],
+    "cargo": ["test", "--locked", "--lib", "store::tests::"]
+  },
+  {
+    "name": "store: a draft's own rows come first, going back",
+    "edits": [["src/store.rs", "        if scan.back {\n            new.reverse();", "        if scan.back {\n            new.rotate_left(0);"]],
     "cargo": ["test", "--locked", "--lib", "store::tests::"]
   }
 ]

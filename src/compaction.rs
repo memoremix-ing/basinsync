@@ -3,7 +3,7 @@ use crate::{
     analogue::{self, Order},
     backup,
     deltaflow::Leases,
-    epilogue, flow_orders,
+    epilogue, erasure, flow_orders,
     lexidecimal::Viewpoint,
     object_read,
     timeline::Snapshot,
@@ -140,7 +140,9 @@ pub fn work(snapshot: &Snapshot, flow: &str) -> Result<Work> {
     Ok(Work {
         revision: revision.context("a compaction of no Flow")?,
         round: rows::round(&conn, flow)?,
-        erasure: rows::erasures(&conn, flow)?.into_iter().next(),
+        erasure: erasure::erasures(&turso::Rows::of(conn.clone()), flow)?
+            .into_iter()
+            .next(),
         recheck: rows::recheck(&conn, flow)?.filter(|due| *due <= now),
     })
 }
@@ -242,9 +244,9 @@ pub fn left(
     erasure: &Erasure,
     markers: usize,
 ) -> Result<(Vec<Viewpoint>, bool)> {
-    let conn = snapshot.view.connect()?;
-    let markers = rows::markers(&conn, flow, erasure, markers)?;
-    Ok((markers, !rows::releasable(&conn, flow, 1)?.is_empty()))
+    let rows = turso::Rows::of(snapshot.view.connect()?);
+    let markers = erasure::markers(&rows, flow, erasure, markers)?;
+    Ok((markers, !erasure::releasable(&rows, flow, 1)?.is_empty()))
 }
 
 /// Replace a marker with a tombstone, and only then delete its sign.

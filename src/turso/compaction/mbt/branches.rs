@@ -118,7 +118,12 @@ impl World {
     /// The first marker that a task still has.
     fn left(&self, flow: &str, r: &Range) -> Result<Option<Viewpoint>> {
         let task = self.task(flow, r)?;
-        Ok(first(markers(self.db().connection(), flow, &task, 1)?))
+        Ok(first(erasure::markers(
+            &Rows::of(self.db().connection().clone()),
+            flow,
+            &task,
+            1,
+        )?))
     }
 }
 

@@ -256,10 +256,11 @@ Of the fourth, these rules are done:
 | Rule | Where | Guarded by the replay of |
 | --- | --- | --- |
 | No node is freed, or forgotten, while something retains it, or while it retains others | Cleanups (`src/cleanup.rs`), and the steps of compactions that release edges | `heap_server.qnt`, `leases_server.qnt`, `kernel_server.qnt` |
+| No lease is released, and no marker forgotten, while a read can still find what relies on it | The steps of a Flow's compaction that release or end something (`src/erasure.rs`) | `leases_server.qnt`, `compaction_server.qnt` |
 
 Each goes in two steps. First SQL still decides, and an event fails if the rule differs, while every suite runs. Then the SQL goes, so that
-planted bugs are caught by the tests and the replays alone. For this rule the two were compared 15,166 times, 4,429 of them with something to decide, and
-never differed.
+planted bugs are caught by the tests and the replays alone. For the first rule the two were compared 15,166 times, 4,429 of them with something to decide, and
+for the second 78,055 and 37,454 times. They never differed.
 
 The third comes before the port because it guards it: the port rewrites the rules that delete data, and the *specs of
 those*[~][diy/0zgf/261230-test-suite-audit] weren't tied to the server before.

@@ -2,10 +2,9 @@
 use super::cleanup::{execute, strings};
 use super::*;
 use crate::{
-    cleanup::{release_all, release_from},
     compaction::{Command, Erasure, Kept, Progress, Span, Step},
     deltaflow::Leases,
-    flow_orders, heap,
+    erasure, flow_orders,
     lexidecimal::{from_natural, natural},
 };
 use anyhow::Context;
@@ -203,83 +202,11 @@ fn queue(conn: &Arc<Connection>, flow: &str, erasure: &Erasure, at: &str) -> Res
         &[flow, &ends[0], &ends[1], &events[0], &events[1], at],
     )
 }
-/// What is to be erased of a Flow, lowest first.
-pub(crate) fn erasures(conn: &Arc<Connection>, flow: &str) -> Result<Vec<Erasure>> {
-    let sql =
-        "SELECT viewpoint,until,after,through FROM erasure_tasks WHERE flow=?1 ORDER BY viewpoint";
-    Rows::of(conn.clone()).select(sql, [text(flow)], |row| {
-        Ok(Erasure {
-            viewpoint: viewpoint(row, 0)?,
-            until: viewpoint(row, 1)?,
-            span: Span {
-                after: number(row, 2)?,
-                through: number(row, 3)?,
-            },
-        })
-    })
-}
-/// Whether a read can still find any of these events.
-fn readable(conn: &Arc<Connection>, flow: &str, span: &Span) -> Result<bool> {
-    flow_orders::has_any(conn, flow, (&span.after, &span.through))
-}
-
-/// Up to `limit` of a Flow's markers in what is to be erased, oldest first.
-pub(crate) fn markers(
-    conn: &Arc<Connection>,
-    flow: &str,
-    erasure: &Erasure,
-    limit: usize,
-) -> Result<Vec<Viewpoint>> {
-    let sql = format!(
-        "SELECT downstream FROM marker_ranges WHERE flow=?1 AND downstream>=?2 AND downstream<?3 ORDER BY downstream LIMIT {limit}"
-    );
-    let ends = [&erasure.viewpoint, &erasure.until].map(Viewpoint::lexidecimal);
-    let found = strings(conn, &sql, &[flow, &ends[0], &ends[1]])?;
-    let found = found.iter().map(|text| Viewpoint::from_lexidecimal(text));
-    found.collect()
-}
-/// Up to `limit` of a Flow's leases that no event or marker relies on which a read can still
-/// find, as nodes and retainers. None while any of those is still to be erased.
-pub(crate) fn releasable(
-    conn: &Arc<Connection>,
-    flow: &str,
-    limit: usize,
-) -> Result<Vec<(String, String)>> {
-    for erasure in erasures(conn, flow)? {
-        if readable(conn, flow, &erasure.span)? || !markers(conn, flow, &erasure, 1)?.is_empty() {
-            return Ok(vec![]);
-        }
-    }
-    let sql = "SELECT weakest,strongest FROM kept_ranges WHERE flow=?1 AND weakest IS NOT NULL";
-    let bands = Rows::of(conn.clone()).select(sql, [text(flow)], |row| band(row, 0))?;
-    let bands = bands.into_iter().flatten().collect();
-    let floor = floor(conn, flow)?.context("a compaction of no Flow")?;
-    let mut found = vec![];
-    for windows in heap::releasable(flow, &floor, bands) {
-        let sql = format!(
-            "SELECT node,retainer FROM userspace_edges WHERE retainer>=?1 AND retainer<?2 ORDER BY retainer,node LIMIT {}",
-            limit - found.len()
-        );
-        let windows = [windows.start, windows.end].map(text);
-        found.extend(
-            Rows::of(conn.clone()).select(&sql, windows, |row| Ok((row.get(0)?, row.get(1)?)))?,
-        );
-        if found.len() == limit {
-            break;
-        }
-    }
-    Ok(found)
-}
-
-/// The erasure that a command is about, if there still is one.
-fn erasure(conn: &Arc<Connection>, flow: &str, viewpoint: &Viewpoint) -> Result<Option<Erasure>> {
-    let mut all = erasures(conn, flow)?.into_iter();
-    Ok(all.find(|erasure| erasure.viewpoint == *viewpoint))
-}
 /// Whether a command has anything to do. Another may have come first.
 pub(crate) fn applies(conn: &Arc<Connection>, command: &Command) -> Result<bool> {
     let flow = command.flow.as_str();
-    let about = |viewpoint| erasure(conn, flow, viewpoint);
+    let rows = &Rows::of(conn.clone());
+    let about = |viewpoint| erasure::beginning(rows, flow, viewpoint);
     Ok(match &command.step {
         Step::Ask { viewpoint, .. } => {
             let progress = progress(conn, flow)?;
@@ -303,25 +230,18 @@ pub(crate) fn applies(conn: &Arc<Connection>, command: &Command) -> Result<bool>
             Some(erasure) => flow_orders::can_cut(conn, flow, erasure.span.ends(), trimmed)?,
             None => false,
         },
-        Step::Leases => !releasable(conn, flow, 1)?.is_empty(),
+        Step::Leases => !erasure::releasable(rows, flow, 1)?.is_empty(),
         Step::Markers { erasure, through } => match about(erasure)? {
-            Some(erasure) => {
-                !readable(conn, flow, &erasure.span)?
-                    && (markers(conn, flow, &erasure, 1)?.first())
-                        .is_some_and(|first| first <= through)
-            }
+            Some(erasure) => erasure::has_markers(rows, flow, (&erasure, through))?,
             None => false,
         },
         Step::Done { erasure, .. } => match about(erasure)? {
-            Some(erasure) => {
-                !readable(conn, flow, &erasure.span)?
-                    && markers(conn, flow, &erasure, 1)?.is_empty()
-                    && releasable(conn, flow, 1)?.is_empty()
-            }
+            Some(erasure) => erasure::is_over(rows, flow, &erasure)?,
             None => false,
         },
         Step::Forget { prioritized } => {
-            recheck(conn, flow)?.as_ref() == Some(prioritized) && erasures(conn, flow)?.is_empty()
+            recheck(conn, flow)?.as_ref() == Some(prioritized)
+                && erasure::erasures(rows, flow)?.is_empty()
         }
     })
 }
@@ -337,7 +257,8 @@ fn ask(conn: &Arc<Connection>, flow: &str, viewpoint: &Viewpoint, due: &str) -> 
 /// Have a Flow with no round to begin looked at once more, after the last of its erasures.
 fn settle(conn: &Arc<Connection>, flow: &str, due: &str) -> Result<()> {
     let progress = progress(conn, flow)?;
-    if progress.viewpoint.is_none() || !erasures(conn, flow)?.is_empty() {
+    if progress.viewpoint.is_none() || !erasure::erasures(&Rows::of(conn.clone()), flow)?.is_empty()
+    {
         return execute(conn, "DELETE FROM compaction_tasks WHERE flow=?1", &[flow]);
     }
     let sql = "UPDATE flow_compactions SET finished=viewpoint WHERE flow=?1";
@@ -353,7 +274,10 @@ pub(crate) fn apply(conn: &Arc<Connection>, command: &Command) -> Result<()> {
         at,
         edge_limit,
     } = command;
-    let about = |viewpoint| erasure(conn, flow, viewpoint)?.context("no such erasure");
+    let about = |viewpoint| {
+        let found = erasure::beginning(&Rows::of(conn.clone()), flow, viewpoint)?;
+        found.context("no such erasure")
+    };
     match step {
         Step::Ask { viewpoint, recheck } => {
             let latest = strings(conn, "SELECT viewpoint FROM flows WHERE id=?1", &[flow])?;
@@ -378,34 +302,19 @@ pub(crate) fn apply(conn: &Arc<Connection>, command: &Command) -> Result<()> {
         Step::Cut { erasure, trimmed } => {
             flow_orders::cut(conn, flow, about(erasure)?.span.ends(), trimmed)
         }
-        Step::Leases => {
-            let edges = releasable(conn, flow, *edge_limit)?;
-            rows::decide(ID, conn, |draft| release_all(draft, &edges, at))
-        }
+        Step::Leases => rows::decide(ID, conn, |draft| {
+            erasure::release_leases(draft, flow, *edge_limit, at)
+        }),
         Step::Markers { erasure, through } => {
-            let mut budget = *edge_limit;
-            let markers = markers(conn, flow, &about(erasure)?, budget)?;
+            let place = (&about(erasure)?, through);
             rows::decide(ID, conn, |draft| {
-                for viewpoint in markers {
-                    if viewpoint > *through || budget == 0 {
-                        break;
-                    }
-                    let (owner, before) = (heap::marker_retainer(flow, &viewpoint), budget);
-                    if release_from(draft, &owner, &mut budget, at)? {
-                        let key = texts([flow, &viewpoint.lexidecimal()]);
-                        let marker = draft.get("marker_ranges", &key)?;
-                        draft.delete(&marker.context("no such marker")?)?;
-                    }
-                    // One without any edge takes something too.
-                    budget = budget.min(before - 1);
-                }
-                Ok(())
+                erasure::release_markers(draft, flow, place, *edge_limit, at)
             })
         }
         Step::Done { erasure, recheck } => {
             let sql = "DELETE FROM erasure_tasks WHERE flow=?1 AND viewpoint=?2";
             execute(conn, sql, &[flow, &erasure.natural()])?;
-            if !erasures(conn, flow)?.is_empty() {
+            if !erasure::erasures(&Rows::of(conn.clone()), flow)?.is_empty() {
                 return Ok(());
             }
             match round(conn, flow)? {

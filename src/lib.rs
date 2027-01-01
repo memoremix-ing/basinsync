@@ -10,6 +10,7 @@ pub mod details;
 pub mod diffuse16;
 pub mod envbuf;
 pub mod epilogue;
+mod erasure;
 pub mod event;
 #[cfg(test)]
 mod fake_s3;

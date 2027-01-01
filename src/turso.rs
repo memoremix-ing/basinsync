@@ -175,13 +175,7 @@ pub struct Location {
 
 /// How strong a lease of the Flow's must be, or none if there is no such Flow.
 pub(crate) fn floor(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>>> {
-    let sql =
-        "SELECT c.floor FROM flows f LEFT JOIN flow_compactions c ON c.flow=f.id WHERE f.id=?1";
-    let flow = Value::build_text(flow.to_owned());
-    let found = Rows::of(conn.clone()).select(sql, [flow], |row| {
-        Ok(strength(row.get_value(0))?.unwrap_or_default())
-    })?;
-    Ok(found.into_iter().next())
+    crate::erasure::floor(&Rows::of(conn.clone()), flow)
 }
 
 /// How strong a Flow is before its first event, or none if there is no such Flow.

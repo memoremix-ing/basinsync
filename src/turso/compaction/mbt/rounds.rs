@@ -220,7 +220,12 @@ impl Rounds {
     }
     fn first(&self, r: &Range, wanted: impl Fn(i64) -> bool) -> Result<Viewpoint> {
         let task = self.world.task(FLOW, r)?;
-        for viewpoint in markers(self.conn(), FLOW, &task, usize::from(u8::MAX))? {
+        for viewpoint in erasure::markers(
+            &Rows::of(self.conn().clone()),
+            FLOW,
+            &task,
+            usize::from(u8::MAX),
+        )? {
             if wanted(small(&viewpoint)?) {
                 return Ok(viewpoint);
             }

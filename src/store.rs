@@ -4,12 +4,12 @@
 //! of its own, and what it decides is what the event has.
 use crate::rows::{Changes, Collection, Key, Row, Value};
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 /// One version of the rows.
 pub trait Read {
     fn get(&self, of: &str, key: &[Value]) -> Result<Option<Record>>;
-    /// The first rows of a scan, in its order.
+    /// The first rows of a scan, in its order or, if it goes back, the reverse.
     fn first(&self, scan: &Scan, limit: usize) -> Result<Vec<Record>>;
 }
 
@@ -36,6 +36,14 @@ impl Record {
     pub fn text(&self, field: &str) -> Result<&str> {
         match self.value(self.of.named(field)?.id)? {
             Value::Text(text) => Ok(text),
+            other => anyhow::bail!("{}.{field} is {other:?}", self.of.name),
+        }
+    }
+    /// None if it is null.
+    pub fn bytes(&self, field: &str) -> Result<Option<&[u8]>> {
+        match self.value(self.of.named(field)?.id)? {
+            Value::Null => Ok(None),
+            Value::Bytes(bytes) => Ok(Some(bytes)),
             other => anyhow::bail!("{}.{field} is {other:?}", self.of.name),
         }
     }
@@ -75,8 +83,12 @@ pub struct Scan {
     pub by: Vec<u32>,
     /// What the first of those are in every row of it.
     pub with: Vec<Value>,
-    /// It begins after all rows whose next fields are these.
-    pub after: Vec<Value>,
+    /// It begins at the rows whose next fields are these, or where those would be.
+    pub start: Vec<Value>,
+    /// Whether it has those rows too.
+    pub inclusive: bool,
+    /// Whether it goes back from there.
+    pub back: bool,
 }
 /// The fields of a collection's key, and of each of its indexes.
 fn orders(of: &Collection) -> impl Iterator<Item = &Vec<u32>> {
@@ -98,19 +110,46 @@ impl Scan {
             "{name} has no such index"
         );
         let by = whole(of, &fields);
-        let (with, after) = (vec![], vec![]);
         Ok(Self {
             of,
             by,
-            with,
-            after,
+            with: vec![],
+            start: vec![],
+            inclusive: true,
+            back: false,
         })
     }
     pub fn with(self, with: Vec<Value>) -> Self {
         Self { with, ..self }
     }
-    pub fn after(self, after: Vec<Value>) -> Self {
-        Self { after, ..self }
+    /// Only what is after all rows whose next fields are these, if any are given.
+    pub fn after(self, start: Vec<Value>) -> Self {
+        Self {
+            inclusive: start.is_empty(),
+            start,
+            ..self
+        }
+    }
+    /// Only those rows and what is after them.
+    pub fn from(self, start: Vec<Value>) -> Self {
+        Self { start, ..self }
+    }
+    /// Only those rows and what is before them, from the last to the first.
+    pub fn through(self, start: Vec<Value>) -> Self {
+        Self {
+            start,
+            back: true,
+            ..self
+        }
+    }
+    /// Whether it has the rows at a place that begins with its `with`.
+    fn has(&self, place: &[Value]) -> bool {
+        let next = &place[self.with.len()..][..self.start.len()];
+        match next.cmp(&self.start) {
+            Ordering::Equal => self.inclusive,
+            Ordering::Less => self.back,
+            Ordering::Greater => !self.back,
+        }
     }
 }
 
@@ -196,11 +235,16 @@ impl<R: Read> Read for Draft<'_, R> {
     fn first(&self, scan: &Scan, limit: usize) -> Result<Vec<Record>> {
         let of = scan.of;
         let places = self.places.get(&(of.id, scan.by.clone()));
-        let start = [scan.with.as_slice(), &scan.after].concat();
+        let start = match scan.back {
+            true => scan.with.clone(),
+            false => [scan.with.as_slice(), &scan.start].concat(),
+        };
         let changed = (places.into_iter())
             .flat_map(|places| places.range(start.clone()..))
-            .take_while(|(place, _)| place.starts_with(&scan.with))
-            .filter(|(place, _)| scan.after.is_empty() || !place.starts_with(&start));
+            .take_while(|(place, _)| {
+                place.starts_with(&scan.with) && !(scan.back && !scan.has(place))
+            })
+            .filter(|(place, _)| scan.has(place));
         let (mut gone, mut new) = (0, vec![]);
         for (place, key) in changed {
             let (before, after) = &self.changes.rows[&(of.id, key.clone())];
@@ -226,6 +270,9 @@ impl<R: Read> Read for Draft<'_, R> {
             }
         }
         new.sort_by(|a, b| a.0.cmp(&b.0));
+        if scan.back {
+            new.reverse();
+        }
         new.truncate(limit);
         Ok(new.into_iter().map(|(_, record)| record).collect())
     }
@@ -255,10 +302,19 @@ mod tests {
         let key = [value(), value()];
         (any::<bool>(), key, prop::option::weighted(0.7, value()))
     }
-    /// An order, how many fields are given, how many of those to begin after, and a limit.
-    fn scan() -> impl Strategy<Value = (usize, Vec<Value>, usize, usize)> {
+    /// A scan that has those of these rows for which it holds how the one place compares with the other.
+    type Way = (fn(Scan, Vec<Value>) -> Scan, fn(Ordering) -> bool);
+    const WAYS: [Way; 3] = [
+        (Scan::after, Ordering::is_gt),
+        (Scan::from, Ordering::is_ge),
+        (Scan::through, Ordering::is_le),
+    ];
+    /// An order, the fields that are given, how many of those say where to begin and in which way, and a limit.
+    type Asked = (usize, Vec<Value>, usize, usize, usize);
+    fn scan() -> impl Strategy<Value = Asked> {
         let given = prop::collection::vec(value(), 0..4);
-        (0..ORDERS.len(), given, 0..4usize, 0..9usize)
+        let way = 0..WAYS.len();
+        (0..ORDERS.len(), given, 0..4usize, way, 0..9usize)
     }
     type Rows = BTreeMap<(&'static str, Key), Record>;
 
@@ -300,23 +356,20 @@ mod tests {
     type Step = (bool, [Value; 2], Option<Value>);
 
     /// That `rows` answers as a list of all rows does.
-    fn agree(
-        rows: &impl Read,
-        all: &Rows,
-        scans: &[(usize, Vec<Value>, usize, usize)],
-    ) -> Result<()> {
+    fn agree(rows: &impl Read, all: &Rows, scans: &[Asked]) -> Result<()> {
         for ((name, key), record) in all {
             ensure!(
                 rows.get(name, key)?.as_ref() == Some(record),
                 "another {key:?}"
             );
         }
-        for (order, given, after, limit) in scans {
+        for (order, given, start, way, limit) in scans {
             let (name, by) = ORDERS[*order];
             let mut scan = Scan::of(name, by)?;
             let given = &given[..given.len().min(scan.by.len())];
-            let (with, after) = given.split_at(given.len() - given.len().min(*after));
-            scan = scan.with(with.into()).after(after.into());
+            let (with, start) = given.split_at(given.len() - given.len().min(*start));
+            let (begin, is_in) = WAYS[*way];
+            scan = begin(scan.with(with.into()), start.into());
             let key = scan.by.iter().map(|id| scan.of.field(*id));
             let key = key
                 .map(|field| Ok(field?.name.as_str()))
@@ -326,12 +379,15 @@ mod tests {
                 let place = key.iter().map(|field| record.text(field));
                 let place = texts_of(place.collect::<Result<Vec<_>>>()?);
                 let (first, rest) = place.split_at(with.len());
-                let past = rest[..after.len()] > *after || after.is_empty();
-                if first == with && past {
+                let past = is_in(rest[..start.len()].cmp(start));
+                if first == with && (past || start.is_empty()) {
                     wanted.push((place.clone(), record));
                 }
             }
             wanted.sort_by(|a, b| a.0.cmp(&b.0));
+            if scan.back {
+                wanted.reverse();
+            }
             let wanted = wanted.into_iter().map(|(_, record)| record).take(*limit);
             let found = rows.first(&scan, *limit)?;
             ensure!(

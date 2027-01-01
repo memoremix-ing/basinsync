@@ -4,7 +4,7 @@ use super::{
     super::deep::{World, node},
     *,
 };
-use crate::{batch, branching::Refusal, cleanup, deltaflow::above, event, timeline::State};
+use crate::{batch, branching::Refusal, cleanup, deltaflow::above, event, heap, timeline::State};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -552,23 +552,25 @@ impl Model {
         if self.left(id, (from, until))? {
             assert!(!self.take(id, limit, done())?, "{id} has more to erase");
         }
-        let steps = [
-            // Not while any event or marker is left that is to go.
-            super::Step::Leases,
-            super::Step::Cut {
-                erasure: at(from),
-                // None has other events too.
-                trimmed: vec![],
-            },
-            super::Step::Markers {
-                erasure: at(from),
-                through: at(until - 1),
-            },
-        ];
-        for step in steps {
-            if self.take(id, limit, step)? {
-                return Ok(true);
-            }
+        let cut = || super::Step::Cut {
+            erasure: at(from),
+            // None has other events too.
+            trimmed: vec![],
+        };
+        // Not while any event or marker is left that is to go.
+        if self.take(id, limit, super::Step::Leases)? {
+            return Ok(true);
+        }
+        let markers = super::Step::Markers {
+            erasure: at(from),
+            through: at(until - 1),
+        };
+        if self.take(id, limit, markers)? {
+            assert!(!self.take(id, limit, cut())?, "{id} still had its events");
+            return Ok(true);
+        }
+        if self.take(id, limit, cut())? {
+            return Ok(true);
         }
         assert!(self.take(id, limit, done())?, "{id} is stuck");
         let flow = self.flows.get_mut(&id).unwrap();
@@ -762,7 +764,7 @@ impl Model {
         self.world.settle()?;
         for id in self.flows.keys().copied().collect::<Vec<_>>() {
             for left in (0..200).rev() {
-                if !self.round(id, 2, false)? {
+                if !self.round(id, 1, false)? {
                     break;
                 }
                 assert!(left > 0, "rounds never end");
@@ -907,13 +909,15 @@ fn opening() -> impl Strategy<Value = Vec<Step>> {
     });
     (history, leases, branches, rounds).prop_map(|(a, b, c, d)| [a, b, c, d].concat())
 }
-/// A request that comes during a round has one of its own as soon as that ends.
+/// A request that comes during a round has one of its own as soon as that ends. A marker
+/// stays until an event has released the last of the nodes that it retains.
 #[test]
 fn a_later_request_follows_a_round() -> Result<()> {
     let mut model = Model::new()?;
-    for _ in 0..2 {
+    model.lease(0, &[1, 2].into(), (None, 0), false)?;
+    for nodes in [[1, 2].into(), BTreeSet::new()] {
         model.feed(0, &[(1, None)])?;
-        model.commit(0, &BTreeSet::new(), [(Covers::All, None)])?;
+        model.commit(0, &nodes, [(Covers::All, None)])?;
     }
     model.world.settle()?;
     model.ask(0, 1)?;

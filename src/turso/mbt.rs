@@ -335,7 +335,7 @@ impl HeapDriver {
                 through: 0u8.into(),
             },
         };
-        let left = super::compaction::markers(conn, FLOW, &all, 1)?;
+        let left = crate::erasure::markers(&Rows::of(conn.clone()), FLOW, &all, 1)?;
         let kept = left.first().map_or(Ok(1), |kept| kept.decimal().parse())?;
         Ok((super::compaction::progress(conn, FLOW)?, kept))
     }
@@ -366,13 +366,13 @@ impl HeapDriver {
     }
     fn erasures(&self) -> Result<Vec<compaction::Erasure>> {
         let db = self.db().context("no database")?;
-        super::compaction::erasures(&db.native.conn, FLOW)
+        crate::erasure::erasures(&Rows::of(db.native.conn.clone()), FLOW)
     }
     /// End what has nothing left to erase.
     fn finish(&mut self) -> Result {
         for erasure in self.erasures()? {
             let conn = &self.db().context("no database")?.native.conn;
-            if super::compaction::markers(conn, FLOW, &erasure, 1)?.is_empty() {
+            if crate::erasure::markers(&Rows::of(conn.clone()), FLOW, &erasure, 1)?.is_empty() {
                 let (erasure, recheck) = (erasure.viewpoint, cleanup::now()?);
                 self.compaction(compaction::Step::Done { erasure, recheck })?;
             }

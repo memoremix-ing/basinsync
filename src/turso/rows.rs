@@ -376,20 +376,31 @@ impl Read for Rows {
         let table = table(&scan.of.name)?;
         let names = scan.by.iter().map(|id| Ok(&*scan.of.field(*id)?.name));
         let names = names.collect::<Result<Vec<_>>>()?;
-        let values: Vec<_> = scan.with.iter().chain(&scan.after).collect();
+        let values: Vec<_> = scan.with.iter().chain(&scan.start).collect();
         ensure!(
             values.len() <= names.len() && !values.contains(&&Value::Null),
             "a scan that no index has"
         );
+        let order = names
+            .iter()
+            .map(|name| format!("{name}{}", if scan.back { " DESC" } else { "" }));
+        let order: Vec<_> = order.collect();
         let mut found = vec![];
-        // After (a, b) is first what has a and is after b, and then what is after a. One query for both would
-        // look at every row.
+        // After (a, b) is first what has a and is after b, and then what is after a, and likewise before it. One
+        // query for both would look at every row.
         let (most, least) = (values.len(), (scan.with.len() + 1).min(values.len()));
         for some in (least..=most).rev() {
             let mut wanted = vec![];
             for (at, name) in names[..some].iter().enumerate() {
-                let last = at + 1 == some && !scan.after.is_empty();
-                wanted.push(format!("{name}{}?{}", if last { ">" } else { "=" }, at + 1));
+                let last = at + 1 == some && !scan.start.is_empty();
+                let sign = match (last, scan.back, scan.inclusive && some == most) {
+                    (false, ..) => "=",
+                    (_, false, false) => ">",
+                    (_, false, true) => ">=",
+                    (_, true, false) => "<",
+                    (_, true, true) => "<=",
+                };
+                wanted.push(format!("{name}{sign}?{}", at + 1));
             }
             let sql = format!(
                 "SELECT {} FROM {}{}{} ORDER BY {} LIMIT ?{}",
@@ -397,7 +408,7 @@ impl Read for Rows {
                 table.name,
                 if wanted.is_empty() { "" } else { " WHERE " },
                 wanted.join(" AND "),
-                names.join(","),
+                order.join(","),
                 some + 1,
             );
             // One text of it for any limit, as each is kept.
