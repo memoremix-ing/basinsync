@@ -167,26 +167,12 @@ pub(crate) fn floor(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>
     crate::erasure::floor(&Rows::of(conn.clone()), flow)
 }
 
-/// How strong a Flow is before its first event, or none if there is no such Flow.
-pub(crate) fn opening(conn: &Arc<Connection>, flow: &str) -> Result<Option<Vec<u8>>> {
-    crate::commits::opening(&Rows::of(conn.clone()), flow)
-}
-
 /// What a row has of a band, as `weakest` and `strongest`.
 pub(crate) fn ends(band: Option<&Leases>) -> [Value; 2] {
     band.map_or([Value::Null, Value::Null], |band| {
         [&band.min, &band.max].map(|end| Value::from_blob(end.clone()))
     })
 }
-/// A strength, unless it is null.
-pub(crate) fn strength(value: &Value) -> Result<Option<Vec<u8>>> {
-    match value {
-        Value::Null => Ok(None),
-        Value::Blob(strength) => Ok(Some(strength.clone())),
-        _ => anyhow::bail!("a strength must be a blob"),
-    }
-}
-
 /// Where a Flow's marker is, unless it was compacted.
 pub(crate) fn location(
     conn: &Arc<Connection>,
@@ -213,6 +199,7 @@ pub(crate) fn flow_revision(
 /// One version of a database, on disk, or the one that a writer is making.
 pub struct State {
     native: Native,
+    rows: Rows,
     view: Option<Arc<cow::View>>,
 }
 
@@ -250,8 +237,11 @@ impl State {
             native.conn.pragma_query("journal_mode")? == vec![vec![Value::build_text("mvcc")]],
             "expected MVCC"
         );
-        let view = Some(view);
-        Ok(Self { native, view })
+        Ok(Self {
+            rows: Rows::of(native.conn.clone()),
+            view: Some(view),
+            native,
+        })
     }
     pub(crate) fn view(&self) -> Result<&Arc<cow::View>> {
         (self.view.as_ref()).ok_or_else(|| anyhow::anyhow!("a writer's database has no version"))
@@ -265,7 +255,7 @@ impl State {
     }
     /// Its rows, as its connection sees them.
     pub(crate) fn rows(&self) -> Rows {
-        Rows::of(self.native.conn.clone())
+        self.rows.clone()
     }
     /// One that a test can change through its connection.
     #[cfg(test)]
@@ -299,16 +289,16 @@ impl State {
 
     /// The Flow's latest committed Viewpoint, if it exists and has one.
     pub fn latest(&self, flow: &str) -> Result<Option<Viewpoint>> {
-        crate::commits::latest(&self.rows(), flow)
+        crate::commits::latest(&self.rows, flow)
     }
 
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
-        flow_revision(&self.native.conn, flow)
+        crate::commits::revision(&self.rows, flow)
     }
 
     /// How strong a lease of the Flow's must be, or none if there is no such Flow.
     pub fn floor(&self, flow: &str) -> Result<Option<Vec<u8>>> {
-        floor(&self.native.conn, flow)
+        crate::erasure::floor(&self.rows, flow)
     }
 
     /// Where the Flow's latest marker is.
@@ -324,7 +314,7 @@ impl State {
     }
 
     pub fn location(&self, flow: &str, viewpoint: &Viewpoint) -> Result<Option<Location>> {
-        location(&self.native.conn, flow, viewpoint)
+        crate::commits::location(&self.rows, flow, viewpoint)
     }
 
     pub fn milestone(&self) -> Result<String> {
@@ -353,16 +343,18 @@ impl State {
 }
 
 /// One version of a database's rows, read as needed.
+#[derive(Clone)]
 pub(crate) struct Rows {
     conn: Arc<Connection>,
-    prepared: Mutex<HashMap<String, turso_core::Statement>>,
+    /// Whoever reads holds these, as the connection can only do one thing at a time.
+    prepared: Arc<Mutex<HashMap<String, turso_core::Statement>>>,
 }
 impl Rows {
     /// Those that `conn` sees.
     pub(crate) fn of(conn: Arc<Connection>) -> Self {
         Self {
             conn,
-            prepared: Mutex::default(),
+            prepared: Arc::default(),
         }
     }
     pub(crate) fn select<T>(
@@ -378,7 +370,7 @@ impl Rows {
         })?;
         Ok(found)
     }
-    /// Read rows for as long as `read` returns `true`.
+    /// Read rows for as long as `read` returns `true`. It can't read others from here meanwhile.
     pub(crate) fn each(
         &self,
         sql: &str,

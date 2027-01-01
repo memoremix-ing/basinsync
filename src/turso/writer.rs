@@ -49,7 +49,11 @@ impl Writer {
         before.pragma_update("cache_size", -512)?;
         let before = Rows::of(before);
         let after = Rows::of(native.conn.clone());
-        let state = State { native, view: None };
+        let state = State {
+            rows: Rows::clone(&after),
+            view: None,
+            native,
+        };
         Ok(Self {
             cursor: state.milestone()?.parse()?,
             state,
@@ -120,6 +124,19 @@ impl Writer {
         self.settled_at(base)?;
         self.transaction_at(base + 1u8, change)
     }
+    /// Have a rule make the change that the event after `base` has.
+    pub(crate) fn decide(
+        &mut self,
+        base: &BigUint,
+        rule: impl FnOnce(&mut crate::store::Draft<Rows>) -> Result<()>,
+    ) -> Result<Changes> {
+        let (name, rows) = (self.name().to_owned(), self.after.clone());
+        self.transaction(base, |_| {
+            let mut draft = crate::store::Draft::over(&rows);
+            rule(&mut draft)?;
+            super::rows::replay(&draft.finish(), &name, &rows)
+        })
+    }
     /// As `transaction`, for a database that not every event changes.
     pub(crate) fn transaction_at(
         &mut self,
@@ -176,11 +193,7 @@ impl Writer {
         let Some(command) = command else {
             return Ok((None, outcome));
         };
-        let changes = self.transaction(base, |conn| {
-            super::rows::decide(ID, conn, |draft| {
-                crate::reservation::reserve(draft, &command)
-            })
-        })?;
+        let changes = self.decide(base, |draft| crate::reservation::reserve(draft, &command))?;
         Ok((Some((command, changes)), outcome))
     }
     pub(crate) fn prepare_cleanup(
@@ -213,11 +226,7 @@ impl Writer {
     ) -> Result<Changes> {
         ensure!(!draft.commands().is_empty(), "empty command batch");
         let at = crate::cleanup::now()?;
-        self.transaction(base, |conn| {
-            super::rows::decide(ID, conn, |rows| {
-                draft.decide(rows, &(base + 1u8), ranges, &at)
-            })
-        })
+        self.decide(base, |rows| draft.decide(rows, &(base + 1u8), ranges, &at))
     }
     /// The rows that the transaction just committed has changed.
     fn capture(&mut self, milestone: BigUint) -> Result<Changes> {

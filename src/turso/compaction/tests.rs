@@ -736,7 +736,11 @@ impl Model {
         }
         for (n, (_, relies)) in flow.events.iter().enumerate() {
             let range = flow.base(n);
-            let there = flow_orders::has_any(conn, &named, (&n.into(), &(n + 1).into()))?;
+            let there = flow_orders::has_any(
+                &Rows::of(conn.clone()),
+                &named,
+                (&n.into(), &(n + 1).into()),
+            )?;
             assert!(there || !flow.needs(range), "event {} of {named}", n + 1);
             assert!(flow.needs(range) || flow.erases(range) || !there);
             relied.extend(relies.filter(|_| there));

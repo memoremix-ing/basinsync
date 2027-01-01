@@ -171,7 +171,9 @@ pub(crate) fn applies(conn: &Arc<Connection>, command: &Command) -> Result<bool>
                 }
         }
         Step::Cut { erasure, trimmed } => match about(erasure)? {
-            Some(erasure) => flow_orders::can_cut(conn, flow, erasure.span.ends(), trimmed)?,
+            Some(erasure) => {
+                flow_orders::can_cut(&Rows::of(conn.clone()), flow, erasure.span.ends(), trimmed)?
+            }
             None => false,
         },
         Step::Leases => !erasure::releasable(rows, flow, 1)?.is_empty(),
@@ -244,7 +246,10 @@ pub(crate) fn apply(conn: &Arc<Connection>, command: &Command) -> Result<()> {
             recheck,
         } => begin(conn, flow, (viewpoint, floor), kept, (at, recheck)),
         Step::Cut { erasure, trimmed } => {
-            flow_orders::cut(conn, flow, about(erasure)?.span.ends(), trimmed)
+            let erasure = about(erasure)?;
+            rows::decide(ID, conn, |draft| {
+                flow_orders::cut(draft, flow, erasure.span.ends(), trimmed)
+            })
         }
         Step::Leases => rows::decide(ID, conn, |draft| {
             erasure::release_leases(draft, flow, *edge_limit, at)

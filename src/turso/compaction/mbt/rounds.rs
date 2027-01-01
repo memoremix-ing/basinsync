@@ -383,7 +383,7 @@ impl SpecState<Rounds> for Compacted {
             }
         }
         let (mut orders, mut stored) = (BTreeSet::new(), BTreeSet::new());
-        for planned in flow_orders::all(conn)? {
+        for planned in flow_orders::all(&Rows::of(conn.clone()))? {
             let order = planned.manifest.order();
             let (lo, hi) = (int(&order.lowest)?, int(&order.highest)? - 1);
             orders.insert(Order { lo, hi });
@@ -402,7 +402,7 @@ impl SpecState<Rounds> for Compacted {
             orders,
             stored,
             objects: driver.objects().into_keys().collect(),
-            compacted: int(&flow_orders::compacted(conn, FLOW)?.milestone)?,
+            compacted: int(&flow_orders::compacted(&Rows::of(conn.clone()), FLOW)?.milestone)?,
             covers: driver.covers.clone(),
             threshold: small(&progress.requested)?,
             target: small(&progress.viewpoint)?,

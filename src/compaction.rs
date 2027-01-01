@@ -183,7 +183,7 @@ pub async fn prepare(
     let location = turso::location(&conn, flow, viewpoint)?;
     let location =
         location.with_context(|| format!("no marker {} of Flow {flow:?}", viewpoint.decimal()))?;
-    if !flow_orders::archived(&conn, flow, &location.covers)? {
+    if !flow_orders::archived(&turso::Rows::of(conn.clone()), flow, &location.covers)? {
         return Ok(Ready::Unarchived);
     }
     if !epilogue::matches_marker(bucket, flow, revision, viewpoint, &location).await? {
@@ -201,13 +201,18 @@ pub(crate) fn begin(
     let last = rows::progress(conn, flow)?.viewpoint;
     let covers = rows::covers(conn, flow, viewpoint)?;
     let floor = match covers > rows::covers(conn, flow, &last)? {
-        true => flow_orders::strength_at(conn, flow, &covers)?,
+        true => flow_orders::strength_at(&turso::Rows::of(conn.clone()), flow, &covers)?,
         false => turso::floor(conn, flow)?.unwrap_or_default(),
     };
     let kept = rows::locked(conn, flow, (&last, viewpoint))?.into_iter();
     let kept = kept.map(|(viewpoint, span)| {
         let (_, left) = rows::covered(conn, flow, &viewpoint)?;
-        let events = flow_orders::band(conn, flow, &span.after, &span.through)?;
+        let events = flow_orders::band(
+            &turso::Rows::of(conn.clone()),
+            flow,
+            &span.after,
+            &span.through,
+        )?;
         let band = [left, events].into_iter().flatten().reduce(Leases::with);
         Ok(Kept {
             viewpoint,
@@ -282,7 +287,7 @@ pub async fn delete_late(
     snapshot: impl Fn() -> Result<Snapshot>,
     (flow, revision): (&str, &Uuid),
 ) -> Result<usize> {
-    let compacted = flow_orders::compacted(&snapshot()?.view.connect()?, flow)?;
+    let compacted = flow_orders::compacted(&turso::Rows::of(snapshot()?.view.connect()?), flow)?;
     let span = Span {
         after: BigUint::ZERO,
         through: compacted.milestone,
@@ -304,7 +309,7 @@ fn unwanted(
         let conn = snapshot()?.view.connect()?;
         let mut wanted = vec![];
         for (key, order) in found.iter() {
-            if !flow_orders::has_erased(&conn, flow, order)? {
+            if !flow_orders::has_erased(&turso::Rows::of(conn.clone()), flow, order)? {
                 wanted.push(key.clone());
             }
         }

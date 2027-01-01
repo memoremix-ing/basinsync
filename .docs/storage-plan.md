@@ -8,6 +8,7 @@
 [development]: <development.md>
 [diy/0zgf/261230-test-suite-audit]: <diy/0zgf/261230-test-suite-audit/README.md>
 [flexbuffers]: <../docs/glossary/flexbuffers.md>
+[flow]: <../docs/glossary/flow.md>
 [flow-branching]: <../docs/glossary/flow-branching.md>
 [grant]: <../docs/glossary/grant.md>
 [heap-protocol]: <../docs/heap-protocol.md>
@@ -267,10 +268,11 @@ Of the fourth, these rules are done:
 | Which changes of *keys*[~][api-key] and *grants*[~][grant] hold, what they make of both, and who has a grant | `src/auth.rs` | No replay, as `auth.qnt` is about when a change shows, not what one may be. Random changes replayed from every prefix, and random pages of grants |
 | What a backup of the Basin needs, which *BulkOrders*[~][bulk-order] it has, and which steps of its *compaction*[~][kernel-compaction] are due | `src/kernel.rs`, `src/kernel/orders.rs`, and `src/kernel/compaction.rs`. No SQL of `kernel.turso` is left | `kernel_server.qnt` |
 | Which *reservations*[~][heap-reservation] are accepted, what a commit retains, queues, and ends, and when a *branch*[~][flow-branching] lets go of its source | `src/reservation.rs`, `src/commits.rs`, and `src/branching.rs` | `heap_server.qnt`, `leases_server.qnt`, `branching_server.qnt` |
+| Which BulkOrders a *Flow*[~][flow] has, and what a compaction cuts out of them | `src/flow_orders/index.rs` | `compaction_server.qnt` |
 
 Each goes in two steps. First SQL still decides, and an event fails if the rule differs, while every suite runs. Then the SQL goes, so that
 planted bugs are caught by the tests and the replays alone. For the first rule the two were compared 15,166 times, 4,429 of them with something to decide, and
-for the second 78,055 and 37,454 times, for the third 15,912 and 4,758 times, for the fourth 41,990 and 8,546 times, for the fifth 163,958 and 98,342 times, and for the sixth 499,666 and 346,329 times. They never differed.
+for the second 78,055 and 37,454 times, for the third 15,912 and 4,758 times, for the fourth 41,990 and 8,546 times, for the fifth 163,958 and 98,342 times, for the sixth 499,666 and 346,329 times, and for the seventh 328,845 and 157,528 times. They never differed.
 
 The third comes before the port because it guards it: the port rewrites the rules that delete data, and the *specs of
 those*[~][diy/0zgf/261230-test-suite-audit] weren't tied to the server before.

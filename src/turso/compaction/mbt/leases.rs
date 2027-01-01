@@ -280,9 +280,18 @@ impl SpecState<LeasesDriver> for Leased {
         let mut erased = BTreeSet::new();
         for (n, event) in (1u32..).zip(&mut events) {
             let (after, through) = (BigUint::from(n - 1), BigUint::from(n));
-            if flow_orders::has_any(conn, FLOW, (&after, &through))? {
-                event.leases = Band::of(flow_orders::band(conn, FLOW, &after, &through)?);
-                event.strength = level(&flow_orders::strength_at(conn, FLOW, &through)?);
+            if flow_orders::has_any(&Rows::of(conn.clone()), FLOW, (&after, &through))? {
+                event.leases = Band::of(flow_orders::band(
+                    &Rows::of(conn.clone()),
+                    FLOW,
+                    &after,
+                    &through,
+                )?);
+                event.strength = level(&flow_orders::strength_at(
+                    &Rows::of(conn.clone()),
+                    FLOW,
+                    &through,
+                )?);
             } else {
                 erased.insert(n.into());
             }

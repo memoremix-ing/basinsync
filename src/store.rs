@@ -131,6 +131,8 @@ pub struct Scan {
     pub inclusive: bool,
     /// Whether it goes back from there.
     pub back: bool,
+    /// A field that its rows may lack although they have it, as it may be long.
+    pub without: Option<u32>,
 }
 /// The fields of a collection's key, and of each of its indexes.
 fn orders(of: &Collection) -> impl Iterator<Item = &Vec<u32>> {
@@ -159,6 +161,7 @@ impl Scan {
             start: vec![],
             inclusive: true,
             back: false,
+            without: None,
         })
     }
     pub fn with(self, with: Vec<Value>) -> Self {
@@ -183,6 +186,11 @@ impl Scan {
             back: true,
             ..self
         }
+    }
+    /// Rows that may lack this field, which has no default and isn't part of the order.
+    pub fn without(self, field: &str) -> Result<Self> {
+        let without = Some(self.of.named(field)?.id);
+        Ok(Self { without, ..self })
     }
     /// Whether it has the rows at a place that begins with its `with`.
     fn has(&self, place: &[Value]) -> bool {
@@ -287,8 +295,16 @@ impl<R: Read> Read for Draft<'_, R> {
                 place.starts_with(&scan.with) && !(scan.back && !scan.has(place))
             })
             .filter(|(place, _)| scan.has(place));
+        let mut changed: Vec<_> = changed.collect();
+        if scan.back {
+            changed.reverse();
+        }
         let (mut gone, mut new) = (0, vec![]);
         for (place, key) in changed {
+            // Nothing after these is wanted, and there may be many.
+            if new.len() >= limit {
+                break;
+            }
             let (before, after) = &self.changes.rows[&(of.id, key.clone())];
             let here = |row: &Option<Row>| -> Result<Option<Record>> {
                 let (key, row) = (key.clone(), row.clone());
@@ -300,7 +316,7 @@ impl<R: Read> Read for Draft<'_, R> {
             gone += usize::from(here(before)?.is_some());
             new.extend(here(after)?.map(|record| (place.clone(), record)));
         }
-        // As many more as may be gone.
+        // As many more as may be gone before those.
         for record in self.base.first(scan, limit.saturating_add(gone))? {
             let at = (of.id, record.key);
             if !self.changes.rows.contains_key(&at) {

@@ -96,8 +96,9 @@ impl State {
     }
     /// The index of Flows' BulkOrders.
     pub fn bulk_orders(&self) -> Result<Vec<crate::flow_orders::Planned>> {
-        self.connection()?
-            .map_or(Ok(vec![]), crate::flow_orders::all)
+        self.connection()?.map_or(Ok(vec![]), |conn| {
+            crate::flow_orders::all(&crate::turso::Rows::of(conn.clone()))
+        })
     }
 
     pub fn compaction(&self, flow: &str) -> Result<crate::compaction::Progress> {
@@ -353,12 +354,12 @@ impl Stager {
     #[cfg(test)]
     pub(crate) fn change(
         &mut self,
-        change: impl FnOnce(&Arc<turso_core::Connection>) -> Result<()>,
+        rule: impl FnOnce(&mut crate::store::Draft<crate::turso::Rows>) -> Result<()>,
     ) -> Result<Prepared> {
         self.transaction(|this| {
             let state = &mut this.state;
             let database = state.database.as_mut().unwrap();
-            let changes = database.transaction(&state.milestone, change)?;
+            let changes = database.decide(&state.milestone, rule)?;
             this.seal(changes)
         })
     }
@@ -382,40 +383,34 @@ impl Stager {
             let mut kernels = vec![];
             let upstream = &state.milestone + 1u8;
             let kernel = state.kernel_database.as_mut().unwrap();
-            let companion = kernel.transaction(&state.milestone, |conn| {
-                crate::turso::rows::decide(crate::kernel::ID, conn, |draft| {
-                    use crate::kernel::{self, Operation};
-                    match &operation {
-                        Operation::Promote(change) => kernel::promotion::decide(draft, change),
-                        Operation::Compact(step) => {
-                            kernel::compaction::decide(draft, step, &upstream)
-                        }
-                        Operation::Reserve(graph) => {
-                            ensure!(
-                                graph.milestone.parse::<BigUint>()? <= state.milestone,
-                                "backup prefix is not durable"
-                            );
-                            kernel::reserve(draft, graph, &viewpoint, &at)
-                        }
-                        Operation::Orders(change) => {
-                            kernel::orders::decide(draft, change, &upstream)
-                        }
-                        Operation::Commit { command, etags } => {
-                            ensure!(
-                                command.graph.milestone.parse::<BigUint>()? < upstream,
-                                "invalid backup prefix"
-                            );
-                            kernel::commit(draft, command, etags, &upstream, &at)
-                        }
+            let companion = kernel.decide(&state.milestone, |draft| {
+                use crate::kernel::{self, Operation};
+                match &operation {
+                    Operation::Promote(change) => kernel::promotion::decide(draft, change),
+                    Operation::Compact(step) => kernel::compaction::decide(draft, step, &upstream),
+                    Operation::Reserve(graph) => {
+                        ensure!(
+                            graph.milestone.parse::<BigUint>()? <= state.milestone,
+                            "backup prefix is not durable"
+                        );
+                        kernel::reserve(draft, graph, &viewpoint, &at)
                     }
-                })
+                    Operation::Orders(change) => kernel::orders::decide(draft, change, &upstream),
+                    Operation::Commit { command, etags } => {
+                        ensure!(
+                            command.graph.milestone.parse::<BigUint>()? < upstream,
+                            "invalid backup prefix"
+                        );
+                        kernel::commit(draft, command, etags, &upstream, &at)
+                    }
+                }
             })?;
             let database = state.database.as_mut().unwrap();
-            let mut changes = database.transaction(&state.milestone, |conn| match &operation {
-                crate::kernel::Operation::Orders(change) => crate::archive::apply(conn, change),
+            let mut changes = database.decide(&state.milestone, |draft| match &operation {
+                crate::kernel::Operation::Orders(change) => crate::archive::decide(draft, change),
                 crate::kernel::Operation::Commit { .. } => {
                     ensure!(
-                        crate::flow_orders::unfinished(conn)?.is_empty(),
+                        crate::flow_orders::is_finished(draft)?,
                         "a backup before its BulkOrders"
                     );
                     Ok(())
@@ -1035,7 +1030,14 @@ impl Before for State {
     }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
         let recent = self.recent.index();
-        self.rows(|conn| crate::flow_orders::strength_since(conn, &recent, flow, event))
+        self.rows(|conn| {
+            crate::flow_orders::strength_since(
+                &crate::turso::Rows::of(conn.clone()),
+                &recent,
+                flow,
+                event,
+            )
+        })
     }
 }
 impl Before for Stager {

@@ -201,7 +201,7 @@ impl SpecState<Branches> for Branched {
             let mut erased = BTreeSet::new();
             for n in 1..=count {
                 let (after, through) = ((n - 1).try_into()?, n.try_into()?);
-                if !flow_orders::has_any(conn, flow, (&after, &through))? {
+                if !flow_orders::has_any(&Rows::of(conn.clone()), flow, (&after, &through))? {
                     erased.insert(n);
                 }
             }

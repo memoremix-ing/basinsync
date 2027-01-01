@@ -295,17 +295,17 @@
   },
   {
     "name": "orders: a backup is accepted while a BulkOrder is missing",
-    "edits": [["src/timeline.rs", "crate::flow_orders::unfinished(conn)?.is_empty(),", "true,"]],
+    "edits": [["src/timeline.rs", "crate::flow_orders::is_finished(draft)?,", "crate::flow_orders::is_finished(draft)? || true,"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
     "name": "orders: a BulkOrder may start at another coordinate",
-    "edits": [["src/flow_orders.rs", "self.start() == end(conn, flow)?\n", "self.start().milestone == end(conn, flow)?.milestone\n"]],
+    "edits": [["src/flow_orders/index.rs", "planned.start() == end(draft, flow)?\n", "planned.start().milestone == end(draft, flow)?.milestone\n"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
     "name": "orders: BulkOrders may pass a Flow's last event",
-    "edits": [["src/flow_orders.rs", "self.end().milestone <= row.at.milestone,", "row.at.milestone >= BigUint::ZERO,"]],
+    "edits": [["src/flow_orders/index.rs", "        last <= at.milestone,", "        at.milestone >= BigUint::ZERO,"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
@@ -557,8 +557,30 @@
     "bun": ["test", "rsocket/typescript/socket.test.ts", "-t", "pushed metadata"]
   },
   {
+    "name": "orders: what was erased keeps its BulkOrder",
+    "edits": [["src/flow_orders/index.rs", "        draft.delete(&Record::new(\"bulk_orders\", key)?)?;\n", "        let _ = key;\n"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"],
+    "replay": "turso::compaction::mbt::rounds::"
+  },
+  {
+    "name": "orders: nothing says where the erased events end",
+    "edits": [["src/flow_orders/index.rs", "    if compacted(draft, flow)?.milestone < *through {\n", "    if compacted(draft, flow)?.milestone < *through && false {\n"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"],
+    "replay": "turso::compaction::mbt::rounds::"
+  },
+  {
+    "name": "rows: threads use one connection at once",
+    "edits": [["src/turso.rs", "        // One that fails is prepared anew.\n        let mut statement = match prepared.remove(sql) {", "        let kept = prepared.remove(sql);\n        drop(prepared);\n        let mut statement = match kept {"], ["src/turso.rs", "        statement.reset()?;\n", "        statement.reset()?;\n        let mut prepared = self.prepared.lock().unwrap();\n"]],
+    "cargo": ["test", "--locked", "--lib", "turso::rows::tests::threads_share_a_version"]
+  },
+  {
+    "name": "orders: a round begins before a BulkOrder is uploaded",
+    "edits": [["src/flow_orders/index.rs", "Ok(milestone(first, \"lowest\")? > *through)", "Ok(milestone(first, \"lowest\")? > BigUint::ZERO)"]],
+    "cargo": ["test", "--locked", "--lib", "flow_orders::tests::what_may_be_uploading_is_not_let_go_of"]
+  },
+  {
     "name": "compaction: BulkOrders without an erased event go",
-    "edits": [["src/compaction.rs", "if !flow_orders::has_erased(&conn, flow, order)? {", "if !flow_orders::has_erased(&conn, flow, order)? && false {"]],
+    "edits": [["src/compaction.rs", "if !flow_orders::has_erased(&turso::Rows::of(conn.clone()), flow, order)? {", "if !flow_orders::has_erased(&turso::Rows::of(conn.clone()), flow, order)? && false {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_branching::tests::a_branch_keeps_what_it_needs_until_its_first_marker"],
     "replay": "turso::compaction::mbt::rounds::"
   },
@@ -569,7 +591,7 @@
   },
   {
     "name": "compaction: what no row has is taken for erased",
-    "edits": [["src/flow_orders.rs", "(&order.highest - 1u8).min(compacted(conn, flow)?.milestone);", "&order.highest - 1u8;"]],
+    "edits": [["src/flow_orders/index.rs", "(&order.highest - 1u8).min(compacted(rows, flow)?.milestone);", "&order.highest - 1u8;"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::every_event_is_in_a_bulk_order_or_on_disk"]
   },
   {
@@ -855,12 +877,12 @@
   },
   {
     "name": "orders: a Flow's row may leave out events' strengths",
-    "edits": [["src/flow_orders.rs", "\n                && manifest.describes_all()", ""]],
+    "edits": [["src/flow_orders/index.rs", "\n            && manifest.describes_all()", ""]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
     "name": "orders: a BulkOrder's row may have another update id",
-    "edits": [["src/flow_orders.rs", "(self.end().milestone < row.at.milestone || self.update == row.at.update)", "(self.end().milestone <= row.at.milestone)"]],
+    "edits": [["src/flow_orders/index.rs", "(last < at.milestone || planned.update == at.update)", "(last <= at.milestone)"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
@@ -875,7 +897,7 @@
   },
   {
     "name": "orders: a long tail waits for a backup",
-    "edits": [["src/flow_orders.rs", "if row.coordinate >= end(&conn, &flow)?.coordinate + target {", "if row.coordinate >= end(&conn, &flow)?.coordinate + target && false {"]],
+    "edits": [["src/flow_orders.rs", "if row.coordinate >= end(&rows, &flow)?.coordinate + target {", "if row.coordinate >= end(&rows, &flow)?.coordinate + target && false {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_rsocket::tests::events_reach_bulk_orders_between_backups"]
   },
   {
@@ -900,12 +922,12 @@
   },
   {
     "name": "reads: links go to objects not known to be there",
-    "edits": [["src/flow_orders.rs", "!order.covers(&next) || etag.is_empty()", "!order.covers(&next)"]],
+    "edits": [["src/flow_orders/index.rs", "!order.covers(&next) || etag.is_empty()", "!order.covers(&next)"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::the_index_only_grows_from_its_end"]
   },
   {
     "name": "reads: a link has the whole BulkOrder",
-    "edits": [["src/flow_orders.rs", "range: manifest.range(&next, &end)?,", "range: 0..manifest.length(),"]],
+    "edits": [["src/flow_orders/index.rs", "range: manifest.range(&next, &end)?,", "range: 0..manifest.length(),"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
   },
   {
@@ -915,12 +937,12 @@
   },
   {
     "name": "reads: any Flow is taken to exist",
-    "edits": [["src/flow_reads.rs", "        let Some((revision, last, compacted)) = found.into_iter().next() else {\n            return Ok(Look::Unrecorded);\n        };", "        let nothing = (uuid::Uuid::nil(), Latest::default(), BigUint::ZERO);\n        let (revision, last, compacted) = found.into_iter().next().unwrap_or(nothing);"]],
+    "edits": [["src/flow_reads.rs", "        let Some((revision, last, compacted)) = found else {\n            return Ok(Look::Unrecorded);\n        };", "        let nothing = (uuid::Uuid::nil(), Latest::default(), BigUint::ZERO);\n        let (revision, last, compacted) = found.unwrap_or(nothing);"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
   },
   {
     "name": "reads: a Flow without events does not exist",
-    "edits": [["src/flow_reads.rs", "LEFT JOIN flow_tails", "JOIN flow_tails"]],
+    "edits": [["src/flow_reads.rs", "    let Row { at, strength, .. } =", "    if rows.get(\"flow_tails\", &crate::store::texts([flow]))?.is_none() {\n        return Ok(None);\n    }\n    let Row { at, strength, .. } ="]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
   },
   {
@@ -1190,7 +1212,7 @@
   },
   {
     "name": "reads: a BulkOrder that ends before an event is taken to have it",
-    "edits": [["src/flow_orders.rs", "if !order.covers(&next) || etag.is_empty() {", "if etag.is_empty() {"]],
+    "edits": [["src/flow_orders/index.rs", "if !order.covers(&next) || etag.is_empty() {", "if etag.is_empty() {"]],
     "cargo": ["test", "--locked", "--bin", "basinsync", "server_reads::tests::every_range_is_whole_everywhere"]
   },
   {
@@ -1385,13 +1407,13 @@
   },
   {
     "name": "compaction: a Flow without BulkOrders starts over",
-    "edits": [["src/flow_orders.rs", "Ok(if erased.milestone > last.milestone {", "Ok(if erased.milestone > last.milestone && false {"]],
+    "edits": [["src/flow_orders/index.rs", "Ok(if erased.milestone > last.milestone {", "Ok(if erased.milestone > last.milestone && false {"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::a_flow_goes_on_from_what_was_erased"],
     "replay": "turso::compaction::mbt::rounds::"
   },
   {
     "name": "compaction: a BulkOrder that may still be uploading is let go of",
-    "edits": [["src/flow_orders.rs", "met.iter().all(|row| !row.etag.is_empty())", "met.iter().all(|row| !row.etag.is_empty() || true)"]],
+    "edits": [["src/flow_orders/index.rs", "met.iter().all(|row| !row.etag.is_empty())", "met.iter().all(|row| !row.etag.is_empty() || true)"]],
     "cargo": ["test", "--locked", "--lib", "flow_orders::tests::what_may_be_uploading_is_not_let_go_of"]
   },
   {
@@ -1427,7 +1449,7 @@
   },
   {
     "name": "compaction: a round does not learn how strong its Flow was",
-    "edits": [["src/compaction.rs", "true => flow_orders::strength_at(conn, flow, &covers)?,", "true => vec![],"]],
+    "edits": [["src/compaction.rs", "true => flow_orders::strength_at(&turso::Rows::of(conn.clone()), flow, &covers)?,", "true => vec![],"]],
     "cargo": ["test", "--locked", "--lib", "turso::compaction::tests::compaction_leaves_what_branches_need_and_no_more"],
     "replay": "turso::compaction::mbt::leases::"
   },

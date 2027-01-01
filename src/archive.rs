@@ -6,6 +6,7 @@ use crate::{
     analogue::{self, Config, Sealed},
     flow_orders::{self, Source, Waiting},
     kernel::{self, orders},
+    store::{Draft, Read},
     timeline::Snapshot,
 };
 use anyhow::Result;
@@ -20,7 +21,6 @@ use tokio::{
     sync::{Notify, mpsc},
     task::JoinSet,
 };
-use turso_core::Connection;
 
 /// BulkOrders that one event plans or completes, and events in the Flows' that it plans.
 const CHANGES: usize = 1024;
@@ -42,11 +42,13 @@ pub enum Change {
 }
 
 /// Apply the part of a change that is about Flows, which `default.turso` indexes.
-pub(crate) fn apply(conn: &Arc<Connection>, change: &Change) -> Result<()> {
+pub(crate) fn decide(draft: &mut Draft<impl Read>, change: &Change) -> Result<()> {
     match change {
-        Change::Plan { flows, .. } => flows.iter().try_for_each(|planned| planned.insert(conn)),
+        Change::Plan { flows, .. } => {
+            (flows.iter()).try_for_each(|planned| flow_orders::insert(draft, planned))
+        }
         Change::Complete { flows, .. } => {
-            (flows.iter()).try_for_each(|done| flow_orders::complete(conn, done))
+            (flows.iter()).try_for_each(|done| flow_orders::complete(draft, done))
         }
     }
 }

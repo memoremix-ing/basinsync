@@ -218,7 +218,6 @@ struct Table {
     database: &'static str,
     name: &'static str,
     collection: Collection,
-    columns: String,
     /// To read one row, or all.
     one: String,
     all: String,
@@ -286,7 +285,6 @@ static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| {
                 values.join(",")
             ),
             delete: format!("DELETE FROM {table} WHERE {wanted}"),
-            columns,
             collection: Collection {
                 id: *id,
                 name: (*name).into(),
@@ -402,9 +400,16 @@ impl Read for Rows {
                 };
                 wanted.push(format!("{name}{sign}?{}", at + 1));
             }
+            let fields = scan.of.fields.iter();
+            let columns: Vec<_> = fields
+                .map(|field| match scan.without {
+                    Some(without) if without == field.id => "NULL",
+                    _ => &field.name,
+                })
+                .collect();
             let sql = format!(
                 "SELECT {} FROM {}{}{} ORDER BY {} LIMIT ?{}",
-                table.columns,
+                columns.join(","),
                 table.name,
                 if wanted.is_empty() { "" } else { " WHERE " },
                 wanted.join(" AND "),
@@ -712,6 +717,38 @@ fn touched(database: &str, frame: &[u8]) -> Result<BTreeSet<(String, Key)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads may read one version at once, as reads of a Flow do, though it has one connection.
+    #[test]
+    fn threads_share_a_version() -> Result<()> {
+        let mut writer = Writer::genesis(super::super::ID, super::super::SCHEMA)?;
+        let flows: Vec<_> = (0..600)
+            .map(|n| format!("{n}-{}", "x".repeat(200)))
+            .collect();
+        let first = crate::lexidecimal::Viewpoint::first();
+        writer.decide(&0u8.into(), |draft| {
+            let mut flows = flows.iter().map(|id| crate::commits::flow(id, &first));
+            flows.try_for_each(|flow| draft.put(flow?))
+        })?;
+        for _ in 0..4 {
+            let rows = Rows::of(writer.snapshot()?.connect()?);
+            std::thread::scope(|scope| {
+                for n in 0..8 {
+                    let (rows, flows) = (&rows, &flows);
+                    scope.spawn(move || {
+                        for id in flows.iter().skip(n).step_by(4) {
+                            let found = crate::commits::latest(rows, id).unwrap();
+                            assert_eq!(
+                                found.as_ref(),
+                                Some(&crate::lexidecimal::Viewpoint::first())
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
 
     /// Each collection has the columns, key, defaults, and indexes of its table, and each table is one.
     #[test]

@@ -282,7 +282,7 @@ impl Before for turso::State {
         Ok(origin.context("an unreadable origin")?.is_some())
     }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
-        flow_orders::strength_since(self.connection(), &Default::default(), flow, event)
+        flow_orders::strength_since(&self.rows(), &Default::default(), flow, event)
     }
 }
 

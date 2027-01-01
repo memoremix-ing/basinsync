@@ -102,9 +102,10 @@ fn opening(
     (source, base): (&str, &Viewpoint),
     milestone: &BigUint,
 ) -> Result<Vec<u8>> {
-    let strength = flow_orders::strength_since(conn, recent, source, milestone)?;
+    let strength = flow_orders::strength_since(&Rows::of(conn.clone()), recent, source, milestone)?;
     let (after, left) = compaction::covered(conn, source, base)?;
-    let since = flow_orders::band_since(conn, recent, source, (&after, milestone))?;
+    let since =
+        flow_orders::band_since(&Rows::of(conn.clone()), recent, source, (&after, milestone))?;
     let known = [left, since].into_iter().flatten().reduce(Leases::with);
     Ok(known.map_or(strength.clone(), |known| above(&known.max).max(strength)))
 }
