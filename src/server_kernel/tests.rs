@@ -129,7 +129,8 @@ fn find(fake: &Fake) -> Result<Found> {
             let root = envbuf::message(&object.bytes)?;
             let graph = basinsync::kernel::Graph::decode(root)?;
             found.backups.push(Some(graph.milestone.parse()?));
-            found.named.push([graph.image.id].into());
+            let nodes = graph.nodes().map(|node| node.id.clone());
+            found.named.push(nodes.collect());
         }
     }
     for (key, _) in under("kernelspace/basin/heap/") {

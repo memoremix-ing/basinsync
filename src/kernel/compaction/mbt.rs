@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     analogue::{Builder, End},
     archive::Upkeep,
-    backup::{self, Urgency},
+    backup::{self, Past, Urgency},
     batch,
     collections::Rows,
     envbuf,
@@ -131,6 +131,8 @@ struct Leader {
     prefix: timeline::Prefix,
     snapshots: watch::Sender<Option<timeline::Snapshot>>,
     pending: Option<Pending>,
+    /// The backup that it has read or made last.
+    sound: Option<Viewpoint>,
 }
 struct Pending {
     request: i64,
@@ -181,6 +183,7 @@ impl Leader {
         Ok(Self {
             snapshots: watch::Sender::new(state.snapshot()?),
             prefix: state.prefix(),
+            sound: state.backup.clone(),
             stager: state.into_stager(),
             pending: None,
         })
@@ -471,7 +474,8 @@ struct Compacted {
     timeline: BTreeMap<i64, i64>,
     orders: BTreeSet<Order>,
     markers: BTreeSet<usize>,
-    images: BTreeSet<usize>,
+    parts: Vec<BTreeSet<usize>>,
+    stored: BTreeSet<usize>,
     signs: BTreeSet<usize>,
     nodes: BTreeSet<usize>,
     asked: usize,
@@ -484,6 +488,7 @@ struct Compacted {
     mode: BTreeMap<String, String>,
     seen: BTreeMap<String, Vec<i64>>,
     base: BTreeMap<String, usize>,
+    trusts: BTreeMap<String, usize>,
     pending: BTreeMap<String, i64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -615,8 +620,14 @@ impl Cluster {
         ensure!(matches!(ended, Ended::Lost(_)), "{s} still leads");
         runtime.block_on(server.recover(false))
     }
-    fn backup(&mut self, s: &str, sound: bool, demanded: Option<BigUint>) -> Done {
+    /// `much`: whether changes take so much of the last image that it makes another.
+    fn backup(&mut self, s: &str, sound: bool, much: bool, demanded: Option<BigUint>) -> Done {
         let (runtime, server, log) = self.server(s);
+        let mut past = Past {
+            cache: roots::Cache::default(),
+            sound: server.leader()?.sound.clone(),
+            most: if much { 0 } else { 10_000 },
+        };
         let back_up = server.run(log, ALL, async |rounds| {
             let Rounds {
                 bucket,
@@ -624,21 +635,22 @@ impl Cluster {
                 queue,
                 ..
             } = &rounds;
-            let (orders, mut cache) = (Upkeep::new(archive()), roots::Cache::default());
+            let orders = Upkeep::new(archive());
             let urgency = demanded.as_ref().map_or(Urgency::Final, Urgency::Demanded);
             let latest = || snapshots.borrow().clone().context("nothing to back up");
-            backup::backup_graph(bucket, &latest()?, queue, &mut cache, &orders, urgency).await?;
-            backup::publish_roots(bucket, &latest()?, &mut cache).await
+            backup::backup_graph(bucket, &latest()?, queue, &mut past, &orders, urgency).await?;
+            backup::publish_roots(bucket, &latest()?, &mut past.cache).await
         });
         runtime.block_on(back_up)?.done()?;
+        server.leader()?.sound = past.sound;
         let mut store = self.fake.store();
         let key = at(self.graphs.len() + 1).key(epilogue::BASIN_PREFIX)?;
         let root = store.objects.get(&key).context("no backup was made")?;
         let graph = Graph::decode(envbuf::message(&root.bytes)?)?;
         if !sound {
-            let key = graph.image.key(Young)?;
-            let image = store.objects.get_mut(&key).context("no image")?;
-            image.bytes.reverse();
+            let key = graph.newest().key(Young)?;
+            let file = store.objects.get_mut(&key).context("no file")?;
+            file.bytes.reverse();
         }
         drop(store);
         self.graphs.push(graph);
@@ -687,7 +699,7 @@ impl Cluster {
     fn demand(&mut self, s: &str) -> Done {
         let (begun, demanded) = self.begin(s)?;
         ensure!(!begun, "a round begins");
-        self.backup(s, true, Some(demanded))
+        self.backup(s, true, false, Some(demanded))
     }
     /// Work on a round, or once more after it, up to a step.
     fn work(&mut self, s: &str, steps: usize) -> Done {
@@ -796,21 +808,20 @@ impl Cluster {
         }
         Ok(found)
     }
-    /// The backups that have any of their nodes, and then have all.
-    fn whole(&self, there: impl Fn(&Node) -> Result<bool>) -> Result<BTreeSet<usize>> {
-        let mut found = BTreeSet::new();
-        for (n, graph) in (1..).zip(&self.graphs) {
-            let nodes = graph.nodes();
-            let there = nodes.map(&there).collect::<Result<Vec<_>>>()?;
-            ensure!(
-                there.iter().all(|one| *one == there[0]),
-                "half of backup {n}"
-            );
-            if there[0] {
-                found.insert(n);
-            }
-        }
-        Ok(found)
+    /// The files, as `there` tells, by the backup that each was made for.
+    fn files(&self, there: impl Fn(&Node) -> Result<bool>) -> Result<BTreeSet<usize>> {
+        self.backups(|vp| there(self.graphs[vp.decimal().parse::<usize>()? - 1].newest()))
+    }
+    /// The files that each backup has.
+    fn parts(&self) -> Result<Vec<BTreeSet<usize>>> {
+        let whose = |node: &Node| {
+            let found = self.graphs.iter().position(|graph| graph.newest() == node);
+            Ok(1 + found.context("a file of no backup")?)
+        };
+        let parts = self.graphs.iter();
+        parts
+            .map(|graph| graph.nodes().map(whose).collect())
+            .collect()
     }
     fn forgot(&self) -> Result<usize> {
         let Some(rows) = self.log.rows() else {
@@ -827,15 +838,12 @@ impl Cluster {
     }
 
     // ----------------------------------------------------------------- starts
-    /// Have a server publish a request, and maybe back up what there is then.
-    fn publish(&mut self, s: &str, request: i64, backup: bool) -> Done {
+    /// Have a server publish a request, and back up what there is then.
+    fn publish(&mut self, s: &str, request: i64, whole: bool) -> Done {
         self.prepare(s, request)?;
         self.create(s, true)?;
-        if backup {
-            self.backup(s, true, None)?;
-            self.mark(s)?;
-        }
-        Ok(())
+        self.backup(s, true, whole, None)?;
+        self.mark(s)
     }
     fn recover(&mut self, s: &str, far: bool) -> Done {
         let (runtime, server, _) = self.server(s);
@@ -855,26 +863,26 @@ impl Cluster {
         self.recover("s2", false)?;
         self.load("s2")?;
         self.replay("s2")?;
-        self.publish("s2", 2, true)?;
-        self.publish("s2", 3, true)?;
+        self.publish("s2", 2, false)?;
+        self.publish("s2", 3, false)?;
         self.ask("s2", 1)?;
         self.begins("s2")?;
         self.ask("s2", 3)?;
         self.work("s2", 2)
     }
-    fn start_again(&mut self, early: bool) -> Done {
+    fn start_again(&mut self, early: bool, whole: bool) -> Done {
         if early {
             self.recover("s1", false)?;
         }
-        self.publish("s2", 1, true)?;
+        self.publish("s2", 1, false)?;
         self.ask("s2", 1)?;
         self.begins("s2")?;
         self.work("s2", ALL)?;
-        self.publish("s2", 2, true)?;
+        self.publish("s2", 2, false)?;
         if !early {
             self.recover("s1", true)?;
         }
-        self.publish("s2", 3, true)?;
+        self.publish("s2", 3, whole)?;
         self.ask("s2", 3)?;
         self.begins("s2")?;
         self.work("s2", ALL)
@@ -893,12 +901,12 @@ impl Driver for Cluster {
         switch!(step {
             fresh => { *self = Self::new()?; },
             start_unsureServer => { *self = Self::new()?; self.start_unsure()?; },
-            start_againServer(early: bool) => { *self = Self::new()?; self.start_again(early)?; },
+            start_againServer(early: bool, whole: bool) => { *self = Self::new()?; self.start_again(early, whole)?; },
             prepare(s: String, r: i64) => { self.prepare(&s, r)?; },
             serverCreate(s: String, heard: bool) => { self.create(&s, heard)?; },
             serverRefused(s: String) => { self.refused(&s)?; },
             serverOutdated(s: String) => { self.outdated(&s)?; },
-            serverBackup(s: String, sound: bool) => { self.backup(&s, sound, None)?; },
+            serverBackup(s: String, sound: bool, much: bool) => { self.backup(&s, sound, much, None)?; },
             serverMark(s: String) => { self.mark(&s)?; },
             serverAsk(s: String, m: usize) => { self.ask(&s, m)?; },
             serverBegin(s: String) => { self.begins(&s)?; },
@@ -942,13 +950,13 @@ impl SpecState<Cluster> for Compacted {
         let prefix = epilogue::BASIN_PREFIX;
         let markers = cluster.backups(|vp| Ok(there(&vp.key(prefix)?)))?;
         let signs = cluster.backups(|vp| Ok(there(&epilogue::promotion_key(prefix, vp)?)))?;
-        let images =
-            cluster.whole(|node| Ok(there(&node.key(Young)?) || there(&node.key(Old)?)))?;
+        let stored =
+            cluster.files(|node| Ok(there(&node.key(Young)?) || there(&node.key(Old)?)))?;
         drop(store);
         let rows = cluster.log.rows();
         let rows = || rows.as_ref().context("no state");
         let marks = cluster.backups(|vp| Ok(!unmarked(rows()?, vp)?))?;
-        let nodes = cluster.whole(|node| {
+        let nodes = cluster.files(|node| {
             let found = rows()?.get("kernelspace_nodes", &texts([&node.id]))?;
             Ok(found.is_some())
         })?;
@@ -957,7 +965,8 @@ impl SpecState<Cluster> for Compacted {
             timeline: cluster.timeline()?,
             orders: cluster.orders()?,
             markers,
-            images,
+            parts: cluster.parts()?,
+            stored,
             signs,
             nodes,
             asked: cluster.log.requests(small(&now.requested)?).len(),
@@ -970,14 +979,16 @@ impl SpecState<Cluster> for Compacted {
             mode: BTreeMap::new(),
             seen: BTreeMap::new(),
             base: BTreeMap::new(),
+            trusts: BTreeMap::new(),
             pending: BTreeMap::new(),
         };
         for (s, server) in &cluster.servers {
-            let (mut seen, mut pending) = (vec![], 0);
+            let (mut seen, mut pending, mut trusts) = (vec![], 0, 0);
             let mode = match &server.life {
                 Life::Down => "down",
                 // What a backup has is compared once the server has recovered.
                 Life::Recovering(recovery) if recovery.loaded => {
+                    trusts = server.base;
                     if server.base > 0 {
                         seen = cluster.log.requests(cluster.covers(server.base));
                     }
@@ -991,6 +1002,9 @@ impl SpecState<Cluster> for Compacted {
                         ensure!(leader.prefix == *after, "{s} has another state");
                     }
                     seen = cluster.log.requests(milestone);
+                    if let Some(sound) = &leader.sound {
+                        trusts = sound.decimal().parse()?;
+                    }
                     pending = leader.pending.as_ref().map_or(0, |pending| pending.request);
                     "up"
                 }
@@ -998,6 +1012,7 @@ impl SpecState<Cluster> for Compacted {
             found.mode.insert(s.clone(), mode.into());
             found.seen.insert(s.clone(), seen);
             found.base.insert(s.clone(), server.base);
+            found.trusts.insert(s.clone(), trusts);
             found.pending.insert(s.clone(), pending);
         }
         Ok(found)

@@ -842,7 +842,7 @@
   },
   {
     "name": "backups: whoever replays one needs its engine",
-    "edits": [["src/kernel.rs", "            engine::Kind::is_format(&self.engine),", "            engine::Kind::of(&self.engine).is_ok(),"]],
+    "edits": [["src/kernel.rs", "            engine::Kind::is_format(&self.image.engine),", "            engine::Kind::of(&self.image.engine).is_ok(),"]],
     "cargo": ["test", "--locked", "--lib", "kernel::tests::commitkernel_keeps"]
   },
   {
@@ -887,7 +887,7 @@
   },
   {
     "name": "files: an image is taken for one of the server's own engine",
-    "edits": [["src/kernel.rs", "(engine::Kind::of(&graph.engine)?, &graph.image)", "(engine::Kind::chosen()?, &graph.image)"]],
+    "edits": [["src/kernel.rs", "engine::Image::new(engine::Kind::of(&graph.image.engine)?)?", "engine::Image::new(engine::Kind::chosen()?)?"]],
     "scenarios": ["kernel-backup-integration", "a server with any engine"]
   },
   {
@@ -1912,7 +1912,7 @@
   },
   {
     "name": "replay: a Milestone is a machine's number",
-    "edits": [["src/collections.rs", "        let milestone = milestone.to_string().into_bytes();\n", "        let milestone = u64::try_from(milestone).unwrap_or(u64::MAX).to_string().into_bytes();\n"]],
+    "edits": [["src/collections.rs", "Some(milestone.to_string().into_bytes())", "Some(u64::try_from(milestone).unwrap_or(u64::MAX).to_string().into_bytes())"]],
     "cargo": ["test", "--locked", "--lib", "timeline::group_tests::counters_pass_what_machines_count_to"]
   },
   {
@@ -2409,8 +2409,68 @@
     "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
   },
   {
+    "name": "backups: a row that is gone since is still there",
+    "edits": [["src/collections.rs", "if was != now {\n                changes", "if was != now && now.is_some() {\n                changes"]],
+    "cargo": ["test", "--locked", "--lib", "collections::tests::an_image_and_what"]
+  },
+  {
+    "name": "backups: a merged file has only what its last had",
+    "edits": [["src/later.rs", "files.iter().map(of).collect();", "files.iter().rev().take(1).map(of).collect();"]],
+    "cargo": ["test", "--locked", "--lib", "collections::tests::an_image_and_what"]
+  },
+  {
+    "name": "backups: files are never merged",
+    "edits": [["src/backup.rs", "if alike < 3 {", "if alike < 300 {"]],
+    "cargo": ["test", "--locked", "--lib", "backup::tests::a_backup_has_few_files"]
+  },
+  {
+    "name": "backups: every file is merged with the last",
+    "edits": [["src/backup.rs", "if alike < 3 {", "if alike < 1 {"]],
+    "cargo": ["test", "--locked", "--lib", "backup::tests::a_backup_has_few_files"]
+  },
+  {
+    "name": "backups: only the latest events' rows are in one",
+    "edits": [["src/backup.rs", "            files.push(file);\n", "            files = vec![file];\n"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "backups: one is built on another with other schemas",
+    "edits": [["src/rows.rs", "    if !body.get(\"schema\")?.get_vector()?.is_empty() {\n        return Ok(None);", "    if false {\n        return Ok(None);"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "backups: groups change when the image says",
+    "edits": [["src/collections.rs", "(changed(group), Some(at.clone().into_bytes()))", "(changed(group), at.is_empty().then(Vec::new))"]],
+    "cargo": ["test", "--locked", "--lib", "collections::tests::an_image_and_what"]
+  },
+  {
+    "name": "backups: one shares files that no other has",
+    "edits": [["src/kernel.rs", "            shared(draft, node)?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
+  },
+  {
+    "name": "backups: a server goes on from one with a new image",
+    "edits": [["src/backup.rs", "        sound: loaded,\n", "        sound: loaded.and(None),\n"]],
+    "scenarios": ["kernel-backup-integration", "a backup shares the files"]
+  },
+  {
+    "name": "backups: damage hides that another file is gone",
+    "edits": [["src/kernel.rs", "        (Err(damaged), Err(error)) if damaged.is::<CorruptImage>() => Err(error),\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::damage_matters_only"]
+  },
+  {
+    "name": "backups: what is too much is written first",
+    "edits": [["src/backup.rs", "            if bytes > most {\n", "            if false {\n"]],
+    "cargo": ["test", "--locked", "--lib", "timeline::auth_tests::changes_replay_from_every_prefix"]
+  },
+  {
+    "name": "backups: one has its changes even where there is no room",
+    "edits": [["src/backup.rs", ".checked_sub(before.iter().sum());", ".checked_add(before.iter().sum());"]],
+    "scenarios": ["kernel-backup-integration", "a backup shares the files"]
+  },
+  {
     "name": "backups: one names what is not uploaded",
-    "edits": [["src/kernel.rs", "            .filter(|s| !s.is_empty())\n", ""]],
+    "edits": [["src/kernel.rs", "        ensure!(!found.text(\"etag\")?.is_empty(), \"unverified kernel edge\");\n", ""]],
     "cargo": ["test", "--locked", "--lib", "kernel::tests::backups_need_all"]
   },
   {

@@ -38,6 +38,15 @@ impl Value {
             Value::Int(_) => kind == "int",
         }
     }
+    /// About how many bytes it takes.
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            Value::Null => 1,
+            Value::Bytes(bytes) => 1 + bytes.len(),
+            Value::Text(text) => 1 + text.len(),
+            Value::Int(_) => 8,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,8 +387,7 @@ impl Event {
             let pair = [before, new];
             list(pair.map(|it| it.as_ref().map_or(flex::Value::Null, collection)))
         });
-        let mut edits = BTreeMap::<&str, (&Collection, Vec<flex::Value>)>::new();
-        for ((id, key), (before, new)) in &self.changes.rows {
+        let pairs = self.changes.rows.iter().map(|((id, key), (before, new))| {
             let it = after.schemas.get(id).context("no such collection")?;
             let pair = match (before, new) {
                 (None, Some(new)) => [flex::Value::Null, whole(it, key, new)?],
@@ -399,23 +407,9 @@ impl Event {
                 }
                 (None, None) => bail!("a change of nothing"),
             };
-            edits
-                .entry(&it.name)
-                .or_insert((it, vec![]))
-                .1
-                .push(list(pair));
-        }
-        let edits = edits.into_iter().map(|(name, (it, rows))| {
-            let key = it.key.iter().map(|id| Ok(text(&it.field(*id)?.name)));
-            let key = flex::Value::Vector(key.collect::<Result<_>>()?);
-            Ok((
-                name,
-                flex::Value::Map(BTreeMap::from([
-                    ("key", key),
-                    ("rows", flex::Value::Vector(rows)),
-                ])),
-            ))
+            Ok((it, pair))
         });
+        let edits = edits(pairs)?;
         let milestone = self.milestone.to_string();
         let body = flex::Value::Map(BTreeMap::from([
             ("rules", text(RULES)),
@@ -433,7 +427,7 @@ impl Event {
                 ),
             ),
             ("schema", list(schema)),
-            ("edits", flex::Value::Map(edits.collect::<Result<_>>()?)),
+            ("edits", edits),
         ]));
         Ok(flex::encode(&list([
             flex::Value::Extension(Extension::WellKnownSymbol("species".into()).payload()?),
@@ -474,38 +468,10 @@ impl Event {
             let again = changes.schema.insert(new.id, (old, Some(new)));
             ensure!(again.is_none(), "a schema changes twice");
         }
-        let names: BTreeMap<_, _> = schemas.values().map(|it| (it.name.as_str(), it)).collect();
-        ensure!(
-            names.len() == schemas.len(),
-            "two collections have one name"
-        );
-        let edits = body.get("edits")?.get_map()?;
-        for (name, edit) in edits.iter_keys().zip(edits.iter_values()) {
-            let it = names
-                .get(name)
-                .with_context(|| format!("no collection {name}"))?;
-            let edit = Map::of(edit, &["key", "rows"])?;
-            let key: Vec<_> = (edit.get("key")?.get_vector()?.iter())
-                .map(|name| Ok(name.get_str()?.to_owned()))
-                .collect::<Result<_>>()?;
-            for (n, id) in it.key.iter().enumerate() {
-                ensure!(
-                    key.get(n) == Some(&it.field(*id)?.name) && key.len() == it.key.len(),
-                    "another key of {name}"
-                );
-            }
-            let fields = it.names();
-            let mut last = None;
-            let rows = edit.get("rows")?.get_vector()?;
-            ensure!(!rows.is_empty(), "no rows of {name}");
-            for pair in rows.iter() {
-                let (key, change) =
-                    read_row(it, &fields, pair).with_context(|| format!("a row of {name}"))?;
-                ensure!(last.as_ref() < Some(&key), "rows of {name} out of order");
-                last = Some(key.clone());
-                changes.rows.insert((it.id, key), change);
-            }
-        }
+        read_edits(&schemas, body.get("edits")?, |at, change| {
+            changes.rows.insert(at, change);
+            Ok(())
+        })?;
         let after = before.after(&changes)?;
         let groups = after.groups(&changes);
         let mut state = after.state();
@@ -524,6 +490,110 @@ impl Event {
             after,
         ))
     }
+}
+
+/// Pairs of what rows were and are, by their collections' names.
+fn edits<'a>(
+    pairs: impl Iterator<Item = Result<(&'a Collection, [flex::Value<'a>; 2])>>,
+) -> Result<flex::Value<'a>> {
+    let mut edits = BTreeMap::<&str, (&Collection, Vec<flex::Value>)>::new();
+    for pair in pairs {
+        let (it, pair) = pair?;
+        let (_, rows) = edits.entry(&it.name).or_insert((it, vec![]));
+        rows.push(list(pair));
+    }
+    let edits = edits.into_iter().map(|(name, (it, rows))| {
+        let key = it.key.iter().map(|id| Ok(text(&it.field(*id)?.name)));
+        let key = flex::Value::Vector(key.collect::<Result<_>>()?);
+        let edits = [("key", key), ("rows", flex::Value::Vector(rows))];
+        Ok((name, flex::Value::Map(BTreeMap::from(edits))))
+    });
+    Ok(flex::Value::Map(edits.collect::<Result<_>>()?))
+}
+/// Pass every change that `edits` has, those of a collection in the order of their keys.
+fn read_edits(
+    schemas: &Schemas,
+    edits: Reader,
+    mut take: impl FnMut((u32, Key), Change<Row>) -> Result<()>,
+) -> Result<()> {
+    let names: BTreeMap<_, _> = schemas.values().map(|it| (it.name.as_str(), it)).collect();
+    ensure!(
+        names.len() == schemas.len(),
+        "two collections have one name"
+    );
+    let edits = edits.get_map()?;
+    for (name, edit) in edits.iter_keys().zip(edits.iter_values()) {
+        let it = names
+            .get(name)
+            .with_context(|| format!("no collection {name}"))?;
+        let edit = Map::of(edit, &["key", "rows"])?;
+        let key: Vec<_> = (edit.get("key")?.get_vector()?.iter())
+            .map(|name| Ok(name.get_str()?.to_owned()))
+            .collect::<Result<_>>()?;
+        for (n, id) in it.key.iter().enumerate() {
+            ensure!(
+                key.get(n) == Some(&it.field(*id)?.name) && key.len() == it.key.len(),
+                "another key of {name}"
+            );
+        }
+        let fields = it.names();
+        let mut last = None;
+        let rows = edit.get("rows")?.get_vector()?;
+        ensure!(!rows.is_empty(), "no rows of {name}");
+        for pair in rows.iter() {
+            let (key, change) =
+                read_row(it, &fields, pair).with_context(|| format!("a row of {name}"))?;
+            ensure!(last.as_ref() < Some(&key), "rows of {name} out of order");
+            last = Some(key.clone());
+            take((it.id, key), change)?;
+        }
+    }
+    Ok(())
+}
+/// Which rows an event changes, or none if it changes a schema too.
+pub(crate) fn touched(bytes: &[u8], schemas: &Schemas) -> Result<Option<Vec<(u32, Key)>>> {
+    let body = Map::of(crate::event::tuple(bytes)?.index(3)?, BODY)?;
+    if !body.get("schema")?.get_vector()?.is_empty() {
+        return Ok(None);
+    }
+    let mut touched = vec![];
+    read_edits(schemas, body.get("edits")?, |at, _| {
+        touched.push(at);
+        Ok(())
+    })?;
+    Ok(Some(touched))
+}
+
+/// What some rows are, or that they aren't there, whatever they were before.
+pub type Latest = BTreeMap<(u32, Key), Option<Row>>;
+pub(crate) fn encode_latest(schemas: &Schemas, latest: &Latest) -> Result<Vec<u8>> {
+    let none = Row::new();
+    let pairs = latest.iter().map(|((id, key), now)| {
+        let it = schemas.get(id).context("no such collection")?;
+        let pair = match now {
+            Some(now) => [flex::Value::Null, whole(it, key, now)?],
+            None => [whole(it, key, &none)?, flex::Value::Null],
+        };
+        Ok((it, pair))
+    });
+    let edits = edits(pairs)?;
+    Ok(flex::encode(&flex::Value::Map(BTreeMap::from([(
+        "edits", edits,
+    )]))))
+}
+pub(crate) fn decode_latest(schemas: &Schemas, bytes: &[u8]) -> Result<Latest> {
+    crate::flexbuffer::check_layout(bytes)?;
+    let body = Map::of(flexbuffers::Reader::get_root(bytes)?, &["edits"])?;
+    let mut latest = Latest::new();
+    read_edits(schemas, body.get("edits")?, |at, (before, now)| {
+        ensure!(
+            before.is_none_or(|row| row.is_empty() && now.is_none()),
+            "more than what a row is"
+        );
+        latest.insert(at, now);
+        Ok(())
+    })?;
+    Ok(latest)
 }
 
 /// A row by its fields' names.

@@ -3,6 +3,7 @@ use crate::object_read::Retrying;
 use crate::{
     cleanup::KERNELSPACE,
     engine, event, heap,
+    later::Later,
     lexidecimal::Viewpoint,
     rows::Value,
     store::{Draft, Read, Record, Scan, texts},
@@ -83,74 +84,140 @@ impl Node {
                 && uuid::Uuid::parse_str(&self.revision)?.to_string() == self.revision,
             "expected UUIDv4 revision"
         );
-        ensure!(
-            self.length >= engine::PAGE_SIZE as u64
-                && self.length.is_multiple_of(engine::PAGE_SIZE as u64),
-            "invalid image length"
-        );
-        ensure!(
-            self.sha384.len() == 96
-                && self
-                    .sha384
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid node checksum"
-        );
-        Ok(())
+        ensure!(self.length > 0, "an empty backup node");
+        check_digest(&self.sha384)
     }
 }
+fn check_digest(text: &str) -> Result<()> {
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    ensure!(text.len() == 96 && text.bytes().all(hex), "invalid digest");
+    Ok(())
+}
+fn number(text: &str) -> Result<BigUint> {
+    let n: BigUint = text.parse()?;
+    ensure!(
+        n.to_string() == text && n != BigUint::ZERO,
+        "noncanonical backup prefix"
+    );
+    Ok(n)
+}
+/// A file that has every row, as they were at a Milestone.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    /// What kind of file it is.
+    pub engine: String,
+    pub milestone: String,
+    pub node: Node,
+}
+/// What rows changed from where the one before ends until this Milestone.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Changed {
+    pub milestone: String,
+    pub node: Node,
+}
+/// A group of collections, at the backup's Milestone.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    /// The last event that changed it.
+    pub milestone: String,
+    /// The digest of all its rows and schemas.
+    pub sha384: String,
+}
+/// The most that a backup is made of. Merging keeps them far fewer.
+const PARTS: usize = 256;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Graph {
-    /// What kind of file the image is.
-    pub engine: String,
     pub milestone: String,
     pub coordinate: String,
     pub crc32c: String,
     pub parent: String,
-    /// A file that has every row.
-    pub image: Node,
+    /// Every group that has schemas.
+    pub state: BTreeMap<String, Group>,
+    pub image: Image,
+    /// In order, through this backup's Milestone.
+    pub changes: Vec<Changed>,
 }
 impl Graph {
-    pub fn new(prefix: &timeline::Prefix, engine: engine::Kind, image: Node) -> Result<Self> {
+    pub(crate) fn new(
+        snapshot: &timeline::Snapshot,
+        image: Image,
+        changes: Vec<Changed>,
+    ) -> Result<Self> {
+        let prefix = &snapshot.prefix;
         let result = Self {
-            engine: engine.format().into(),
             milestone: prefix.milestone().to_string(),
             coordinate: prefix.coordinate().to_string(),
             crc32c: crate::checksum::format(prefix.crc32c()),
             parent: prefix.digest().context("backup has no predecessor")?.into(),
+            state: snapshot.groups()?,
             image,
+            changes,
         };
         result.validate()?;
         Ok(result)
     }
+    /// One that is an image alone.
+    pub(crate) fn whole(
+        snapshot: &timeline::Snapshot,
+        engine: engine::Kind,
+        node: Node,
+    ) -> Result<Self> {
+        let image = Image {
+            engine: engine.format().into(),
+            milestone: snapshot.prefix.milestone().to_string(),
+            node,
+        };
+        Self::new(snapshot, image, vec![])
+    }
     pub fn validate(&self) -> Result<()> {
         // Whoever replays this needs no such engine. Only whoever opens the image does.
         ensure!(
-            engine::Kind::is_format(&self.engine),
+            engine::Kind::is_format(&self.image.engine),
             "invalid image engine"
         );
-        for text in [&self.milestone, &self.coordinate] {
-            let n: BigUint = text.parse()?;
-            ensure!(n.to_string() == *text, "noncanonical backup prefix");
-        }
-        ensure!(
-            self.milestone != "0"
-                && self.coordinate != "0"
-                && self.parent.len() == 96
-                && self
-                    .parent
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid backup prefix"
-        );
+        number(&self.coordinate)?;
+        check_digest(&self.parent)?;
         crate::checksum::parse(&self.crc32c)?;
-        self.image.validate()?;
+        let milestone = number(&self.milestone)?;
+        for group in self.state.values() {
+            check_digest(&group.sha384)?;
+            ensure!(
+                number(&group.milestone)? <= milestone,
+                "a group that changed later"
+            );
+        }
+        ensure!(self.changes.len() < PARTS, "a backup of too many parts");
+        // Each goes on from the one before, until the backup's own Milestone.
+        let mut last = number(&self.image.milestone)?;
+        for changed in &self.changes {
+            let next = number(&changed.milestone)?;
+            ensure!(next > last, "changes out of order");
+            last = next;
+        }
+        ensure!(last == milestone, "changes that end elsewhere");
+        let page = engine::PAGE_SIZE as u64;
+        ensure!(
+            self.image.node.length.is_multiple_of(page),
+            "invalid image length"
+        );
+        self.nodes().try_for_each(Node::validate)?;
+        let ids: std::collections::BTreeSet<_> = self.nodes().map(|node| &node.id).collect();
+        ensure!(ids.len() == self.nodes().count(), "a node named twice");
         Ok(())
     }
     /// What is stored for it in KernelSpace.
-    pub(crate) fn nodes(&self) -> impl Iterator<Item = &Node> {
-        std::iter::once(&self.image)
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> {
+        let changes = self.changes.iter().map(|changed| &changed.node);
+        std::iter::once(&self.image.node).chain(changes)
+    }
+    /// The only one that was made for it. It shares the others with the backup before.
+    pub(crate) fn newest(&self) -> &Node {
+        let last = self.changes.last().map(|changed| &changed.node);
+        last.unwrap_or(&self.image.node)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
@@ -178,7 +245,7 @@ impl Graph {
             milestone: self.milestone.parse()?,
             digest: self.parent.clone(),
             sha384: event::digest(blob),
-            engine: self.engine.clone(),
+            engine: self.image.engine.clone(),
         })
     }
 }
@@ -245,7 +312,8 @@ pub enum Operation {
     Orders(crate::archive::Change),
     Commit {
         command: Commit,
-        etags: BTreeMap<String, String>,
+        /// Of the newest node.
+        etag: String,
     },
 }
 pub struct Request {
@@ -278,12 +346,28 @@ fn retainer(kind: &str, viewpoint: &Viewpoint) -> String {
         viewpoint.lexidecimal()
     )
 }
-/// What the latest backup covers.
-pub(crate) fn covered(rows: &impl Read) -> Result<Option<BigUint>> {
+/// The latest backup.
+pub(crate) fn latest(rows: &impl Read) -> Result<Option<roots::Index>> {
     let latest = Scan::of("kernel_commits", "viewpoint")?.through(vec![]);
     let latest = rows.first(&latest, 1)?;
-    let covered = |root| Ok(roots::Index::of(root)?.covered);
-    latest.first().map(covered).transpose()
+    latest.first().map(roots::Index::of).transpose()
+}
+/// What the latest backup covers.
+pub(crate) fn covered(rows: &impl Read) -> Result<Option<BigUint>> {
+    Ok(latest(rows)?.map(|root| root.covered))
+}
+/// The row of a node that the latest backup has, which nobody lets go of before a later one is committed.
+fn shared(rows: &impl Read, node: &Node) -> Result<Record> {
+    let latest = latest(rows)?.context("no backup to share with")?;
+    let held = texts([&node.id, &retainer("m", &latest.viewpoint)]);
+    ensure!(
+        rows.get("kernelspace_edges", &held)?.is_some(),
+        "the backup before has no such node"
+    );
+    let found = rows.get("kernelspace_nodes", &texts([&node.id]))?;
+    let found = found.context("a node that is gone")?;
+    ensure!(Node::of(&found)? == *node, "a node that changed");
+    Ok(found)
 }
 fn advancing(rows: &impl Read, graph: &Graph) -> Result<()> {
     if let Some(previous) = covered(rows)? {
@@ -310,13 +394,14 @@ pub(crate) fn reserve(
     graph.validate()?;
     advancing(draft, graph)?;
     for node in graph.nodes() {
-        match draft.get("kernelspace_nodes", &texts([&node.id]))? {
-            Some(found) => ensure!(Node::of(&found)? == *node, "conflicting kernel reservation"),
-            None => {
-                let mut reserved = node.record()?;
-                reserved.set("reserved", at)?;
-                draft.put(reserved)?;
-            }
+        if node != graph.newest() {
+            shared(draft, node)?;
+        } else if let Some(found) = draft.get("kernelspace_nodes", &texts([&node.id]))? {
+            ensure!(Node::of(&found)? == *node, "conflicting kernel reservation");
+        } else {
+            let mut reserved = node.record()?;
+            reserved.set("reserved", at)?;
+            draft.put(reserved)?;
         }
         retain(draft, node, &retainer("a", viewpoint))?;
     }
@@ -325,7 +410,7 @@ pub(crate) fn reserve(
 pub(crate) fn commit(
     draft: &mut Draft<impl Read>,
     command: &Commit,
-    etags: &BTreeMap<String, String>,
+    etag: &str,
     upstream: &BigUint,
     at: &str,
 ) -> Result<()> {
@@ -342,11 +427,11 @@ pub(crate) fn commit(
             .filter(|_| staged.is_some())
             .context("missing kernel reservation")?;
         ensure!(Node::of(&found)? == *node, "changed kernel reservation");
-        let etag = etags
-            .get(&node.id)
-            .filter(|s| !s.is_empty())
-            .context("unverified kernel edge")?;
-        found.set("etag", etag)?;
+        // The others were verified for the backup that they were made for.
+        if node == command.graph.newest() {
+            found.set("etag", etag)?;
+        }
+        ensure!(!found.text("etag")?.is_empty(), "unverified kernel edge");
         draft.put(found)?;
         retain(draft, node, &retainer("m", &viewpoint))?;
     }
@@ -373,35 +458,26 @@ pub(crate) fn committed(rows: &impl Read) -> Result<Vec<roots::Index>> {
 /// Read the immutable revision outside the writer; the transaction rechecks its
 /// descriptor. Young counts only with the reserved length and checksum, but any
 /// object in the old generation is present, whatever young holds.
-pub async fn verify(bucket: &Bucket, graph: &Graph) -> Result<BTreeMap<String, String>> {
-    graph.validate()?;
-    let mut etags = BTreeMap::new();
-    for node in graph.nodes() {
-        let mut found = None;
-        let mut failure = "kernel node is not uploaded";
-        for generation in [Young, Old] {
-            let (head, status) = crate::object_read::if_present(bucket)?
-                .head_retrying(node.key(generation)?)
-                .await?;
-            match status {
-                200 if generation == Young
-                    && (head.content_length != Some(i64::try_from(node.length)?)
-                        || head.metadata.as_ref().and_then(|m| m.get("sha384"))
-                            != Some(&node.sha384)) =>
-                {
-                    failure = "kernel node length or checksum metadata mismatch";
-                }
-                200 => {
-                    found = Some(head.e_tag.context("kernel node has no ETag")?);
-                    break;
-                }
-                404 | 412 => {}
-                _ => anyhow::bail!("kernel node HEAD returned HTTP {status}"),
+pub async fn verify(bucket: &Bucket, node: &Node) -> Result<String> {
+    let mut failure = "kernel node is not uploaded";
+    for generation in [Young, Old] {
+        let (head, status) = crate::object_read::if_present(bucket)?
+            .head_retrying(node.key(generation)?)
+            .await?;
+        match status {
+            200 if generation == Young
+                && (head.content_length != Some(i64::try_from(node.length)?)
+                    || head.metadata.as_ref().and_then(|m| m.get("sha384"))
+                        != Some(&node.sha384)) =>
+            {
+                failure = "kernel node length or checksum metadata mismatch";
             }
+            200 => return head.e_tag.context("kernel node has no ETag"),
+            404 | 412 => {}
+            _ => anyhow::bail!("kernel node HEAD returned HTTP {status}"),
         }
-        etags.insert(node.id.clone(), found.context(failure)?);
     }
-    Ok(etags)
+    anyhow::bail!(failure)
 }
 /// Both generations answered, and what they hold is not the image the root's
 /// checksum names. A failed or ambiguous read is never reported this way, and
@@ -415,18 +491,55 @@ impl std::fmt::Display for CorruptImage {
 }
 impl std::error::Error for CorruptImage {}
 
-/// The image whose bytes the root names, from whichever generation holds it.
+/// The files whose bytes the root names.
+pub async fn restore(bucket: &Bucket, graph: &Graph) -> Result<(engine::Image, Vec<Later>)> {
+    let image = async {
+        let image = engine::Image::new(engine::Kind::of(&graph.image.engine)?)?;
+        fetch(bucket, &graph.image.node, &image.path()).await?;
+        anyhow::Ok(image)
+    };
+    let changes = graph.changes.iter().map(|changed| &changed.node);
+    let (image, changes) = tokio::join!(image, changes_in(bucket, changes));
+    both(image, changes)
+}
+/// If either failed, why. That one is damaged only matters if nothing else is wrong: the other may be gone since
+/// there is a later backup, or may be there when it is asked for again.
+fn both<A, B>(one: Result<A>, other: Result<B>) -> Result<(A, B)> {
+    match (one, other) {
+        (Err(damaged), Err(error)) if damaged.is::<CorruptImage>() => Err(error),
+        (one, other) => Ok((one?, other?)),
+    }
+}
+/// Changes that a backup has.
+pub(crate) async fn changes_in(
+    bucket: &Bucket,
+    nodes: impl Iterator<Item = &Node>,
+) -> Result<Vec<Later>> {
+    let fetched = nodes.map(async |node| {
+        let file = Later::new()?;
+        fetch(bucket, node, &file.path()).await?;
+        anyhow::Ok(file)
+    });
+    let fetched = futures_util::future::join_all(fetched).await;
+    let mut all = Ok(vec![]);
+    for one in fetched {
+        all = both(all, one).map(|(mut all, one)| {
+            all.push(one);
+            all
+        });
+    }
+    all
+}
+/// Have a file for the bytes of a node, from whichever generation holds them.
 /// The server reclaims objects by this state, so other bytes are never used.
-pub async fn restore(bucket: &Bucket, graph: &Graph) -> Result<engine::Image> {
-    let (kind, node) = (engine::Kind::of(&graph.engine)?, &graph.image);
+async fn fetch(bucket: &Bucket, node: &Node, path: &std::path::Path) -> Result<()> {
     let mut corrupt = false;
     // Old first, then young, then old again: promotion DELETEs the young object
     // only after its COPY lands, so a reader that missed both can find the old.
     for generation in [Old, Young, Old] {
-        let image = engine::Image::new(kind)?;
         let key = node.key(generation)?;
-        match crate::object_read::download(bucket, &key, &image.path()).await? {
-            (200, digest) if digest == node.sha384 => return Ok(image),
+        match crate::object_read::download(bucket, &key, path).await? {
+            (200, digest) if digest == node.sha384 => return Ok(()),
             (200, _) => corrupt = true,
             (404 | 412, _) => {}
             (status, _) => anyhow::bail!("kernel node GET returned HTTP {status}"),
@@ -471,19 +584,55 @@ pub async fn upload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn graph() -> Graph {
+    /// Whichever is found first.
+    #[test]
+    fn damage_matters_only_if_nothing_else_is_wrong() {
+        let damaged = || Err::<(), _>(CorruptImage.into());
+        let gone = || Err::<(), _>(crate::sequence::Evicted("backup image".into()).into());
+        for found in [both(damaged(), gone()), both(gone(), damaged())] {
+            assert!(found.unwrap_err().is::<crate::sequence::Evicted>());
+        }
+        for found in [both(damaged(), Ok(())), both(Ok(()), damaged())] {
+            assert!(found.unwrap_err().is::<CorruptImage>());
+        }
+    }
+
+    /// An image, and then what changed until each of these Milestones.
+    pub(super) fn graph(milestones: &[u32]) -> Graph {
         let digest = "ab".repeat(48);
+        let node = |milestone: &u32| (milestone.to_string(), Node::new(1 << 14, digest.clone()));
+        let (milestone, image) = node(&milestones[0]);
+        let changes = milestones[1..].iter().map(node);
+        let changes = changes.map(|(milestone, node)| Changed { milestone, node });
+        let group = Group {
+            milestone: "1".into(),
+            sha384: digest.clone(),
+        };
         Graph {
-            engine: engine::Kind::chosen().unwrap().format().into(),
-            milestone: "3".into(),
+            milestone: milestones.last().unwrap().to_string(),
             coordinate: "4096".into(),
             crc32c: "00000000".into(),
             parent: digest.clone(),
-            image: Node::new(engine::PAGE_SIZE as u64, digest),
+            state: [("basin".into(), group)].into(),
+            image: Image {
+                engine: engine::Kind::chosen().unwrap().format().into(),
+                milestone,
+                node: image,
+            },
+            changes: changes.collect(),
         }
+    }
+    /// One built on another.
+    pub(super) fn after(graph: &Graph, milestone: u32) -> Graph {
+        let mut next = self::graph(&[1, milestone]);
+        let new = next.changes.pop().unwrap();
+        next.image = graph.image.clone();
+        next.changes = graph.changes.clone();
+        next.changes.push(new);
+        next
     }
 
     /// A backup covers more than the last, when all BulkOrders before it are there, and names only what was
@@ -493,22 +642,15 @@ mod tests {
         use crate::{analogue::Order, archive::Change, checksum::Run, testing::Table};
         let rows = Table::new()?;
         let at = crate::cleanup::now()?;
-        let covering = |milestone: u32| Graph {
-            milestone: milestone.to_string(),
-            ..graph()
-        };
+        let covering = |milestone: u32| graph(&[milestone]);
         let reserve = |graph: &Graph| {
             let viewpoint = next(&rows)?;
             rows.decide(|draft| super::reserve(draft, graph, &viewpoint, &at))
         };
-        let uploaded = |graph: &Graph, etag: &str| -> BTreeMap<String, String> {
-            let nodes = graph.nodes();
-            nodes.map(|node| (node.id.clone(), etag.into())).collect()
-        };
         let commit = |viewpoint: u32, graph: &Graph, etag: &str| {
             let command = Commit::new(viewpoint.to_string(), graph.clone())?;
-            let (etags, upstream) = (uploaded(graph, etag), 20u8.into());
-            rows.decide(|draft| super::commit(draft, &command, &etags, &upstream, &at))
+            let upstream = 20u8.into();
+            rows.decide(|draft| super::commit(draft, &command, etag, &upstream, &at))
         };
         let order = |lowest: u32, highest: u32| orders::Planned {
             order: Order {
@@ -555,8 +697,15 @@ mod tests {
             assert_eq!(covers(event)?, orders, "after {event}");
         }
 
-        let (first, more) = (covering(7), covering(9));
+        let first = covering(7);
+        // It has the image that the first has, and what changed since.
+        let more = after(&first, 9);
+        assert!(reserve(&more).is_err(), "no backup has its image");
         reserve(&first)?;
+        assert!(
+            reserve(&more).is_err(),
+            "nor is the image known to be there"
+        );
         assert!(commit(1, &more, "e").is_err(), "not reserved");
         assert!(commit(1, &first, "").is_err(), "not uploaded");
         assert!(commit(2, &first, "e").is_err(), "not the next");
@@ -571,8 +720,20 @@ mod tests {
 
         assert!(commit(2, &left, "e").is_err(), "reserved for the last");
         assert!(reserve(&covering(7)).is_err(), "it covers no more");
+        let mut other = more.clone();
+        other.image.node.sha384 = "cd".repeat(48);
+        assert!(reserve(&other).is_err(), "that is another image");
         reserve(&more)?;
+        assert!(commit(2, &more, "").is_err(), "its changes aren't uploaded");
         commit(2, &more, "e")?;
+        let shared = rows.get(
+            "kernelspace_edges",
+            &texts([
+                &first.image.node.id,
+                &retainer("m", &Viewpoint::parse("2")?),
+            ]),
+        )?;
+        assert!(shared.is_some(), "the second needs the image too");
         assert_eq!(next(&rows)?.decimal(), "3");
         // Where the archive goes on after a backup that has every event before it.
         plan(order(10, 12))
@@ -583,15 +744,27 @@ mod tests {
     fn foreign(graph: &Graph) -> Vec<u8> {
         let mut builder = flexbuffers::Builder::default();
         let mut root = builder.start_map();
-        root.push("engine", graph.engine.as_str());
+        root.start_vector("changes").end_vector();
         root.push("parent", graph.parent.as_str());
         root.push("milestone", graph.milestone.as_str());
         let mut image = root.start_map("image");
-        image.push("sha384", graph.image.sha384.as_str());
-        image.push("revision", graph.image.revision.as_str());
-        image.push("length", graph.image.length);
-        image.push("id", graph.image.id.as_str());
+        let mut node = image.start_map("node");
+        node.push("sha384", graph.image.node.sha384.as_str());
+        node.push("revision", graph.image.node.revision.as_str());
+        node.push("length", graph.image.node.length);
+        node.push("id", graph.image.node.id.as_str());
+        node.end_map();
+        image.push("milestone", graph.image.milestone.as_str());
+        image.push("engine", graph.image.engine.as_str());
         image.end_map();
+        let mut state = root.start_map("state");
+        for (name, group) in &graph.state {
+            let mut one = state.start_map(name.as_str());
+            one.push("sha384", group.sha384.as_str());
+            one.push("milestone", group.milestone.as_str());
+            one.end_map();
+        }
+        state.end_map();
         root.push("crc32c", graph.crc32c.as_str());
         root.push("coordinate", graph.coordinate.as_str());
         root.end_map();
@@ -601,9 +774,9 @@ mod tests {
     /// The writer may have had another engine too, as only whoever opens the image needs that.
     #[test]
     fn commitkernel_keeps_another_writers_layout() -> Result<()> {
-        let mut graph = graph();
-        graph.engine = "another/9".into();
-        assert!(engine::Kind::of(&graph.engine).is_err());
+        let mut graph = graph(&[3]);
+        graph.image.engine = "another/9".into();
+        assert!(engine::Kind::of(&graph.image.engine).is_err());
         let blob = foreign(&graph);
         assert_ne!(
             blob,
@@ -631,7 +804,7 @@ mod tests {
 
     #[test]
     fn commitkernel_rejects_wrong_digests_and_unknown_fields() -> Result<()> {
-        let blob = graph().encode()?;
+        let blob = graph(&[3]).encode()?;
         let wire = |sha384: String, extra: bool| {
             let mut builder = flexbuffers::Builder::default();
             let mut map = builder.start_map();

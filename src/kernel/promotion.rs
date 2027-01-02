@@ -438,14 +438,10 @@ mod tests {
         }])?;
         let snapshot = first.snapshot();
         let node = Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
-        let graph = Graph::new(&snapshot.prefix, engine::Kind::chosen()?, node)?;
+        let graph = Graph::whole(&snapshot, engine::Kind::chosen()?, node)?;
         let (reserved, vp) = stager.prepare_kernel(Operation::Reserve(graph.clone()))?;
         let command = Commit::new(vp.decimal(), graph)?;
-        let etags = command
-            .graph
-            .nodes()
-            .map(|n| (n.id.clone(), "verified".into()))
-            .collect();
+        let etag = "verified".into();
         let index = roots::Index::from_command(&command, &(stager.prefix().milestone() + 1u8))?;
         let task = Task {
             blob: command.blob.clone(),
@@ -453,7 +449,7 @@ mod tests {
             upstream: index.upstream.clone(),
             index,
         };
-        let (committed, _) = stager.prepare_kernel(Operation::Commit { command, etags })?;
+        let (committed, _) = stager.prepare_kernel(Operation::Commit { command, etag })?;
         queued(&committed.snapshot().rows, &task)?;
         Ok((stager, vec![first, reserved, committed], task))
     }

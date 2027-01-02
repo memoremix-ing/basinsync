@@ -9,6 +9,10 @@
  *   that is asked for in vain has another backup made;
  * - a server that loses the lead starts over, and replays all that there is at once.
  *
+ * A backup is a whole image, or a file of what changed since the one before, with all that the one
+ * before has. A server builds on that only if it read or made it itself. What is stored is named
+ * here by the backup that it was made for, and `images` has the backups that aren't let go of.
+ *
  * What the server publishes of its own, which kernel.qnt leaves out, stands in `log` as a 0
  * for each step, however many events that takes. A server that lacks any of it can publish
  * nothing, and may find it evicted.
@@ -31,7 +35,10 @@ module kernel_server {
   var forgot: int
   var marked: int             // through which backup marking is over
   var signs: Set[int]
-  var nodes: Set[int]         // backups whose images are remembered
+  var parts: List[Set[int]]   // the files that each backup has, its own among them
+  var stored: Set[int]        // files that are there
+  var nodes: Set[int]         // and those that are remembered
+  var trusts: str -> int      // the backup that a server has read or made last, or 0
   var looks: bool             // whether late uploads are to be looked for
   var rooted: Set[str]        // servers that have read the root of the backup that they load
 
@@ -42,13 +49,17 @@ module kernel_server {
   // It has nothing under way, and what it publishes is next.
   def leads(s: str): bool = current(s) and pending.get(s) == 0
   def covering: Set[int] = 1.to(backups.length()).filter(vp => vp > forgot and through(vp) >= asked)
+  // What the backups from this one on have.
+  def needed(vp: int): Set[int] = parts.indices().filter(i => i + 1 >= vp).map(i => parts[i]).flatten()
+  def keep(files: Set[int], vp: int): Set[int] = files.intersect(needed(vp))
   def due: bool = target == finished and asked > through(target)
   def fit: int = least(covering.filter(vp => backups[vp - 1].sound))
   pure def after(os: Set[Order], m: int): Set[Order] = os.filter(o => not(old(o, m)))
   def tombs(m: int): int -> int = timeline.keys().mapBy(n => if (n <= m) GONE else timeline.get(n))
 
   action sameLog = all { log' = log, place' = place, view' = view, covers' = covers }
-  action sameWork = all { gone' = gone, forgot' = forgot, marked' = marked, signs' = signs, nodes' = nodes, looks' = looks }
+  action sameWork = all { gone' = gone, forgot' = forgot, marked' = marked, signs' = signs, nodes' = nodes, looks' = looks, sameParts }
+  action sameParts = all { parts' = parts, stored' = stored, trusts' = trusts }
   action sameOwn = all { sameLog, sameWork, rooted' = rooted }
   action same = all { sameTimeline, sameOrders, sameEpilogue, sameRound, sameClients, sameServers, happened' = happened, sameOwn }
   // An event of the server's own, after which that is what it knows of the rounds.
@@ -59,6 +70,7 @@ module kernel_server {
   action restart(s: str, roots: Set[int]): bool = all {
     mode' = mode.set(s, "loading"), seen' = seen.set(s, []), base' = base.set(s, most(roots)),
     rooted' = rooted.exclude(Set(s)), place' = place.set(s, 0), view' = view,
+    trusts' = trusts.set(s, 0),
   }
 
   // ----------------------------------------------------------------- starts
@@ -67,6 +79,7 @@ module kernel_server {
     init,
     log' = [], place' = SERVERS.mapBy(_ => 0), view' = SERVERS.mapBy(_ => NONE), covers' = [], gone' = 0,
     forgot' = 0, marked' = 0, signs' = Set(), nodes' = Set(), looks' = false, rooted' = Set(),
+    parts' = [], stored' = Set(), trusts' = SERVERS.mapBy(_ => 0),
   }
   // s1 never heard that its event was created. s2 has gone on, backed up twice, and evicted
   // that event, but stopped before the round was over, with another asked for and ready to begin.
@@ -86,12 +99,14 @@ module kernel_server {
       view' = Map("s1" -> NONE, "s2" -> says), covers' = [2, 5],
       gone' = 2, forgot' = 0, marked' = 2, signs' = Set(1, 2), nodes' = Set(1, 2),
       looks' = false, rooted' = Set(),
+      parts' = [Set(1), Set(1, 2)], stored' = Set(1, 2), trusts' = SERVERS.mapBy(_ => 0),
     }
   }
   // After two rounds. Before them, s1 has read the root of a backup that the second retired, or
-  // found none when it started.
+  // found none when it started. The last backup shares the files of those before it, or none.
   action start_againServer: bool = {
     nondet early = Set(true, false).oneOf()
+    nondet whole = Set(true, false).oneOf()
     pure val says: Round = { asked: 3, target: 3, finished: 3, forgot: 2 }
     all {
       timeline' = 1.to(3).mapBy(_ => GONE), orders' = Set(),
@@ -108,6 +123,8 @@ module kernel_server {
       view' = Map("s1" -> NONE, "s2" -> says), covers' = [1, 7, 10],
       gone' = 10, forgot' = 2, marked' = 3, signs' = Set(3), nodes' = Set(1, 2, 3),
       looks' = true, rooted' = if (early) Set() else Set("s1"),
+      parts' = [Set(1), Set(1, 2), if (whole) Set(3) else Set(1, 2, 3)],
+      stored' = if (whole) Set(3) else Set(1, 2, 3), trusts' = Map("s1" -> 0, "s2" -> 3),
     }
   }
 
@@ -135,12 +152,15 @@ module kernel_server {
       if (not(evicted) and log[place.get(s)] == r) all {
         answers' = answers.set(r, "ok"), seen' = seen.set(s, seen.get(s).append(r)), mode' = mode, base' = base,
         place' = place.set(s, place.get(s) + 1), view' = view, rooted' = rooted, happened' = happened,
+        trusts' = trusts,
       } else all {
         answers' = if (evicted) answers.set(r, "unknown") else answers,
         restart(s, markers), happened' = happened.union(if (evicted) Set("unsure") else Set("lost")),
       },
       log' = log, covers' = covers,
-      sameTimeline, sameOrders, sameEpilogue, sameRound, sameWork,
+      sameTimeline, sameOrders, sameEpilogue, sameRound,
+      gone' = gone, forgot' = forgot, marked' = marked, signs' = signs, nodes' = nodes, looks' = looks,
+      parts' = parts, stored' = stored,
     }
   }
   // Its next event is refused, whatever it is. If it knows of a round, it first does what it
@@ -157,30 +177,38 @@ module kernel_server {
       markers' = roots, signs' = signs.filter(vp => vp >= before), backups' = backups,
       // It publishes that it has let go of backups before their images go.
       images' = if (v.forgot < before - 1) images else images.filter(vp => vp >= before),
+      stored' = if (v.forgot < before - 1) stored else keep(stored, before), parts' = parts,
       restart(s, roots), answers' = answers, pending' = pending,
       happened' = if (before > 0) happened.union(Set("outdated")) else happened,
       log' = log, covers' = covers, forgot' = forgot, marked' = marked, nodes' = nodes, looks' = looks,
       sameRound,
     }
   }
-  action backUp(s: str, sound: bool): bool = all {
-    leads(s), backups.length() < LONGEST,
-    backups' = backups.append({ through: seen.get(s).length(), sound: sound }),
-    markers' = markers.union(Set(backups.length() + 1)), images' = images.union(Set(backups.length() + 1)),
-    nodes' = nodes.union(Set(backups.length() + 1)), covers' = covers.append(log.length()),
+  action backUp(s: str, sound: bool, whole: bool): bool = val vp = backups.length() + 1 all {
+    leads(s), vp <= LONGEST,
+    // It shares whatever is wrong with what it is built on.
+    backups' = backups.append({
+      through: seen.get(s).length(), sound: sound and (whole or backups[vp - 2].sound),
+    }),
+    parts' = parts.append(if (whole) Set(vp) else parts[vp - 2].union(Set(vp))), stored' = stored.union(Set(vp)),
+    trusts' = trusts.set(s, vp),
+    markers' = markers.union(Set(vp)), images' = images.union(Set(vp)),
+    nodes' = nodes.union(Set(vp)), covers' = covers.append(log.length()),
     publish(s, round), happened' = happened, rooted' = rooted,
     gone' = gone, forgot' = forgot, marked' = marked, signs' = signs, looks' = looks,
     sameTimeline, sameOrders, sameRound, sameClients, sameServers,
   }
-  action serverBackup(s: str, sound: bool): bool = all {
-    seen.get(s).length() > through(backups.length()), backUp(s, sound),
+  // It makes a whole image if the changes would take too much of the last one.
+  action serverBackup(s: str, sound: bool, much: bool): bool = all {
+    seen.get(s).length() > through(backups.length()),
+    backUp(s, sound, much or trusts.get(s) == 0 or trusts.get(s) != backups.length()),
   }
   // Copy images to where they stay, and sign their roots.
   action serverMark(s: str): bool = all {
     leads(s), marked < backups.length(),
     marked' = backups.length(), signs' = signs.union((marked + 1).to(backups.length())),
     publish(s, round), covers' = covers, gone' = gone, forgot' = forgot, nodes' = nodes, looks' = looks,
-    rooted' = rooted, happened' = happened,
+    rooted' = rooted, happened' = happened, sameParts,
     sameTimeline, sameOrders, sameEpilogue, sameRound, sameClients, sameServers,
   }
 
@@ -201,9 +229,9 @@ module kernel_server {
   action serverWait(s: str): bool = all {
     leads(s), due, covering.exists(vp => vp > marked and (fit == 0 or vp <= fit)), same,
   }
-  // None covers what was asked for, or those that do are damaged.
+  // None covers what was asked for, or those that do are damaged, so this one shares nothing.
   action serverDemand(s: str): bool = all {
-    due, fit == 0, covering.forall(vp => vp <= marked), backUp(s, true),
+    due, fit == 0, covering.forall(vp => vp <= marked), backUp(s, true, true),
   }
   // Work on a round until it is over, or until the server stops after its first steps.
   action serverRound(s: str, steps: int): bool = {
@@ -219,14 +247,16 @@ module kernel_server {
       signs' = if (steps > 2) signs.filter(vp => vp >= target) else signs,
       forgot' = released, backups' = backups,
       images' = if (steps == 4) images.filter(vp => vp >= target) else images,
+      // Files that the backups left have too stay.
+      stored' = if (steps == 4) keep(stored, target) else stored, parts' = parts,
       finished' = says.finished, asked' = asked, target' = target,
       looks' = (looks or steps == 4),
       if (steps == 4) all {
-        publish(s, says), rooted' = rooted, sameServers,
+        publish(s, says), rooted' = rooted, trusts' = trusts, sameServers,
       } else all {
         log' = if (released > forgot) log.append(0) else log,
         mode' = mode.set(s, "down"), seen' = seen.set(s, []), base' = base.set(s, 0),
-        place' = place.set(s, 0), view' = view, rooted' = rooted,
+        place' = place.set(s, 0), view' = view, rooted' = rooted, trusts' = trusts.set(s, 0),
       },
       happened' = happened
         .union(if (orders.exists(o => old(o, m) and o.hi > m)) Set("straddles") else Set())
@@ -239,7 +269,7 @@ module kernel_server {
     all {
       leads(s), target == finished, asked <= m, looks,
       orders' = after(orders, m), strays' = after(strays, m), uploads' = uploads,
-      nodes' = nodes.filter(vp => vp > forgot), looks' = false,
+      nodes' = keep(nodes, forgot + 1), looks' = false, sameParts,
       publish(s, round), covers' = covers, gone' = gone, forgot' = forgot, marked' = marked, signs' = signs,
       rooted' = rooted, happened' = happened,
       sameTimeline, sameEpilogue, sameRound, sameClients, sameServers,
@@ -263,15 +293,16 @@ module kernel_server {
   // One that is recovering has nothing to lose.
   action serverCrash(s: str): bool = all {
     mode.get(s) == "up", crash(s), log' = log, covers' = covers, place' = place.set(s, 0), view' = view, rooted' = rooted.exclude(Set(s)),
-    sameWork,
+    trusts' = trusts.set(s, 0), parts' = parts, stored' = stored,
+    gone' = gone, forgot' = forgot, marked' = marked, signs' = signs, nodes' = nodes, looks' = looks,
   }
   action serverStart(s: str, far: bool): bool = all {
     start(s), rooted' = if (far and latest > 0) rooted.union(Set(s)) else rooted, sameLog, sameWork,
   }
-  // The images that a root names, or the root before them.
+  // The files that a root names, or the root before them.
   action serverLoad(s: str): bool = {
     val vp = base.get(s)
-    val lost = vp > 0 and not((if (rooted.contains(s)) images else markers).contains(vp))
+    val lost = vp > 0 and not(if (rooted.contains(s)) parts[vp - 1].subseteq(stored) else markers.contains(vp))
     val damaged = vp > 0 and not(backups[vp - 1].sound)
     all {
       mode.get(s) == "loading",
@@ -282,9 +313,12 @@ module kernel_server {
       } else all {
         seen' = seen.set(s, history.slice(0, through(vp))), mode' = mode.set(s, "replaying"), base' = base,
         place' = place.set(s, reach(vp)), view' = view, rooted' = rooted.exclude(Set(s)), happened' = happened,
+        trusts' = trusts.set(s, vp),
       },
       log' = log, covers' = covers,
-      sameTimeline, sameOrders, sameEpilogue, sameRound, sameClients, sameWork,
+      sameTimeline, sameOrders, sameEpilogue, sameRound, sameClients,
+      gone' = gone, forgot' = forgot, marked' = marked, signs' = signs, nodes' = nodes, looks' = looks,
+      parts' = parts, stored' = stored,
     }
   }
   action serverReplay(s: str): bool = all {
@@ -294,9 +328,12 @@ module kernel_server {
     } else all {
       mode' = mode.set(s, "up"), seen' = seen.set(s, history), base' = base,
       place' = place.set(s, log.length()), view' = view.set(s, round), rooted' = rooted, happened' = happened,
+      trusts' = trusts,
     },
     log' = log, covers' = covers,
-    sameTimeline, sameOrders, sameEpilogue, sameRound, sameClients, sameWork,
+    sameTimeline, sameOrders, sameEpilogue, sameRound, sameClients,
+    gone' = gone, forgot' = forgot, marked' = marked, signs' = signs, nodes' = nodes, looks' = looks,
+    parts' = parts, stored' = stored,
   }
 
   // What is likelier to lead somewhere is likelier here.
@@ -310,7 +347,8 @@ module kernel_server {
   }
   action upkeep(s: str): bool = any {
     nondet sound = Set(true, false).oneOf()
-    serverBackup(s, sound),
+    nondet much = Set(true, false).oneOf()
+    serverBackup(s, sound, much),
     serverMark(s),
     nondet m = 1.to(LONGEST).oneOf()
     all { m > asked or asked == LONGEST, serverAsk(s, m) },
@@ -366,7 +404,10 @@ module kernel_server {
     (timeline.get(i + 1) == GONE) == at.forall(n => n < gone)
   })
   val serverSafety = and {
-    safety, placed, evictedTogether, signs.subseteq(markers), images.subseteq(nodes),
+    safety, placed, evictedTogether, signs.subseteq(markers), stored.subseteq(nodes),
+    // Every backup that isn't let go of has all its files, and no other file is there.
+    images.forall(vp => parts[vp - 1].subseteq(stored)),
+    stored.subseteq(images.map(vp => parts[vp - 1]).flatten()),
   }
   val witness_outdated = not(happened.contains("outdated"))
 }

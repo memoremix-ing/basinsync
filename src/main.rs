@@ -547,6 +547,7 @@ struct Settings {
     backup_on_shutdown: bool,
     backup_bytes: num_bigint::BigUint,
     backup_gets: num_bigint::BigUint,
+    backup_changes: u64,
     archive: basinsync::analogue::Config,
     status_probe_max_age: Duration,
 }
@@ -1111,6 +1112,10 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "64".into())
             .parse()
             .context("BASINSYNC_BACKUP_MIN_GETS must be a nonnegative integer")?,
+        backup_changes: env::var("BASINSYNC_BACKUP_CHANGES_PERCENT")
+            .unwrap_or_else(|_| "25".into())
+            .parse()
+            .context("BASINSYNC_BACKUP_CHANGES_PERCENT must be a nonnegative integer")?,
         status_probe_max_age: Duration::from_millis(
             env::var("BASINSYNC_STATUS_PROBE_MAX_AGE_MS")
                 .unwrap_or_else(|_| "3000".into())

@@ -8,20 +8,18 @@ import {encode as lex} from "./lexidecimal";
 import {fromKey,key as timelineKey} from "./timeline";
 import {eventTuples} from "./events";
 import { objectKeys } from "./object-keys";
+import { nodeKey, nodesOf, type Graph } from "./backups";
 import { passed } from "./scenarios";
 import { committedKeys, committedObjects } from "./listing";
 const f=await fixture("kernel-promotion");
-type Node={id:string;revision:string;length:number;sha384:string};
-type Graph={milestone:string;image:Node};
 const marker=`${objectKeys.basinEpilogue}${lex(~1n)}`,sign=`${objectKeys.basinEpilogue}${lex(1n)}`;
-const key=(n:Node,g:string)=>`${objectKeys.kernelHeap}${g}/${n.id}/${n.revision}`;
 async function root(bucket:string){const r=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:marker}));return toObject(message(await r.Body!.transformToByteArray())) as Graph;}
 async function exists(bucket:string,key:string){try{return await f.s3.send(new HeadObjectCommand({Bucket:bucket,Key:key}));}catch(e){if((e as {$metadata?:{httpStatusCode?:number}}).$metadata?.httpStatusCode===404)return null;throw e;}}
 async function sourceMilestone(bucket:string){for(const Key of await committedKeys(f.s3,bucket,objectKeys.timeline)){const r=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key}));if(eventTuples(await r.Body!.transformToByteArray()).some(t=>t[2]==="sts/0/databasin/commitkernel"&&(t[3] as {viewpoint:string}).viewpoint==="1"))return fromKey(Key);}throw Error("missing commitkernel");}
 async function uploaded(bucket:string){return eventually(()=>root(bucket),Boolean);}
-async function checkGraph(bucket:string,graph:Graph){{const node=graph.image;assert.equal(await exists(bucket,key(node,"young")),null);const head=await exists(bucket,key(node,"old"));assert(head);assert.equal(head.ContentLength,node.length);assert.equal(head.Metadata!.sha384,node.sha384);assert(head.Metadata!["basinsync-source-etag"]);const r=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key(node,"old")}));assert.equal(sha384(await r.Body!.transformToByteArray()),node.sha384);}}
+async function checkGraph(bucket:string,graph:Graph){for(const node of nodesOf(graph)){assert.equal(await exists(bucket,nodeKey(node,"young")),null);const head=await exists(bucket,nodeKey(node,"old"));assert(head);assert.equal(head.ContentLength,node.length);assert.equal(head.Metadata!.sha384,node.sha384);assert(head.Metadata!["basinsync-source-etag"]);const r=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:nodeKey(node,"old")}));assert.equal(sha384(await r.Body!.transformToByteArray()),node.sha384);}}
 try{
-  // The sign waits until the image reaches old storage.
+  // The sign waits until the backup reaches old storage.
   {
     const bucket=await f.bucket(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let held=false,copies=0,payloadGets=0;
     const proxy=f.relay(async(request,next)=>{
@@ -61,7 +59,7 @@ try{
     assert.equal((await commit(app.url,"copy-fault",new Uint8Array([3]),1n)).status,201);await within(attempt.promise,"attempt");
     if(fault!=="lost-reply"){
       await Bun.sleep(70);assert.equal(await exists(bucket,sign),null);assert.equal(deletes,0);await f.stop(app.process);
-      const graph=await uploaded(bucket);assert(await exists(bucket,key(graph.image,"young")));
+      const graph=await uploaded(bucket);assert(await exists(bucket,nodeKey(graph.image.node,"young")));
       assert.equal(payloadGets,0);
       const beforeReplica=await f.recover(bucket,"sequential"),beforeCopies=copies;
       const idleReplica=await f.server(bucket,{BASINSYNC_BACKUP_INTERVAL_MS:"3600000"},proxy);await f.stop(idleReplica.process);

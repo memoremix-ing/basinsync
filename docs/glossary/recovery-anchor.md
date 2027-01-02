@@ -15,7 +15,7 @@
 
 A *Basin backup*[~][basin-backup] root *published*[~][publication] as a
 *CommitMarker*[~][commit-marker] in the *Basin's*[~][basin] *Epilogue*[~][epilogue],
-naming both database images and the *Milestone*[~][milestone] `M` they cover. A
+naming the files that have every row, and the *Milestone*[~][milestone] `M` they cover. A
 backup counts only once its root is published. Its `commitkernel`
 *DeltaEvent*[~][delta-event], published first, takes the next
 *Basin*[~][basin] *Viewpoint*[~][viewpoint], where the root must then be published:

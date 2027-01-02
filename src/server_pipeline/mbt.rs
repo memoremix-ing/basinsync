@@ -520,6 +520,7 @@ impl PipelineDriver {
                 backup_on_shutdown: false,
                 backup_bytes: 0u8.into(),
                 backup_gets: 0u8.into(),
+                backup_changes: 25,
                 archive: basinsync::analogue::Config {
                     target_bytes: 1 << 20,
                     max_age: Duration::ZERO,

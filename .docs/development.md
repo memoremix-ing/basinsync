@@ -1,5 +1,6 @@
 [api-key]: <../docs/glossary/api-key.md>
 [basin]: <../docs/glossary/basin.md>
+[basin-backup]: <../docs/basin-backup.md>
 [development]: <../docs/development.md>
 [flow]: <../docs/glossary/flow.md>
 [flow-reads]: <../docs/flow-reads.md>
@@ -81,7 +82,8 @@ No rule knows how rows are stored, as the *storage plan*[~][storage-plan] has it
 Below them, `src/collections.rs` has every collection, and turns rows into *entries*[~][turso-state] and back. `src/database.rs` has the changes that wait in memory until they are
 published, over an engine: `src/engine.rs` says what one has to do, and `src/engine/turso.rs`, `redb.rs`, and `sqlite.rs` do it. Each is a Cargo feature, all of them on by default,
 and `BASINSYNC_ENGINE` picks `turso`, `redb`, or `sqlite` for a server, a test, or a suite, or else the first that was built in. `src/testing.rs` has what tests need to try rules without events, and the tests of several rules together.
-`recovery-fixture --rows image` prints every row of a backup's image.
+`src/later.rs` has the files that say *what changed since a backup*[~][basin-backup], and `src/backup.rs` decides which ones a backup has.
+`recovery-fixture --rows ROOT IMAGE [CHANGES…]` prints every row of a backup, given its root message and its files.
 
 Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each
 against those before it, for the leader and for replay. `src/archive.rs` plans and uploads

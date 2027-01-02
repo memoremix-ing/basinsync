@@ -16,7 +16,8 @@ import { all as envelopes, before as previousEnvelope, message as envelopeMessag
 import { stress } from "./stress";
 import { s3Fixture } from "./s3-fixture";
 import { objectKeys } from "./object-keys";
-import { Basin, checkRows, replay, rowsAt, sameRows, tablesIn, type Rows, type Tables } from "./rows";
+import { Basin, checkRows, replay, rowsAt, sameRows, type Rows, type Tables } from "./rows";
+import { tablesOf } from "./backups";
 import { scenario, passed, report } from "./scenarios";
 import { vectors } from "./vectors";
 import { committedKeys, committedObjects } from "./listing";
@@ -250,16 +251,11 @@ async function basinBackup(bucket:string){
   const response=await s3.send(new GetObjectCommand({Bucket:bucket,Key:key}));
   const object=await response.Body!.transformToByteArray();
   const marker=envelopeMessage(object);
-  const graph=toObject(marker) as {image:{id:string;revision:string}};
-  const node=graph.image;let image:Uint8Array|undefined;
-  for(const generation of ["old","young"]){
-    try{const stored=await s3.send(new GetObjectCommand({Bucket:bucket,Key:`${objectKeys.kernelHeap}${generation}/${node.id}/${node.revision}`}));image=await stored.Body!.transformToByteArray();break;}
-    catch(error){if(generation==="young"||(error as {$metadata?:{httpStatusCode?:number}}).$metadata?.httpStatusCode!==404)throw error;}
-  }
-  return {key,milestone:BigInt(response.Metadata!.milestone),metadata:response.Metadata!,object,marker,image:image!};
+  return {key,milestone:BigInt(response.Metadata!.milestone),metadata:response.Metadata!,object,marker,bucket};
 }
-async function inspectImage(image:Uint8Array){
-  return tablesIn(image,`${artifacts}/inspect-${serial++}.rows`);
+/** The rows of a backup. */
+async function rowsOf({bucket,marker}:{bucket:string;marker:Uint8Array}){
+  return tablesOf(s3,bucket,marker,`${artifacts}/inspect-${serial++}`);
 }
 /** What the tables have of a node, which `owner` may retain. */
 function nodeIn({userspace_nodes,userspace_edges}:Tables,id:string,owner="unused"){
@@ -874,7 +870,7 @@ try {
     const unguarded=await fetch(complete.latest!.url!);assert(unguarded.status>=400,"a missing signed condition must fail authentication");await unguarded.arrayBuffer();
     assert(!("url" in (await fullStatus(copying.url,"empty")).latest!));
     const checkpoint=await eventually(()=>basinBackup(b),cp=>cp?.milestone===1n);assert(checkpoint);
-    const {marker_ranges}=(await inspectImage(checkpoint.image)).tables;
+    const {marker_ranges}=(await rowsOf(checkpoint)).tables;
     for(const item of ranges){
       const downstream=lex(BigInt(item.marker.viewpoint)),row=marker_ranges!.find(row=>row.flow===item.flow&&row.downstream===downstream);assert(row);
       assert.deepEqual([row.upstream,row.blob_offset,row.content_length,row.sha384],[lex(1n),item.offset,item.length,item.marker.sha384]);
@@ -1081,7 +1077,7 @@ try {
     await stop(app.process);
     const copying=await server(b,endpoint,{BASINSYNC_SCRATCH_DIR:stateDir,BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),value=>value?.milestone===6n);assert(cp);
-    const {milestone,tables}=await inspectImage(cp.image);assert.equal(milestone,"6");
+    const {milestone,tables}=await rowsOf(cp);assert.equal(milestone,"6");
     sameRows(tables,await replay(s3,b,6n));
     assert.deepEqual(inspectHeap(tables,secret),original,"retries retain original node metadata");
     assert(inspectHeap(tables,secret,"another-flow").retained);assert(inspectHeap(tables,secret,flow,3n).retained);
@@ -1219,7 +1215,7 @@ try {
     const target=again.timelines.basin.milestone;
     const cp=await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=target);assert(cp);
     // Cleanup and revision reuse survive replay and snapshot recovery.
-    sameRows((await inspectImage(cp.image)).tables,await replay(s3,b,cp.milestone));
+    sameRows((await rowsOf(cp)).tables,await replay(s3,b,cp.milestone));
     await stop(restored.process);
   });
   for(const fault of ["before","after"]){
@@ -1317,7 +1313,7 @@ try {
     assert.equal((await committedObjects(s3,b,`${objectKeys.userHeap}young/`)).length,0);
     await stop(cleaner.process);
     const restored=await server(b,endpoint,{BASINSYNC_BACKUP_INTERVAL_MS:"10"}),tip=(await fullStatus(restored.url,"deep")).timelines.basin.milestone;
-    const cp=await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=tip);assert(cp);assert.deepEqual(heapCounts((await inspectImage(cp.image)).tables),{userspace_nodes:0,userspace_edges:0,sweeping_tasks:0,marking_tasks:0});await stop(restored.process);
+    const cp=await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=tip);assert(cp);assert.deepEqual(heapCounts((await rowsOf(cp)).tables),{userspace_nodes:0,userspace_edges:0,sweeping_tasks:0,marking_tasks:0});await stop(restored.process);
     for(const object of await committedObjects(s3,b,"")){const r=await s3.send(new GetObjectCommand({Bucket:b,Key:object.Key!}));const body=Buffer.from(await r.Body!.transformToByteArray());assert(!body.includes(bytes("deep-node-auth-private-")),"child access tokens never reach storage");}
   });
   await scenario("0zg5 deep heap", "deep node DAGs, cached conditional HEADs in both generations, immutable child sets, degree/height limits, nonblocking verification, revision races, bounded recursive reclamation, and snapshot replay (2/2)", async () => {
@@ -1416,7 +1412,7 @@ try {
     app=await server(b,proxy.url,{BASINSYNC_CLEANUP_INTERVAL_MS:"10",BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const tip=(await fullStatus(app.url,"graph")).timelines.basin.milestone;
     const cp=await eventually(()=>basinBackup(b),v=>!!v&&v.milestone>=tip);assert(cp);
-    const restored=nodeIn((await inspectImage(cp.image)).tables,parentId,owner);assert(restored.retained&&restored.marked&&restored.promoted);
+    const restored=nodeIn((await rowsOf(cp)).tables,parentId,owner);assert(restored.retained&&restored.marked&&restored.promoted);
     await stop(app.process);
     assert(copies.length>=2,"both parent and child promoted");
   });
@@ -1532,7 +1528,7 @@ try {
     assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key:target}))).Metadata!.upstream,"1");
     assert.equal((await s3.send(new HeadObjectCommand({Bucket:b,Key:await signKey(b,flow,2n)}))).Metadata!.upstream,"2");
     assert(await exists(b,await signKey(b,"foreground-sign",1n)));
-    const cp=await eventually(async()=>{const cp=await basinBackup(b);if(!cp)return null;const rows=heapCounts((await inspectImage(cp.image)).tables);return rows.marking_tasks===0&&rows.sweeping_tasks===0?cp:null;},Boolean);assert(cp);
+    const cp=await eventually(async()=>{const cp=await basinBackup(b);if(!cp)return null;const rows=heapCounts((await rowsOf(cp)).tables);return rows.marking_tasks===0&&rows.sweeping_tasks===0?cp:null;},Boolean);assert(cp);
     const cpViewpoint=~unlex(cp.key.slice(objectKeys.basinEpilogue.length));const cpSign=`${objectKeys.basinEpilogue}${lex(cpViewpoint)}`;
     await eventually(()=>exists(b,cpSign),Boolean);
     await eventually(()=>flowBlob(b,flow,2n),v=>!!v);await stop(app.process);

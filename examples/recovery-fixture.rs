@@ -63,9 +63,18 @@ async fn main() -> Result<()> {
             std::io::stdout().write_all(&builder.finish()?.body.read()?)?;
         }
         Some("--rows") => {
-            let image = engine::Image::new(engine::Kind::chosen()?)?;
-            std::fs::copy(args.get(2).context("missing image")?, image.path())?;
-            println!("{}", basinsync::collections::show(image)?);
+            // The message of a backup's root, and its files in order.
+            let root = std::fs::read(args.get(2).context("missing root")?)?;
+            let graph = basinsync::kernel::Graph::decode(&root)?;
+            let image = engine::Image::new(engine::Kind::of(&graph.image.engine)?)?;
+            std::fs::copy(args.get(3).context("missing image")?, image.path())?;
+            let changes = args[4..].iter().map(|path| {
+                let file = basinsync::later::Later::new()?;
+                std::fs::copy(path, file.path())?;
+                Ok(file)
+            });
+            let changes = changes.collect::<Result<Vec<_>>>()?;
+            println!("{}", basinsync::collections::show(&graph, image, &changes)?);
         }
         Some("--recover") => {
             let credentials = Credentials::new(
@@ -91,8 +100,10 @@ async fn main() -> Result<()> {
             let started = std::time::Instant::now();
             let state = timeline::recover_with(&Site::new(&bucket), config).await?;
             let elapsed = started.elapsed();
+            let snapshot = state.snapshot()?;
+            let groups = snapshot.as_ref().map(|it| it.groups()).transpose()?;
             if let Some(directory) = args.get(3) {
-                let snapshot = state.snapshot()?.context("empty recovery")?;
+                let snapshot = snapshot.context("empty recovery")?;
                 let path = std::path::Path::new(directory).join("rows");
                 std::fs::copy(snapshot.image()?.path(), path)?;
             }
@@ -103,7 +114,7 @@ async fn main() -> Result<()> {
                 .collect();
             println!(
                 "{}",
-                serde_json::json!({"engine":engine::Kind::chosen()?.format(),"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"state":state.summary.state(),"flows":flows,"stats":state.recovery_stats})
+                serde_json::json!({"engine":engine::Kind::chosen()?.format(),"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"state":state.summary.state(),"groups":groups,"flows":flows,"stats":state.recovery_stats})
             );
         }
         _ => anyhow::bail!("expected --generate, --pack, --decode, --rows, or --recover"),

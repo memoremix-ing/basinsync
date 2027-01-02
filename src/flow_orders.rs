@@ -274,13 +274,12 @@ mod tests {
     /// A backup of this, with what it needs to be accepted.
     fn graph(snapshot: &Snapshot) -> Result<Graph> {
         let node = Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
-        Graph::new(&snapshot.prefix, crate::engine::Kind::chosen()?, node)
+        Graph::whole(snapshot, crate::engine::Kind::chosen()?, node)
     }
     fn commit(viewpoint: String, graph: Graph) -> Result<Operation> {
-        let etags = graph.nodes();
-        let etags = etags.map(|n| (n.id.clone(), "verified".into())).collect();
         let command = Commit::new(viewpoint, graph)?;
-        Ok(Operation::Commit { command, etags })
+        let etag = "verified".into();
+        Ok(Operation::Commit { command, etag })
     }
 
     /// The index refuses gaps, overlaps, events that do not exist, and a backup while

@@ -5,7 +5,8 @@
 use crate::{
     database::Database,
     engine::{Edits, Image, Kind, Layers, Version},
-    rows::{Changes, Collection, Field, Index, Key, Row, Schemas, Summary, Tuple, Value},
+    later::Later,
+    rows::{Changes, Collection, Field, Index, Key, Latest, Row, Schemas, Summary, Tuple, Value},
     store::{Read, Record, Scan, Unread, texts, whole},
 };
 use anyhow::{Context, Result, ensure};
@@ -420,16 +421,36 @@ impl Rows {
 
 /// What to change in an engine for an event, of whose rows each has to be what it was.
 pub(crate) fn edits(rows: &Rows, milestone: &BigUint, changes: &Changes) -> Result<Edits> {
-    let mut edits = Edits::new();
-    let mut unique = vec![];
+    let (mut edits, unique) = entries(rows, changes)?;
     let mut groups = BTreeSet::from([BASIN]);
     for it in changes.schema.values().filter_map(|(_, new)| new.as_ref()) {
         groups.insert(it.group.as_str());
     }
+    for (id, _) in changes.rows.keys() {
+        groups.insert(&known(*id)?.collection.group);
+    }
+    for group in groups {
+        edits.insert(changed(group), Some(milestone.to_string().into_bytes()));
+    }
+    if !unique.is_empty() {
+        let after = rows.with(Arc::new(edits.clone()));
+        for place in unique {
+            let end = past(place.clone());
+            ensure!(
+                after.0.first(&*place..&*end, 2)?.len() == 1,
+                "two rows that may not have the same"
+            );
+        }
+    }
+    Ok(edits)
+}
+/// The entries of changed rows and of their indexes, and the places that only one row may have.
+fn entries(rows: &Rows, changes: &Changes) -> Result<(Edits, Vec<Vec<u8>>)> {
+    let mut edits = Edits::new();
+    let mut unique = vec![];
     for ((id, key), (before, after)) in &changes.rows {
         let it = known(*id)?;
         let of = &it.collection;
-        groups.insert(&of.group);
         let was = rows.get(&of.name, key)?;
         ensure!(
             was.as_ref().map(|was| &was.row) == before.as_ref(),
@@ -467,21 +488,7 @@ pub(crate) fn edits(rows: &Rows, milestone: &BigUint, changes: &Changes) -> Resu
         let now = now.map(|now| write(&now.row));
         edits.insert(at(prefix(of, 0)?, key), now);
     }
-    for group in groups {
-        let milestone = milestone.to_string().into_bytes();
-        edits.insert(changed(group), Some(milestone));
-    }
-    if !unique.is_empty() {
-        let after = rows.with(Arc::new(edits.clone()));
-        for place in unique {
-            let end = past(place.clone());
-            ensure!(
-                after.0.first(&*place..&*end, 2)?.len() == 1,
-                "two rows that may not have the same"
-            );
-        }
-    }
-    Ok(edits)
+    Ok((edits, unique))
 }
 impl Known {
     /// What every row has to be, whichever rule made it.
@@ -562,12 +569,15 @@ fn count(rows: &Rows, mut take: impl FnMut(Vec<u8>, Vec<u8>) -> bool) -> Result<
 pub(crate) fn summarize(rows: &Rows) -> Result<Summary> {
     count(rows, |_, _| true)
 }
-/// What an image has, whichever engine wrote it: the last Milestone, and every row by its fields' names.
-pub fn show(image: Image) -> Result<serde_json::Value> {
+/// What a backup has in these files: the last Milestone, and every row by its fields' names.
+pub fn show(
+    graph: &crate::kernel::Graph,
+    image: Image,
+    later: &[Later],
+) -> Result<serde_json::Value> {
     use serde_json::json;
-    let database = Database::over(image.open()?)?;
-    let rows = Rows::of(database.layers().clone());
-    summarize(&rows)?;
+    let state = crate::timeline::State::load(image, later, graph)?;
+    let rows = state.rows();
     let mut tables = serde_json::Map::new();
     for group in groups(true) {
         if rows.changed(group)?.is_none() {
@@ -599,6 +609,8 @@ pub fn show(image: Image) -> Result<serde_json::Value> {
 }
 /// How many entries, or how many bytes of them, to write at once.
 const WRITTEN: (usize, usize) = (1 << 14, 1 << 22);
+/// How many pieces of changes to lay over an image at once, each of about 64 KB.
+const PIECES: usize = if cfg!(test) { 3 } else { 32 };
 /// Write every row to a file of its own, and count them anew.
 pub(crate) fn copy(rows: &Rows) -> Result<(Image, Summary)> {
     copy_to(Kind::chosen()?, rows)
@@ -620,9 +632,52 @@ fn copy_to(kind: Kind, rows: &Rows) -> Result<(Image, Summary)> {
     engine.apply(&edits)?;
     Ok((engine.close()?, summary))
 }
-/// What an image has, in the engine that this process uses, whichever wrote it.
-pub(crate) fn load(image: Image) -> Result<Database> {
+/// What an image has after these changes, in the engine that this process uses, whichever wrote it. `groups` has the
+/// Milestone of the last event that changed each.
+pub(crate) fn load(
+    image: Image,
+    later: &[Later],
+    groups: &BTreeMap<String, String>,
+) -> Result<Database> {
+    let image = match later {
+        [] => image,
+        later => lay(image, later, groups)?,
+    };
     Database::over(moved(image, Kind::chosen()?)?.open()?)
+}
+/// Change an image.
+fn lay(image: Image, later: &[Later], groups: &BTreeMap<String, String>) -> Result<Image> {
+    let mut engine = image.open()?;
+    let mut write = |some: Latest| -> Result<()> {
+        let rows = Rows::of(Layers::of(engine.version()?));
+        let mut changes = Changes::default();
+        for ((id, key), now) in some {
+            let was = rows.one(&known(id)?.collection.name, &key)?;
+            let was = was.map(|was| was.row);
+            if was != now {
+                changes.rows.insert((id, key), (was, now));
+            }
+        }
+        // Two rows may have the same until later ones change the other.
+        let (edits, _) = entries(&rows, &changes)?;
+        drop(rows);
+        engine.apply(&edits)
+    };
+    // Each time takes an engine about as long however little it is, and most files are small.
+    let (mut some, mut pieces) = (Latest::new(), 0);
+    for piece in later.iter().flat_map(Later::pieces) {
+        some.extend(piece?);
+        pieces += 1;
+        if pieces == PIECES {
+            write(std::mem::take(&mut some))?;
+            pieces = 0;
+        }
+    }
+    write(some)?;
+    let groups = groups.iter();
+    let groups = groups.map(|(group, at)| (changed(group), Some(at.clone().into_bytes())));
+    engine.apply(&groups.collect())?;
+    engine.close()
 }
 /// An image with the same rows that is of this engine.
 fn moved(image: Image, kind: Kind) -> Result<Image> {
@@ -654,6 +709,93 @@ mod tests {
         store::Draft,
         testing::{Table, all},
     };
+    use proptest::{collection::vec, prelude::*};
+    use std::collections::BTreeSet;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(32)))]
+        /// An image and files of what changed since have just what a new image would, whichever engine wrote the
+        /// image, however the changes are split into files, and whichever of those files are merged.
+        #[test]
+        fn an_image_and_what_changed_since_have_what_a_new_image_has(
+            kind in prop::sample::select(Kind::ALL), before in vec(step(), 0..8),
+            rounds in vec(vec(step(), 1..8), 1..5), merged in any::<prop::sample::Index>(),
+        ) {
+            (|| -> Result<()> {
+                let table = Table::new()?;
+                for step in before {
+                    step.make(&table)?;
+                }
+                let (image, _) = copy_to(kind, &table.rows())?;
+                let mut files = vec![];
+                for round in rounds {
+                    let keys = round.into_iter().map(|step| step.make(&table));
+                    let keys = keys.collect::<Result<BTreeSet<_>>>()?;
+                    files.push(Later::of(&table.rows(), keys.into_iter().map(Ok))?);
+                }
+                let last = files.split_off(merged.index(files.len()));
+                files.push(Later::of(&table.rows(), Later::touched(&last))?);
+                let groups = groups(true).iter().map(|group| (group.to_string(), "7".into()));
+                let loaded = load(image, &files, &groups.collect())?;
+                let has = |rows: &Rows| -> Result<_> {
+                    let mut entries = Edits::new();
+                    rows.0.pass(&[][..]..&[0xff][..], |key, value| {
+                        entries.insert(key, Some(value));
+                        Ok(true)
+                    })?;
+                    Ok(entries)
+                };
+                let mut now = has(&table.rows())?;
+                for group in super::groups(true) {
+                    now.insert(changed(group), Some(b"7".to_vec()));
+                }
+                ensure!(has(&Rows::of(loaded.layers().clone()))? == now, "other rows");
+                Ok(())
+            })().map_err(|error| TestCaseError::fail(format!("{error:#}")))?;
+        }
+    }
+    /// Put or delete a row, unless another has what only one may have.
+    #[derive(Clone, Debug)]
+    enum Step {
+        Edge(u8, u8, bool),
+        Key(u8, Option<u8>),
+    }
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (0..4u8, 1..4u8, any::<bool>())
+                .prop_map(|(from, by, there)| Step::Edge(from, by, there)),
+            (0..4u8, prop::option::of(0..5u8)).prop_map(|(id, verifier)| Step::Key(id, verifier)),
+        ]
+    }
+    impl Step {
+        /// The row that it may have changed.
+        fn make(self, table: &Table) -> Result<(u32, crate::rows::Key)> {
+            let (record, there) = match self {
+                Self::Edge(from, by, there) => {
+                    let ends = [&*(from + by).to_string(), &*from.to_string()];
+                    let edge = Record::new("userspace_edges", texts(ends))?;
+                    (edge, there)
+                }
+                Self::Key(id, verifier) => {
+                    let mut key = Record::new("api_keys", texts([&*id.to_string()]))?;
+                    key.set("verifier", &verifier.unwrap_or(0).to_string())?;
+                    key.set("name", "")?;
+                    key.set("attributes", "{}")?;
+                    key.set_int("disabled", 0)?;
+                    (key, verifier.is_some())
+                }
+            };
+            let at = (record.of.id, record.key.clone());
+            let _ = table.decide(|draft| {
+                if there {
+                    draft.put(record)
+                } else {
+                    draft.delete(&record)
+                }
+            });
+            Ok(at)
+        }
+    }
 
     /// However sure a rule is, no row gets in that its collection can't have.
     #[test]
@@ -752,10 +894,7 @@ mod tests {
             draft.put(Record::new("userspace_edges", texts(["b", "a"]))?)
         })?;
         let rows = table.rows();
-        let (image, summary) = copy(&rows)?;
-        assert_eq!(summary, summarize(&rows)?);
-        let shown = show(image)?;
-        assert_eq!(shown["tables"]["userspace_edges"][0]["node"], "b");
+        assert_eq!(copy(&rows)?.1, summarize(&rows)?);
         let edge = all(&rows, "userspace_edges")?.remove(0);
         let entry = |values: [&str; 2]| -> Result<_> {
             Ok(at(prefix(edge.of, edge.of.indexes[0].id)?, &texts(values)))

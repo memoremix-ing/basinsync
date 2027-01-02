@@ -1595,6 +1595,7 @@ impl Worker {
             recheck: self.settings.cleanup.recheck,
         };
         let (damage, mut damaged) = watch::channel(false);
+        let loaded = self.state.backup.clone();
         let backup_job = tokio::spawn({
             let mut leaving = backup_shutdown.clone();
             let backups = basinsync::backup::run(
@@ -1604,6 +1605,7 @@ impl Worker {
                     interval: self.settings.backup_interval,
                     bytes: self.settings.backup_bytes.clone(),
                     gets: self.settings.backup_gets.clone(),
+                    changes: self.settings.backup_changes,
                 },
                 kernel_queue,
                 backup_shutdown,
@@ -1615,6 +1617,7 @@ impl Worker {
                     concurrency: self.settings.cleanup.concurrency,
                 },
                 orders,
+                loaded,
             );
             async move {
                 let backups = tell(backups, damage);

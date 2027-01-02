@@ -131,11 +131,11 @@ export async function replay(s3: S3Client, bucket: string, through?: bigint): Pr
   for (const key of keys) if (through === undefined || fromKey(key) <= through) basin.apply(rowsAt(await read(s3, bucket, key)));
   return basin.tables();
 }
-/** What a backup's image has, written to a new file at `path`. Only its engine can read it, so this asks the server's own code. */
-export async function tablesIn(image: Uint8Array, path: string): Promise<{ milestone: string; tables: Tables }> {
-  writeFileSync(path, image);
+/** What a backup has, from its root message and its files in order, written to new files that begin with `path`. Only its engine can read an image, so this asks the server's own code. */
+export async function tablesIn(root: Uint8Array, files: Uint8Array[], path: string): Promise<{ milestone: string; tables: Tables }> {
+  const paths = [root, ...files].map((bytes, n) => { writeFileSync(`${path}-${n}`, bytes); return `${path}-${n}`; });
   const tool = `${import.meta.dir}/../../target/debug/examples/recovery-fixture`;
-  const shown = Bun.spawn([tool, "--rows", path], { stdout: "pipe", stderr: "pipe" });
+  const shown = Bun.spawn([tool, "--rows", ...paths], { stdout: "pipe", stderr: "pipe" });
   const [text, error, code] = await Promise.all([new Response(shown.stdout).text(), new Response(shown.stderr).text(), shown.exited]);
   assert.equal(code, 0, error);
   return JSON.parse(text, (_, value) => typeof value?.bytes === "string" ? new Uint8Array(Buffer.from(value.bytes, "hex")) : value);

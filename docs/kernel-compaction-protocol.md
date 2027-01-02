@@ -64,7 +64,7 @@ The *leader*[~][leader] works in rounds until `through` reaches
    *Viewpoint*[~][viewpoint] `V` and *Milestone*[~][milestone] `M`. If there is none, make one at
    once, *however little there is to catch up on*[~][basin-backup] and even if periodic backups
    are off. Wait until no *marking task*[~][marking-task] is left for `V` or before. Then read
-   its images, and go on only if they match its root; otherwise take the next backup, or make
+   its files, and go on only if they match its root; otherwise take the next backup, or make
    one.
 2. *Publish*[~][publication] `M` as `through`, with `V`, in an event that also deletes the rows
    of `bulk_orders` through `M`. Delete nothing before this. As
@@ -81,7 +81,8 @@ The *leader*[~][leader] works in rounds until `through` reaches
    *PromotionSign*[~][promotion-sign]. Only then release its `_m_` edges, and delete its row in
    `kernel_commits`.
 6. DELETE both generations of every *node*[~][node] that has no edge left. A backup that failed may
-   have left some too. Keep their rows, as an upload or a copy that a
+   have left some too. A later backup *may share files*[~][basin-backup] with those that
+   are gone, and its edges keep them. Keep their rows, as an upload or a copy that a
    stopped *leader*[~][leader] had begun can still bring any of them back.
 7. *Publish*[~][publication] that the round is finished.
 
@@ -92,7 +93,7 @@ delete the rows of those *nodes*[~][node].
 
 - A server that catches up or recovers, and finds one where it needs an
   *event*[~][delta-event], is behind a later backup: look for the latest one again, and go on from
-  there. The same goes for a backup whose root or images are gone.
+  there. The same goes for a backup whose root or files are gone.
 - A *leader*[~][leader] whose *conditional PUT*[~][conditional-write] is refused by one has lost,
   but can't tell to whom, nor whether an earlier attempt of its own had succeeded before the
   event was evicted. So its *followers'*[~][follower] and clients' requests in that event are

@@ -9,6 +9,8 @@ use crate::{
     event,
     feeds::{Index, Recent, Touched},
     follower::{Author, Lost, Site, author},
+    kernel,
+    later::Later,
     lexidecimal::{self, Viewpoint},
     reservation, rounds,
     rows::{self, Changes, Summary},
@@ -62,6 +64,8 @@ pub struct State {
     /// The digests of all rows, and the schemas that they have.
     pub summary: Summary,
     pub head: Option<String>,
+    /// The backup that it was loaded from, which is whole then.
+    pub backup: Option<Viewpoint>,
     /// Keys and grants, whose last change may be long before `milestone`.
     pub auth: Arc<Directory>,
     /// The latest events.
@@ -71,14 +75,12 @@ pub struct State {
 }
 
 impl State {
-    /// What a backup has of the events through a Milestone, and the coordinate after that.
-    pub(crate) fn load(
-        image: Image,
-        (milestone, coordinate): (BigUint, BigUint),
-        crc32c: u32,
-        head: String,
-    ) -> Result<Self> {
-        let database = collections::load(image)?;
+    /// What a backup has, from its image and what changed later.
+    pub(crate) fn load(image: Image, later: &[Later], graph: &kernel::Graph) -> Result<Self> {
+        let milestone: BigUint = graph.milestone.parse()?;
+        let groups = graph.state.iter();
+        let groups = groups.map(|(name, group)| (name.clone(), group.milestone.clone()));
+        let database = collections::load(image, later, &groups.collect())?;
         let rows = Rows::of(database.layers().clone());
         ensure!(
             rows.changed(collections::BASIN)?.as_ref() == Some(&milestone),
@@ -89,13 +91,18 @@ impl State {
             auth.milestone <= milestone,
             "auth backup Milestone mismatch"
         );
+        let summary = collections::summarize(&rows)?;
+        let stated = graph.state.iter();
+        let stated = stated.map(|(name, group)| (name.clone(), group.sha384.clone()));
+        // The bytes are those that the root names, so whoever made it was wrong.
+        ensure!(summary.state() == stated.collect(), kernel::CorruptImage);
         Ok(Self {
             auth: auth.into(),
-            summary: collections::summarize(&rows)?,
+            summary,
             milestone,
-            coordinate,
-            crc32c,
-            head: Some(head),
+            coordinate: graph.coordinate.parse()?,
+            crc32c: crate::checksum::parse(&graph.crc32c)?,
+            head: Some(graph.parent.clone()),
             database,
             ..Default::default()
         })
@@ -221,6 +228,9 @@ impl Prefix {
     pub fn digest(&self) -> Option<&str> {
         self.digest.as_deref()
     }
+    pub(crate) fn summary(&self) -> &Summary {
+        &self.summary
+    }
 }
 
 #[derive(Clone)]
@@ -240,8 +250,17 @@ impl Snapshot {
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
         commits::revision(&self.rows, flow)
     }
+    /// Every group that has schemas, as a backup's root says it.
+    pub fn groups(&self) -> Result<std::collections::BTreeMap<String, kernel::Group>> {
+        let groups = self.prefix.summary.state().into_iter();
+        let groups = groups.map(|(name, sha384)| {
+            let changed = self.rows.changed(&name).context(Damaged)?;
+            let milestone = changed.context(Damaged)?.to_string();
+            Ok((name, kernel::Group { milestone, sha384 }))
+        });
+        groups.collect()
+    }
     /// Count every row anew. Fails as `Damaged` unless they are those that events made.
-    #[cfg(test)]
     pub(crate) fn recount(&self) -> Result<()> {
         match collections::summarize(&self.rows).context(Damaged)? == self.prefix.summary {
             true => Ok(()),
@@ -251,9 +270,10 @@ impl Snapshot {
     /// As whoever loads a backup of it has it.
     #[cfg(test)]
     pub(crate) fn load(&self) -> Result<State> {
-        let prefix = self.prefix.clone();
-        let at = (prefix.milestone, prefix.coordinate);
-        State::load(self.image()?, at, prefix.crc32c, prefix.digest.unwrap())
+        let image = self.image()?;
+        let node = kernel::Node::new(crate::engine::PAGE_SIZE as u64, event::digest(b"image"));
+        let graph = kernel::Graph::whole(self, image.kind(), node)?;
+        State::load(image, &[], &graph)
     }
     /// A file that has all of its rows, for a backup. Whoever loads that has nothing to compare them with, so each
     /// is counted anew as it is written, and this fails as `Damaged` unless they are those that events made.
@@ -362,7 +382,7 @@ impl Stager {
         operation: crate::kernel::Operation,
     ) -> Result<(Prepared, Viewpoint)> {
         self.transaction(|this| {
-            use crate::kernel::{self, Operation};
+            use crate::kernel::Operation;
             let state = &mut this.state;
             let at = crate::cleanup::now()?;
             let upstream = &state.milestone + 1u8;
@@ -382,7 +402,7 @@ impl Stager {
                     kernel::orders::decide(draft, change, &upstream)?;
                     crate::archive::decide(draft, change)
                 }
-                Operation::Commit { command, etags } => {
+                Operation::Commit { command, etag } => {
                     ensure!(
                         command.graph.milestone.parse::<BigUint>()? < upstream,
                         "invalid backup prefix"
@@ -391,7 +411,7 @@ impl Stager {
                         crate::flow_orders::is_finished(draft)?,
                         "a backup before its BulkOrders"
                     );
-                    kernel::commit(draft, command, etags, &upstream, &at)
+                    kernel::commit(draft, command, etag, &upstream, &at)
                 }
             })?;
             let mut kernels = vec![];
@@ -1474,10 +1494,11 @@ mod group_tests {
         change(&table)?;
         let rows = table.rows();
         let later = collections::edits(&rows, milestone, &Default::default())?;
-        let (image, _) = collections::copy(&rows.with(Arc::new(later)))?;
-        let prefix = stager.prefix();
-        let at = (milestone.clone(), prefix.coordinate);
-        State::load(image, at, prefix.crc32c, prefix.digest.unwrap())
+        let mut snapshot = stager.state.snapshot()?.unwrap();
+        snapshot.rows = rows.with(Arc::new(later));
+        snapshot.prefix.milestone = milestone.clone();
+        snapshot.prefix.summary = collections::summarize(&snapshot.rows)?;
+        snapshot.load()
     }
     /// A server whose rows aren't those that its events made can't go on as if they were.
     #[test]
@@ -1550,8 +1571,7 @@ mod group_tests {
         let snapshot = first.snapshot();
         let node =
             crate::kernel::Node::new(crate::engine::PAGE_SIZE as u64, event::digest(b"image"));
-        let graph =
-            crate::kernel::Graph::new(&snapshot.prefix, crate::engine::Kind::chosen()?, node)?;
+        let graph = crate::kernel::Graph::whole(&snapshot, crate::engine::Kind::chosen()?, node)?;
         let (reserved, vp) =
             stager.prepare_kernel(crate::kernel::Operation::Reserve(graph.clone()))?;
         let command = crate::kernel::Commit::new(vp.decimal(), graph.clone())?;
@@ -1560,17 +1580,14 @@ mod group_tests {
             stager
                 .prepare_kernel(crate::kernel::Operation::Commit {
                     command: command.clone(),
-                    etags: Default::default()
+                    etag: Default::default()
                 })
                 .is_err()
         );
         assert_eq!(stager.prefix(), before);
-        let etags = graph
-            .nodes()
-            .map(|n| (n.id.clone(), "verified".into()))
-            .collect();
+        let etag = "verified".into();
         let (committed, _) =
-            stager.prepare_kernel(crate::kernel::Operation::Commit { command, etags })?;
+            stager.prepare_kernel(crate::kernel::Operation::Commit { command, etag })?;
         assert_eq!(
             committed.snapshot().activity,
             snapshot.activity,
@@ -1682,7 +1699,8 @@ mod auth_tests {
             let snapshot = prepared.snapshot();
             self.events.push((prepared.bytes().to_vec(), snapshot));
         }
-        /// Replay from nothing, and each event from the backup of the prefix before it.
+        /// Replay from nothing, and each event from the backup of the prefix before it, which every other time
+        /// has the image of an earlier one and what changed since.
         /// Return the state restored from the last.
         fn replays(&self) -> Result<Option<State>> {
             let mut full = State::default();
@@ -1695,7 +1713,15 @@ mod auth_tests {
                     assert_eq!(ours.keys()?, theirs.keys()?);
                     assert_eq!(ours.grants()?, theirs.grants()?);
                 }
-                backup = Some(snapshot.load()?);
+                let earlier = &self.events[n / 2].1;
+                let built = match n % 2 {
+                    0 => None,
+                    _ => crate::backup::load_over(earlier, snapshot)?,
+                };
+                // One that has other schemas is an image.
+                let same = earlier.groups()?.len() == snapshot.groups()?.len();
+                assert_eq!(built.is_some(), same && n % 2 == 1);
+                backup = Some(built.map_or_else(|| snapshot.load(), Ok)?);
             }
             Ok(backup)
         }

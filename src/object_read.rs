@@ -107,18 +107,21 @@ pub async fn download(bucket: &Bucket, key: &str, path: &std::path::Path) -> Res
     retrying(attempt, |(status, _)| *status).await
 }
 
-/// A file's length, and its digest as `download` has it.
-pub async fn digest(path: &std::path::Path) -> Result<(u64, String)> {
+/// A file's length, its digest as `download` has it, and its MD5 as a header has it.
+pub async fn digest(path: &std::path::Path) -> Result<(u64, String, String)> {
+    use base64::Engine;
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(path).await?;
-    let (mut length, mut digest) = (0, Sha384::new());
+    let (mut length, mut digest, mut md5) = (0, Sha384::new(), md5::Context::new());
     let mut bytes = vec![0; 1 << 16];
     loop {
         let read = file.read(&mut bytes).await?;
         if read == 0 {
-            return Ok((length, format!("{:x}", digest.finalize())));
+            let md5 = base64::engine::general_purpose::STANDARD.encode(md5.finalize().0);
+            return Ok((length, format!("{:x}", digest.finalize()), md5));
         }
         digest.update(&bytes[..read]);
+        md5.consume(&bytes[..read]);
         length += read as u64;
     }
 }

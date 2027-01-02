@@ -1,5 +1,6 @@
 [analogue]: <glossary/analogue.md>
 [basin]: <glossary/basin.md>
+[basin-rows]: <basin-rows.md>
 [bulk-order]: <glossary/bulk-order.md>
 [commit-marker]: <glossary/commit-marker.md>
 [conditional-write]: <glossary/conditional-write.md>
@@ -46,24 +47,29 @@ A *Basin*[~][basin] root is a *FlexBuffers*[~][flexbuffers] message:
 
 ```ts
 type BasinRoot = {
-  engine: string;          // that wrote the image, and its version
   milestone: Decimal;      // covered Milestone M
   coordinate: Decimal;     // exclusive coordinate
   crc32c: HexCrc32c;       // cumulative CRC32C
   parent: Hex384;          // event SHA-384 at M
-  image: BackupNode;       // of every row at M
+  // By group: its rows at M as the last event that changed them states them, and that event.
+  state: Record<string, { milestone: Decimal; sha384: Hex384 }>;
+  // Every row as it was at some Milestone, by this engine and its version.
+  image: { engine: string; milestone: Decimal; node: BackupNode };
+  // What changed since, oldest first, each from where the last ends, until M.
+  changes: { milestone: Decimal; node: BackupNode }[];
 };
 type BackupNode = { id: string; revision: string; length: number; sha384: Hex384 };
 ```
 
 ```cddl
 basin-root = {
-  engine: tstr,            ; that wrote the image, and its version
   milestone: decimal,      ; covered Milestone M
   coordinate: decimal,     ; exclusive coordinate
   crc32c: hex-crc32c,      ; cumulative CRC32C
   parent: hex384,          ; event SHA-384 at M
-  image: backup-node,      ; of every row at M
+  state: { * tstr => { milestone: decimal, sha384: hex384 } },  ; by group: its rows at M, and who changed them last
+  image: { engine: tstr, milestone: decimal, node: backup-node },  ; every row at some Milestone, and what wrote it
+  changes: [* { milestone: decimal, node: backup-node }],  ; since, oldest first, each from where the last ends, until M
 }
 backup-node = { id: tstr, revision: tstr, length: uint, sha384: hex384 }
 ```
@@ -71,23 +77,25 @@ backup-node = { id: tstr, revision: tstr, length: uint, sha384: hex384 }
 Shared definitions such as `command` and `decimal`, and TypeScript ones such as
 `Command` and `Decimal`, are in the *message schemas*[~][message-schemas].
 
-The image is the file of the *store that has all rows*[~][turso-state], and a height-zero *KernelSpace*[~][kernelspace] *node*[~][node]. Its bytes
-decide which objects the server keeps, so verify its checksum and its recorded *Milestone*[~][milestone] before exposing any; when one
+The image is the file of the *store that has all rows*[~][turso-state], and what changed since, as below, is in files that any engine can take. Each
+file is a height-zero *KernelSpace*[~][kernelspace] *node*[~][node]. Their bytes
+decide which objects the server keeps, so verify the checksum of each before using any, and the *Milestone*[~][milestone] and `state` of
+what they come to before exposing that; when one
 generation's object does not match, use the other's. The root's *SHA-384*[~][sha384]
-decides, not the length. When both generations answered and the image still does not
+decides, not the length. When both generations answered and a file still does not
 match, try the next older anchor, or the *Timeline*[~][timeline]
 alone once none is left: either recovers the same state while the events it needs
-remain, and otherwise the server refuses to start. An image found in one generation
+remain, and otherwise the server refuses to start. A file found in one generation
 with the wrong bytes and absent from the other does not match. Never fall back after
-a read that failed, or for an image absent from both, which a concurrent promotion
+a read that failed, or for one absent from both, which a concurrent promotion
 can make momentary: a reader can miss the old object before promotion's COPY lands, then the
 young one after its DELETE. Read the old generation, then the young, then the old
-again before calling an image absent. Then replay
+again before calling a file absent. Then replay
 from `M + 1`; the *marker's*[~][commit-marker] own reservation and commit events
 follow `M`. Fetch immutable revisions from either generation using the
 *object-key patterns*[~][object-keys].
 The *Basin*[~][basin] marker's S3 metadata
-binds the image to the recovery prefix; that carries only `x-amz-meta-sha384`:
+binds the backup to the recovery prefix; each file has metadata too, but only `x-amz-meta-sha384`:
 
 ```text
 x-amz-meta-milestone: <canonical decimal>
@@ -100,7 +108,7 @@ x-amz-meta-engine: <that wrote the image, and its version>
 
 Retain the *CRC32C*[~][crc32c] as the recovered prefix's accumulator.
 Other digests are hexadecimal *SHA-384*[~][sha384]. Unwrap the raw *EnvBuf message*[~][envbuf], validate metadata and its checksum,
-then validate the root's `engine` and recovery prefix. An image is for that engine alone, so refuse one that this server can't open. If it has that engine but uses another, have it *go on with that*[~][turso-state].
+then validate the engine of the root's image and the recovery prefix. An image is for that engine alone, so refuse one that this server can't open. If it has that engine but uses another, have it *go on with that*[~][turso-state].
 
 Before publishing a *Basin*[~][basin] *CommitMarker*[~][commit-marker], have each
 *Flow's*[~][flow] *BulkOrders*[~][bulk-order] *hold its events*[~][deltaflow-protocol] through its
@@ -128,7 +136,7 @@ accepted one's; a refused backup takes no
 *Basin's*[~][basin] *Epilogue*[~][epilogue] stays gapless.
 
 Queue *marking tasks*[~][marking-task] with `commitkernel`; retain them through
-*promotion*[~][node-promotion] of the image and S3 confirmation of the
+*promotion*[~][node-promotion] of all its files and S3 confirmation of the
 *PromotionSign*[~][promotion-sign]. Preserve its checksum through COPY.
 A sign's `upstream` is the committing *Milestone*[~][milestone], which follows
 the root's covered prefix `M`.
@@ -137,6 +145,34 @@ A *kernel compaction*[~][kernel-compaction-protocol] retires backups from the ol
 one that stays, and *evicts the Timeline*[~][timeline-eviction] through what that covers. A LIST of
 *PromotionSigns*[~][promotion-sign] deletes and skips those whose *marker*[~][commit-marker] is a
 *tombstone*[~][tombstone].
+
+## What changed since
+
+A backup may share the files of the one before, and add only one: of the rows that events changed since. So backing up
+often costs about as much as what changed, and not as much as all there is. Its root names every file, and
+has an edge to each, so *no compaction*[~][kernel-compaction-protocol] deletes one while some backup needs it. To be built on, the one before has to be:
+
+- **the latest** when this one is reserved. From then on, the reservation retains the files that they share.
+- **one that this server made or loaded**, so that it knows the files are sound.
+- **of its engine**, as the image otherwise has to be written anew anyway.
+
+Make a whole image instead if an event since changed a schema, if someone calls for a backup since they can't read the last, or if the changes would
+take more than `BASINSYNC_BACKUP_CHANGES_PERCENT` (25) of the image. With 0, every backup is an image.
+
+Such a file has pieces one after another, each in an *EnvBuf*[~][envbuf] of its own, so that nobody needs all of it in memory. About
+every 64 KB of rows, start another. Each is a map with `edits` alone, *as events have them*[~][basin-rows], but for what was there before:
+
+- A row that is there has null before, and all of it after.
+- One that is gone has its key alone before, and null after.
+
+A row is in a file once, and the rows are in the order of their collections' ids and then their keys, across all pieces. So to lay a file over an image, write what it has over
+what is there, and change the indexes to match. To merge files, take each row that any of them has, once, and write what it is now.
+
+Merge, or a backup has ever more files. Call two of one size if they are between the same powers of four, and all below 16 KB of one. A new file takes in the last one for as long as that is
+of a smaller size, and the last three if they are of its own. So at most three are of each size, and a row is written again at most once for each.
+
+However few files it adds, count every row before a backup, and make none unless they are *those that the events state*[~][basin-rows].
+Otherwise what has gone wrong in a server would be in every later one.
 
 ## BulkOrders of the Basin
 

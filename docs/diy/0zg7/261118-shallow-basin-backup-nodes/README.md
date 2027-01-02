@@ -85,23 +85,25 @@ waits until that would cost enough: `BASINSYNC_BACKUP_MIN_BYTES` (64 MiB) of
 `BASINSYNC_BACKUP_MIN_GETS` (64) GETs, counting one per *BulkOrder*[~][bulk-order]
 the server knows covers events past `M` and one per later event. Zero for both
 backs up on any activity. An opted-in final backup at shutdown ignores both.
+It is a whole image, or *only what changed since the last*[~][basin-backup] as long as that is at most
+`BASINSYNC_BACKUP_CHANGES_PERCENT` (25) of the image.
 
 `kernel_commits`
 indexes each *Viewpoint*[~][viewpoint] by its committing *Milestone*[~][milestone],
 covered prefix, and hexadecimal root digest. Keep root messages only in a bounded
 memory cache; recover misses from `commitkernel` on the *Timeline*[~][timeline]
 or the published *Epilogue marker*[~][commit-marker].
-Images remain in *Heap*[~][heap] *nodes*[~][node].
+The files of backups remain in *Heap*[~][heap] *nodes*[~][node].
 
 The backup worker holds the version at published *Milestone*[~][milestone] `M`,
-replicates covered *Flow*[~][flow] *markers*[~][commit-marker] as before, and writes its rows to an image outside the
+replicates covered *Flow*[~][flow] *markers*[~][commit-marker] as before, and writes its rows, or those that changed, to a file outside the
 request handler. Generate a height-zero *node*[~][node] id, from a random token that is
 then discarded, and a UUIDv4
-*revision*[~][revision], then reserve it through the handler's internal queue.
+*revision*[~][revision], then reserve it through the handler's internal queue, with the files that it shares with the backup before.
 Persist descriptors and `_a_` staging *retainers*[~][retainer] in
 *KernelSpace*[~][kernelspace]; never persist *access tokens*[~][access-token].
 
-Await the reservation's publication before uploading the image to the
+Await the reservation's publication before uploading the file to the
 *Heap's young generation*[~][young-generation], using the *KernelSpace keys*[~][object-keys]
 and single *conditional PUTs*[~][conditional-write]. HEAD the uploaded revision: a
 young object must have the reserved length and checksum, but any object in the
@@ -114,7 +116,7 @@ Journal the rows and the command through the *Basin Timeline*[~][basin-timeline]
 
 Publish the acknowledged root in the *Epilogue*[~][epilogue]; repair interrupted
 publication using `kernel_commits` to locate the published command on restart. The *backup root*[~][basin-backup]
-identifies the image and prefix `M`. Stream it into a file and replay from `M + 1`,
+identifies the files and prefix `M`. Stream them to disk, lay what changed over the image, and replay from `M + 1`,
 including its own reservations and `commitkernel`. Backup bookkeeping never
 advances `activity`, so it alone never triggers another backup.
 
@@ -153,7 +155,7 @@ already-started work; `BASINSYNC_BACKUP_ON_SHUTDOWN=true` opts into an additiona
 final backup and promotion pass. Keep the internal handler available until those
 producers' updates are published.
 
-Test image checksums, replay, bounded marking,
+Test the checksums of files, that those of a backup have what a new image would, replay, bounded marking,
 failed and ambiguous COPYs, failed DELETEs and sign confirmation, interrupted
 publication, prefix eviction, concurrent writers, restart, and foreground
 progress during blocked uploads or COPYs. Run the *development checks*[~][development].

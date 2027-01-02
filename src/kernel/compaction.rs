@@ -444,19 +444,7 @@ mod mbt;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn graph(milestone: u64) -> Graph {
-        let digest = "ab".repeat(48);
-        let image = Node::new(engine::PAGE_SIZE as u64, digest.clone());
-        Graph {
-            engine: engine::Kind::chosen().unwrap().format().into(),
-            milestone: milestone.to_string(),
-            coordinate: "4096".into(),
-            crc32c: "00000000".into(),
-            parent: digest,
-            image,
-        }
-    }
+    use crate::kernel::tests::{after, graph};
 
     /// Whatever steps are asked for in whatever order, only those of a round that may begin,
     /// and has, are taken, and they keep what its backup and later ones need.
@@ -464,16 +452,18 @@ mod tests {
     fn steps_keep_what_a_later_start_needs() -> Result<()> {
         let rows = crate::testing::Table::new()?;
         let at = crate::cleanup::now()?;
-        let mut graphs = vec![];
+        let mut graphs: Vec<Graph> = vec![];
         for (n, covered) in [3, 6, 9, 12].into_iter().enumerate() {
-            let graph = graph(covered);
+            // The last two go on from the image of the second.
+            let graph = match n {
+                0 | 1 => graph(&[covered]),
+                n => after(&graphs[n - 1], covered),
+            };
             let viewpoint = next(&rows)?;
             rows.decide(|draft| reserve(draft, &graph, &viewpoint, &at))?;
-            let nodes = graph.nodes();
-            let etags = nodes.map(|node| (node.id.clone(), "e".into())).collect();
             let command = Commit::new(viewpoint.decimal(), graph.clone())?;
             let upstream = (covered + 1).into();
-            rows.decide(|draft| commit(draft, &command, &etags, &upstream, &at))?;
+            rows.decide(|draft| commit(draft, &command, "e", &upstream, &at))?;
             assert_eq!(viewpoint.decimal(), (n + 1).to_string());
             graphs.push(graph);
         }
@@ -553,6 +543,14 @@ mod tests {
         assert!(take(begin(4, 12)).is_err(), "another has begun");
         assert_eq!(progress(&rows)?.finished, 6u8.into());
         take(finish())?;
-        take(begin(4, 12))
+        take(begin(4, 12))?;
+        take(release(3))?;
+        take(forget())?;
+        assert_eq!(
+            kept()?,
+            (1, 3),
+            "the last has an image and what changed twice"
+        );
+        Ok(())
     }
 }

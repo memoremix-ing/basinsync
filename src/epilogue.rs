@@ -319,16 +319,16 @@ impl Checkpoint {
         ensure!(
             graph.milestone == self.milestone.to_string()
                 && graph.coordinate == self.coordinate.to_string()
-                && graph.engine == self.engine
+                && graph.image.engine == self.engine
                 && graph.crc32c == crate::checksum::format(self.crc32c)
                 && graph.parent == self.digest,
             "backup graph prefix mismatch"
         );
-        let image = crate::kernel::restore(bucket, &graph).await?;
-        let (head, crc32c) = (self.digest.clone(), self.crc32c);
-        let at = (self.milestone.clone(), self.coordinate.clone());
-        let load = move || crate::timeline::State::load(image, at, crc32c, head);
-        tokio::task::spawn_blocking(load).await?
+        let (image, later) = crate::kernel::restore(bucket, &graph).await?;
+        let load = move || crate::timeline::State::load(image, &later, &graph);
+        let mut state = tokio::task::spawn_blocking(load).await??;
+        state.backup = Some(self.viewpoint.clone());
+        Ok(state)
     }
 }
 

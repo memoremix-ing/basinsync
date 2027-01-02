@@ -110,7 +110,7 @@ Only servers may read `ingestrows`, since it has what verifies keys: no feed or 
 ## What a backup has
 
 An *image* is the file of one store: pages, indexes, and free space, readable only by its engine. A
-*backup*[~][basin-backup] is the whole recovery point: a root message in the Basin's Epilogue, which names one image, of every row at one Milestone.
+*backup*[~][basin-backup] is the whole recovery point: a root message in the Basin's Epilogue, which names one image, and what changed since it, for every row at one Milestone.
 
 Only an image lets a server answer as soon however large the Basin is. Loading every row took 1.0 s, and 8.9 s with 8 times the rows, where the first lookup
 in redb's file took 0.2 s with either.
@@ -144,25 +144,27 @@ until they are in it. Applying them first instead took as long as fetching every
 
 ```cddl
 basin-root = {
-  milestone: decimal, coordinate: decimal, crc32c: hex-crc32c, parent: hex384, state: { * tstr => hex384 },
+  milestone: decimal, coordinate: decimal, crc32c: hex-crc32c, parent: hex384, state: { * tstr => { milestone: decimal, sha384: hex384 } },
   image: { engine: tstr, milestone: decimal, node: node },  ; the whole file, as it was at an earlier Milestone
   changes: [* { milestone: decimal, node: node }],          ; each from where the last ends, until this one
 }
 node = { id: tstr, revision: tstr, length: uint, sha384: hex384 }
 ```
 
-- **`changes`** are `ingestrows` without an event: `schema` and `edits`, compressed. At most three of each size are there before they are merged, so ten in the
+- **`changes`** have `edits` as `ingestrows` does, but say only what each row is now. After a change of a schema, the next backup is an image. At most three of each size are there before they are merged, so ten in the
   runs above. The root has an edge to each and to the image, so the Heap keeps them as long as some backup needs them.
-- **The image** is in groups of 64 KB, each compressed and with a digest, and a list of where each is, so that a reader can fetch any part and check it.
+- **Later, the image** is in groups of 64 KB, each compressed and with a digest, and a list of where each is, so that a reader can fetch any part and check it.
+  Until then it is the file itself, and nothing is compressed.
 - **When to make a new image** is a trade: at a half of the image instead of a quarter, fewer are uploaded, and recovery has more to lay over it.
 - **`engine`** names the engine and its file format, such as `redb/3`. redb calls its file format stable, and means to offer a way to upgrade it, but only redb reads
   it. So to change engines, a server that has both opens the old image, writes every row into the new store, and publishes an image of that.
   Rows stay the form that doesn't depend on an engine: events are rows, and an export is `edits` after zero.
 - **`state`** can't be checked before every row is there, so do it once all of the image is. Until then the digests of its parts stand for it.
+  A server counts every row before it makes a backup, too, however little that adds.
 
 Every engine has pages of 16 KB. For redb that needs a change in it: its builder can set the size, but only its own tests may call that. A
 *fork*[~][redb-fork] makes it public, to ask for the same upstream, and to use until then. The runs above had that one change too. With 4 KB, images and
-changes were as large, and recovery as fast or up to 40% slower. To make an image, redb also has to commit once in its `quick_repair` mode, or whoever opens it reads all of it. Until step 5, backups stay the images of today.
+changes were as large, and recovery as fast or up to 40% slower. To make an image, redb also has to commit once in its `quick_repair` mode, or whoever opens it reads all of it. 
 
 ## A server that only checks keys
 
@@ -259,7 +261,7 @@ Each is a PR, with every check of the *development notes*[~][development].
 | 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
 | 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
 | 4, done | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
-| 5, begun | One store over *Turso*[~][turso], and *redb*[~][redb] and *SQLite*[~][sqlite] beside it, which are done. Then backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
+| 5, begun | One store over *Turso*[~][turso], with *redb*[~][redb] and *SQLite*[~][sqlite] beside it, and backups as an image and what changed since, which are done. Then the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 Of the fourth, these rules are done:
 
