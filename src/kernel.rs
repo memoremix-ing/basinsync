@@ -112,9 +112,9 @@ pub struct Graph {
     pub image: Node,
 }
 impl Graph {
-    pub fn new(prefix: &timeline::Prefix, image: Node) -> Result<Self> {
+    pub fn new(prefix: &timeline::Prefix, engine: engine::Kind, image: Node) -> Result<Self> {
         let result = Self {
-            engine: engine::FORMAT.into(),
+            engine: engine.format().into(),
             milestone: prefix.milestone().to_string(),
             coordinate: prefix.coordinate().to_string(),
             crc32c: crate::checksum::format(prefix.crc32c()),
@@ -125,7 +125,11 @@ impl Graph {
         Ok(result)
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.engine == engine::FORMAT, "unsupported backup engine");
+        // Whoever replays this needs no such engine. Only whoever opens the image does.
+        ensure!(
+            engine::Kind::is_format(&self.engine),
+            "invalid image engine"
+        );
         for text in [&self.milestone, &self.coordinate] {
             let n: BigUint = text.parse()?;
             ensure!(n.to_string() == *text, "noncanonical backup prefix");
@@ -413,12 +417,13 @@ impl std::error::Error for CorruptImage {}
 
 /// The image whose bytes the root names, from whichever generation holds it.
 /// The server reclaims objects by this state, so other bytes are never used.
-pub async fn restore(bucket: &Bucket, node: &Node) -> Result<engine::Image> {
+pub async fn restore(bucket: &Bucket, graph: &Graph) -> Result<engine::Image> {
+    let (kind, node) = (engine::Kind::of(&graph.engine)?, &graph.image);
     let mut corrupt = false;
     // Old first, then young, then old again: promotion DELETEs the young object
     // only after its COPY lands, so a reader that missed both can find the old.
     for generation in [Old, Young, Old] {
-        let image = engine::Image::new()?;
+        let image = engine::Image::new(kind)?;
         let key = node.key(generation)?;
         match crate::object_read::download(bucket, &key, &image.path()).await? {
             (200, digest) if digest == node.sha384 => return Ok(image),
@@ -472,7 +477,7 @@ mod tests {
     fn graph() -> Graph {
         let digest = "ab".repeat(48);
         Graph {
-            engine: engine::FORMAT.into(),
+            engine: engine::Kind::chosen().unwrap().format().into(),
             milestone: "3".into(),
             coordinate: "4096".into(),
             crc32c: "00000000".into(),
@@ -593,9 +598,12 @@ mod tests {
         builder.take_buffer()
     }
 
+    /// The writer may have had another engine too, as only whoever opens the image needs that.
     #[test]
     fn commitkernel_keeps_another_writers_layout() -> Result<()> {
-        let graph = graph();
+        let mut graph = graph();
+        graph.engine = "another/9".into();
+        assert!(engine::Kind::of(&graph.engine).is_err());
         let blob = foreign(&graph);
         assert_ne!(
             blob,

@@ -250,7 +250,10 @@ impl Checkpoint {
             sha384: field("sha384")?,
             engine: field("engine")?,
         };
-        ensure!(result.engine == engine::FORMAT, "unsupported backup engine");
+        ensure!(
+            engine::Kind::is_format(&result.engine),
+            "invalid image engine"
+        );
         for digest in [&result.digest, &result.sha384] {
             ensure!(
                 digest.len() == 96
@@ -316,11 +319,12 @@ impl Checkpoint {
         ensure!(
             graph.milestone == self.milestone.to_string()
                 && graph.coordinate == self.coordinate.to_string()
+                && graph.engine == self.engine
                 && graph.crc32c == crate::checksum::format(self.crc32c)
                 && graph.parent == self.digest,
             "backup graph prefix mismatch"
         );
-        let image = crate::kernel::restore(bucket, &graph.image).await?;
+        let image = crate::kernel::restore(bucket, &graph).await?;
         let (head, crc32c) = (self.digest.clone(), self.crc32c);
         let at = (self.milestone.clone(), self.coordinate.clone());
         let load = move || crate::timeline::State::load(image, at, crc32c, head);
@@ -573,7 +577,7 @@ mod tests {
             milestone: 42u8.into(),
             digest: "a".repeat(96),
             sha384: "b".repeat(96),
-            engine: engine::FORMAT.into(),
+            engine: engine::Kind::chosen()?.format().into(),
         };
         let headers: HashMap<_, _> = cp
             .headers()?

@@ -3,7 +3,8 @@
 //! An engine's key begins with the collection's id, and then 0 for a row or the id of an index for one of its
 //! entries. After those come the row's key, or the index's fields and then what they lack of it, as a tuple.
 use crate::{
-    engine::{self, Edits, Image, Layers, Version},
+    database::Database,
+    engine::{Edits, Image, Kind, Layers, Version},
     rows::{Changes, Collection, Field, Index, Key, Row, Schemas, Summary, Tuple, Value},
     store::{Read, Record, Scan, Unread, texts, whole},
 };
@@ -564,7 +565,7 @@ pub(crate) fn summarize(rows: &Rows) -> Result<Summary> {
 /// What an image has, whichever engine wrote it: the last Milestone, and every row by its fields' names.
 pub fn show(image: Image) -> Result<serde_json::Value> {
     use serde_json::json;
-    let database = crate::database::Database::over(engine::open(image)?)?;
+    let database = Database::over(image.open()?)?;
     let rows = Rows::of(database.layers().clone());
     summarize(&rows)?;
     let mut tables = serde_json::Map::new();
@@ -600,7 +601,10 @@ pub fn show(image: Image) -> Result<serde_json::Value> {
 const WRITTEN: (usize, usize) = (1 << 14, 1 << 22);
 /// Write every row to a file of its own, and count them anew.
 pub(crate) fn copy(rows: &Rows) -> Result<(Image, Summary)> {
-    let mut engine = engine::create()?;
+    copy_to(Kind::chosen()?, rows)
+}
+fn copy_to(kind: Kind, rows: &Rows) -> Result<(Image, Summary)> {
+    let mut engine = kind.create()?;
     let (mut edits, mut bytes, mut written) = (Edits::new(), 0, Ok(()));
     let summary = count(rows, |key, value| {
         bytes += key.len() + value.len();
@@ -615,6 +619,18 @@ pub(crate) fn copy(rows: &Rows) -> Result<(Image, Summary)> {
     let summary = summary.context(crate::timeline::Damaged)?;
     engine.apply(&edits)?;
     Ok((engine.close()?, summary))
+}
+/// What an image has, in the engine that this process uses, whichever wrote it.
+pub(crate) fn load(image: Image) -> Result<Database> {
+    Database::over(moved(image, Kind::chosen()?)?.open()?)
+}
+/// An image with the same rows that is of this engine.
+fn moved(image: Image, kind: Kind) -> Result<Image> {
+    if image.kind() == kind {
+        return Ok(image);
+    }
+    let database = Database::over(image.open()?)?;
+    Ok(copy_to(kind, &Rows::of(database.layers().clone()))?.0)
 }
 /// Check that `changes` have the schemas of the groups that are new, and no others.
 pub(crate) fn validate(rows: &Rows, changes: &Changes, auth: bool) -> Result<()> {
@@ -707,6 +723,26 @@ mod tests {
             draft.put(flow()?)?;
             draft.put(edge("b", "a")?)
         })
+    }
+    /// A server with another engine goes on from a backup with just what it has.
+    #[test]
+    fn rows_move_between_engines() -> Result<()> {
+        let table = Table::new()?;
+        table.decide(|draft: &mut Draft<Rows>| {
+            draft.put(Record::new("userspace_edges", texts(["b", "a"]))?)
+        })?;
+        for from in Kind::ALL {
+            for to in Kind::ALL {
+                let (image, summary) = copy_to(*from, &table.rows())?;
+                let image = moved(image, *to)?;
+                assert_eq!(image.kind(), *to);
+                let database = Database::over(image.open()?)?;
+                let rows = Rows::of(database.layers().clone());
+                assert_eq!(summarize(&rows)?, summary);
+                assert_eq!(all(&rows, "userspace_edges")?.len(), 1);
+            }
+        }
+        Ok(())
     }
     /// An index that lacks an entry, or has one too many, is found before anyone relies on it.
     #[test]

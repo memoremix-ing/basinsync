@@ -448,7 +448,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn store(bytes: &[u8]) -> Result<Arc<Store>> {
-        let image = Image::new()?;
+        let image = Image::new(crate::engine::Kind::Turso)?;
         fs::write(image.path(), bytes)?;
         Store::over(image)
     }
@@ -592,7 +592,7 @@ mod tests {
     #[test]
     fn the_engine_syncs_no_file() -> Result<()> {
         use crate::engine::{Edits, Engine};
-        let store = Store::over(Image::new()?)?;
+        let store = Store::over(Image::new(crate::engine::Kind::Turso)?)?;
         let io = store.io_by(Arc::new(Unsyncable(PlatformIO::new()?)));
         let mut engine = super::super::Turso::over(store, io)?;
         engine.begin()?;

@@ -17,7 +17,8 @@ pub(crate) const ENDPOINT: &str = "endpoint-";
 /// A file to lock, in the folder and in each directory.
 const LOCK: &str = "lock";
 
-fn root() -> Result<PathBuf> {
+/// The folder, which is there now.
+pub fn root() -> Result<PathBuf> {
     let root = std::env::var_os("BASINSYNC_SCRATCH_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".local/scratch"));

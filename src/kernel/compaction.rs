@@ -449,7 +449,7 @@ mod tests {
         let digest = "ab".repeat(48);
         let image = Node::new(engine::PAGE_SIZE as u64, digest.clone());
         Graph {
-            engine: engine::FORMAT.into(),
+            engine: engine::Kind::chosen().unwrap().format().into(),
             milestone: milestone.to_string(),
             coordinate: "4096".into(),
             crc32c: "00000000".into(),

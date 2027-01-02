@@ -3,7 +3,7 @@
 //! What is prepared may still be lost, and putting a few events into an engine at once takes less than each by
 //! itself. So the edits of the latest wait in memory, and whoever reads finds them over what the engine has.
 //! Nothing that fails before then is to be undone in a file.
-use crate::engine::{self, Edits, Engine, Layers};
+use crate::engine::{Edits, Engine, Kind, Layers};
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 
@@ -32,6 +32,10 @@ impl Database {
     /// What it has now, whatever comes next.
     pub fn layers(&self) -> &Layers {
         &self.layers
+    }
+    /// Whether its engine can go on. If not, nothing more gets into its file.
+    pub fn usable(&self) -> bool {
+        self.engine.as_ref().is_none_or(|engine| engine.usable())
     }
     /// How many events' edits wait.
     pub fn waiting(&self) -> usize {
@@ -65,9 +69,9 @@ impl Database {
         }
         let engine = match &mut self.engine {
             Some(engine) => engine,
-            none => none.insert(engine::create()?),
+            none => none.insert(Kind::chosen()?.create()?),
         };
-        // If this fails they wait still, and making them again does no harm.
+        // If this fails they wait still, and making them again does no harm, if that is possible.
         engine.apply(&net)?;
         let done = published.len();
         self.layers = self.layers.rebased(engine.version()?, done);
@@ -117,7 +121,7 @@ mod tests {
             steps in vec((vec((0..9u8, prop::option::of(any::<u8>())), 0..9), 0..3usize, 0..4usize, any::<bool>()), 1..24),
         ) {
             let faulty = Arc::new(AtomicBool::new(false));
-            let mut database = Database::over(Box::new(Faulty(engine::create().unwrap(), faulty.clone()))).unwrap();
+            let mut database = Database::over(Box::new(Faulty(Kind::chosen().unwrap().create().unwrap(), faulty.clone()))).unwrap();
             // What it has after each event, with the number of those that are published.
             let mut after = vec![BTreeMap::new()];
             let (mut published, mut held) = (0, vec![]);

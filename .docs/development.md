@@ -79,7 +79,8 @@ No rule knows how rows are stored, as the *storage plan*[~][storage-plan] has it
 `src/promotion.rs` and `src/kernel/promotion.rs` what is marked and promoted, `src/reservation.rs` what may be reserved, `src/commits.rs` what a commit changes, `src/flow_orders/index.rs` which BulkOrders a Flow has, `src/auth.rs` what *keys*[~][api-key] and *grants*[~][grant] there are, `src/rounds.rs` and `src/branching.rs` which rounds and branches there may be, and `src/kernel.rs` and its modules all that the Basin keeps of itself.
 
 Below them, `src/collections.rs` has every collection, and turns rows into *entries*[~][turso-state] and back. `src/database.rs` has the changes that wait in memory until they are
-published, over an engine: `src/engine.rs` says what one has to do, and `src/engine/turso.rs` does it. `src/testing.rs` has what tests need to try rules without events, and the tests of several rules together.
+published, over an engine: `src/engine.rs` says what one has to do, and `src/engine/turso.rs`, `redb.rs`, and `sqlite.rs` do it. Each is a Cargo feature, all of them on by default,
+and `BASINSYNC_ENGINE` picks `turso`, `redb`, or `sqlite` for a server, a test, or a suite, or else the first that was built in. `src/testing.rs` has what tests need to try rules without events, and the tests of several rules together.
 `recovery-fixture --rows image` prints every row of a backup's image.
 
 Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each

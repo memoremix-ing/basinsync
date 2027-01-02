@@ -236,7 +236,8 @@ pub(crate) async fn backup_graph(
     let writing = snapshot.clone();
     let image = tokio::task::spawn_blocking(move || writing.image()).await??;
     let (length, sha384) = crate::object_read::digest(&image.path()).await?;
-    let graph = kernel::Graph::new(&snapshot.prefix, kernel::Node::new(length, sha384))?;
+    let node = kernel::Node::new(length, sha384);
+    let graph = kernel::Graph::new(&snapshot.prefix, image.kind(), node)?;
     let viewpoint = internal(queue, kernel::Operation::Reserve(graph.clone())).await?;
     let node = &graph.image;
     let mut headers = epilogue::conditional_headers();

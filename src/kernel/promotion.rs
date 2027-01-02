@@ -438,7 +438,7 @@ mod tests {
         }])?;
         let snapshot = first.snapshot();
         let node = Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
-        let graph = Graph::new(&snapshot.prefix, node)?;
+        let graph = Graph::new(&snapshot.prefix, engine::Kind::chosen()?, node)?;
         let (reserved, vp) = stager.prepare_kernel(Operation::Reserve(graph.clone()))?;
         let command = Commit::new(vp.decimal(), graph)?;
         let etags = command

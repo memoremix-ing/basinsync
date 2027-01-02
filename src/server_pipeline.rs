@@ -1216,6 +1216,10 @@ impl Preparation {
                         self.write(batch, permit).await?;
                     }
                 }
+                // Else every event from here on would be refused.
+                if let Some(stager) = &self.stager {
+                    stager.usable()?;
+                }
                 Ok::<_, anyhow::Error>(())
             }
             .instrument(span)

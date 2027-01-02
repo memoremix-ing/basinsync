@@ -831,6 +831,21 @@
     "cargo": ["test", "--locked", "--lib", "engine::turso::cow::tests::versions_stay_as_they_were"]
   },
   {
+    "name": "files: redb doesn't say that it can't go on",
+    "edits": [["src/engine/redb.rs", "        self.failed |= done.is_err();\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "engine::redb::tests::a_write_that_failed"]
+  },
+  {
+    "name": "files: a server that can't write goes on",
+    "edits": [["src/server_pipeline.rs", "                    stager.usable()?;\n", "                    let _ = stager.usable();\n"]],
+    "scenarios": ["kernel-backup-integration", "a server that can't write"]
+  },
+  {
+    "name": "backups: whoever replays one needs its engine",
+    "edits": [["src/kernel.rs", "            engine::Kind::is_format(&self.engine),", "            engine::Kind::of(&self.engine).is_ok(),"]],
+    "cargo": ["test", "--locked", "--lib", "kernel::tests::commitkernel_keeps"]
+  },
+  {
     "name": "files: what is published waits however much it is",
     "edits": [["src/database.rs", "        if edits < EDITS && published.len() < EVENTS {\n", "        if edits < EDITS || published.len() < EVENTS {\n"]],
     "cargo": ["test", "--locked", "--lib", "database::tests::what_fails_leaves_nothing"]
@@ -864,6 +879,26 @@
     "name": "files: another page begins with the last entry of the one before",
     "edits": [["src/engine.rs", "Some((key, _)) => start = [key, &[0][..]].concat(),", "Some((key, _)) => start.clone_from(key),"]],
     "cargo": ["test", "--locked", "--lib", "engine::tests::what_waits_reads_as_made"]
+  },
+  {
+    "name": "files: rows stay in the engine that wrote their image",
+    "edits": [["src/collections.rs", "    if image.kind() == kind {\n", "    if image.kind() == kind || true {\n"]],
+    "cargo": ["test", "--locked", "--lib", "collections::tests::rows_move_between_engines"]
+  },
+  {
+    "name": "files: an image is taken for one of the server's own engine",
+    "edits": [["src/kernel.rs", "(engine::Kind::of(&graph.engine)?, &graph.image)", "(engine::Kind::chosen()?, &graph.image)"]],
+    "scenarios": ["kernel-backup-integration", "a server with any engine"]
+  },
+  {
+    "name": "files: a version in SQLite changes with the next",
+    "edits": [["src/engine/sqlite.rs", "    conn.execute_batch(\"BEGIN\")?;\n", ""]],
+    "cargo": ["test", "--locked", "--lib", "engine::tests::engines_keep_entries_in_order"]
+  },
+  {
+    "name": "files: the latest version keeps the log of SQLite",
+    "edits": [["src/engine/sqlite.rs", "        if all == done\n", "        if false && all == done\n"]],
+    "cargo": ["test", "--locked", "--lib", "engine::tests::files_stay_small"]
   },
   {
     "name": "files: the engine syncs its logs",

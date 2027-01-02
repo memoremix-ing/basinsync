@@ -1079,6 +1079,7 @@ async fn main() -> Result<()> {
             && (1..=32).contains(&cleanup.concurrency),
         "invalid cleanup limits"
     );
+    basinsync::engine::Kind::chosen()?;
     let settings = Settings {
         archive: basinsync::analogue::Config {
             target_bytes: env::var("BASINSYNC_BULK_TARGET_BYTES")

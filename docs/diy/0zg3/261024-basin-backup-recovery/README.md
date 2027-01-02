@@ -25,6 +25,7 @@ prerequisites:
 [sha384]: <../../../glossary/sha384.md>
 [timeline]: <../../../glossary/timeline.md>
 [timeline-eviction]: <../../../glossary/timeline-eviction.md>
+[turso-state]: <../../../turso-state.md>
 [viewpoint]: <../../../glossary/viewpoint.md>
 [virtual-file-system]: <../../../glossary/virtual-file-system.md>
 
@@ -83,6 +84,8 @@ server may lose; none reads what an earlier one left. Servers may share it, each
 keeping its files in private subdirectories, locked while in use. A server that
 starts deletes the subdirectories that nobody has locked, such as those of a killed
 one.
+`BASINSYNC_ENGINE` names the *engine*[~][turso-state] that has the server's rows: `turso`, the default,
+`redb`, or `sqlite`. Any of them goes on from a backup of another.
 `BASINSYNC_BACKUP_INTERVAL_MS` defaults to 1000, and the first periodic backup
 waits one interval; zero disables background backups for comparisons. Export with bounded buffers
 and stream uploads. *Epilogue compaction*[~][epilogue-compaction],

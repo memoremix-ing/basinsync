@@ -9,6 +9,13 @@ version = "0.0.1"
 edition = "2024"
 rust-version = "1.92"
 
+[features]
+# The engines that can have a server's rows, at least one. `BASINSYNC_ENGINE` names one of those built in.
+default = ["turso", "redb", "sqlite"]
+turso = ["dep:turso_core"]
+redb = ["dep:redb"]
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 basinsync-rsocket = { path = "rsocket" }
 anyhow = "1"
@@ -20,7 +27,10 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
 tempfile = "3"
-turso_core = { path = "vendor/turso/core", default-features = false, features = ["fs", "conn_raw_api", "uuid"] }
+turso_core = { path = "vendor/turso/core", default-features = false, features = ["fs", "conn_raw_api", "uuid"], optional = true }
+# With only `Builder::set_page_size` made public.
+redb = { git = "https://github.com/jcmoore/redb", rev = "4e6e2d2173371ec13b342b5ea5997e291939b680", optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 base64 = "0.22"
 flexbuffers = "25.12.19"
 serde_bytes = "0.11"

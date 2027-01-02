@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
             std::io::stdout().write_all(&builder.finish()?.body.read()?)?;
         }
         Some("--rows") => {
-            let image = engine::Image::new()?;
+            let image = engine::Image::new(engine::Kind::chosen()?)?;
             std::fs::copy(args.get(2).context("missing image")?, image.path())?;
             println!("{}", basinsync::collections::show(image)?);
         }
@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
                 .collect();
             println!(
                 "{}",
-                serde_json::json!({"engine":engine::FORMAT,"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"state":state.summary.state(),"flows":flows,"stats":state.recovery_stats})
+                serde_json::json!({"engine":engine::Kind::chosen()?.format(),"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"state":state.summary.state(),"flows":flows,"stats":state.recovery_stats})
             );
         }
         _ => anyhow::bail!("expected --generate, --pack, --decode, --rows, or --recover"),

@@ -274,7 +274,7 @@ mod tests {
     /// A backup of this, with what it needs to be accepted.
     fn graph(snapshot: &Snapshot) -> Result<Graph> {
         let node = Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
-        Graph::new(&snapshot.prefix, node)
+        Graph::new(&snapshot.prefix, crate::engine::Kind::chosen()?, node)
     }
     fn commit(viewpoint: String, graph: Graph) -> Result<Operation> {
         let etags = graph.nodes();

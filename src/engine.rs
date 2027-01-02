@@ -2,20 +2,24 @@
 //!
 //! An engine knows nothing of rows, and its file has only what is published. What is prepared waits above
 //! it, in `Layers`.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, btree_map},
     ops::{Bound, Range},
-    path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
+#[cfg(not(any(feature = "turso", feature = "redb", feature = "sqlite")))]
+compile_error!("a server needs an engine");
+#[cfg(feature = "redb")]
+mod redb;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "turso")]
 mod turso;
 
-/// What a file of this build's engine is, for whoever finds one in a backup.
-pub const FORMAT: &str = turso::FORMAT;
 pub const PAGE_SIZE: usize = 16384;
 /// How much of a file each that reads or writes it may have in memory.
 const CACHE_KB: usize = 2048;
@@ -37,39 +41,137 @@ pub trait Version: Send + Sync {
 pub trait Engine: Send + Sync {
     /// What it has now.
     fn version(&self) -> Result<Arc<dyn Version>>;
-    /// Make all of these edits. If it fails it may have made some, and can make all of them again.
+    /// Make all of these edits. If it fails it may have made some, and if it is `usable` still, it can make all of
+    /// them again.
     fn apply(&mut self, edits: &Edits) -> Result<()>;
+    /// Whether it may still make edits, now that some failed. Its versions stay readable.
+    fn usable(&self) -> bool {
+        true
+    }
     /// Its file, once nobody reads a version of it.
     fn close(self: Box<Self>) -> Result<Image>;
 }
-/// An engine with no entries yet.
-pub fn create() -> Result<Box<dyn Engine>> {
-    Ok(Box::new(turso::Turso::create(Image::new()?)?))
+/// Which engine it is, of those that were built in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    #[cfg(feature = "turso")]
+    Turso,
+    #[cfg(feature = "redb")]
+    Redb,
+    #[cfg(feature = "sqlite")]
+    Sqlite,
 }
-/// An engine that goes on in a file that one had.
-pub fn open(image: Image) -> Result<Box<dyn Engine>> {
-    Ok(Box::new(turso::Turso::open(image)?))
+impl Kind {
+    /// The first is what a server uses unless it is told otherwise.
+    pub const ALL: &[Self] = &[
+        #[cfg(feature = "turso")]
+        Self::Turso,
+        #[cfg(feature = "redb")]
+        Self::Redb,
+        #[cfg(feature = "sqlite")]
+        Self::Sqlite,
+    ];
+    /// The one that `BASINSYNC_ENGINE` names, which has this process's rows.
+    pub fn chosen() -> Result<Self> {
+        static CHOSEN: OnceLock<Option<Kind>> = OnceLock::new();
+        let chosen = CHOSEN.get_or_init(|| {
+            let name = std::env::var("BASINSYNC_ENGINE").unwrap_or_default();
+            let mut all = Self::ALL.iter().copied();
+            all.find(|kind| name.is_empty() || kind.name() == name)
+        });
+        chosen.with_context(|| {
+            let all: Vec<_> = Self::ALL.iter().map(|kind| kind.name()).collect();
+            format!("BASINSYNC_ENGINE names none of {}", all.join(", "))
+        })
+    }
+    /// The one that can open files of this format.
+    pub fn of(format: &str) -> Result<Self> {
+        let found = Self::ALL.iter().find(|kind| kind.format() == format);
+        let found = found.with_context(|| format!("this build has no engine for {format}"))?;
+        Ok(*found)
+    }
+    /// Whether this can be one's name and its version, whether or not this process has it.
+    pub fn is_format(text: &str) -> bool {
+        let parts = text.split_once('/');
+        parts.is_some_and(|(name, version)| !name.is_empty() && !version.is_empty())
+    }
+    fn name(self) -> &'static str {
+        let format = self.format();
+        format.split_once('/').map_or(format, |(name, _)| name)
+    }
+    /// What its files are, for whoever finds one in a backup.
+    pub fn format(self) -> &'static str {
+        match self {
+            #[cfg(feature = "turso")]
+            Self::Turso => turso::FORMAT,
+            #[cfg(feature = "redb")]
+            Self::Redb => redb::FORMAT,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite => sqlite::FORMAT,
+        }
+    }
+    /// An engine with no entries yet.
+    pub fn create(self) -> Result<Box<dyn Engine>> {
+        let image = Image::new(self)?;
+        Ok(match self {
+            #[cfg(feature = "turso")]
+            Self::Turso => Box::new(turso::Turso::create(image)?),
+            #[cfg(feature = "redb")]
+            Self::Redb => Box::new(redb::Redb::create(image)?),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite => Box::new(sqlite::Sqlite::create(image)?),
+        })
+    }
 }
 
 /// An engine's file that no engine has open. It is deleted when this is dropped.
 pub struct Image {
+    kind: Kind,
     directory: crate::scratch::Directory,
 }
 impl Image {
     /// One with nothing in it yet.
-    pub fn new() -> Result<Self> {
+    pub fn new(kind: Kind) -> Result<Self> {
         let directory = crate::scratch::Directory::new(crate::scratch::DATABASE)?;
         std::fs::File::create(directory.path().join(Self::NAME))?;
-        Ok(Self { directory })
+        Ok(Self { kind, directory })
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    /// The engine that it is of, going on in it.
+    pub fn open(self) -> Result<Box<dyn Engine>> {
+        Ok(match self.kind {
+            #[cfg(feature = "turso")]
+            Kind::Turso => Box::new(turso::Turso::open(self)?),
+            #[cfg(feature = "redb")]
+            Kind::Redb => Box::new(redb::Redb::open(self)?),
+            #[cfg(feature = "sqlite")]
+            Kind::Sqlite => Box::new(sqlite::Sqlite::open(self)?),
+        })
     }
     const NAME: &str = "rows";
     pub fn path(&self) -> std::path::PathBuf {
         self.directory.path().join(Self::NAME)
     }
-    fn folder(&self) -> &Path {
+    #[cfg(any(feature = "turso", feature = "sqlite", test))]
+    fn folder(&self) -> &std::path::Path {
         self.directory.path()
     }
 }
+/// The statements of engines that take SQL.
+#[cfg(any(feature = "turso", feature = "sqlite"))]
+mod sql {
+    pub const SCHEMA: &str =
+        "CREATE TABLE entries (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL)";
+    pub const DELETE: &str = "DELETE FROM entries WHERE key = ?1";
+    pub const GET: &str = "SELECT value FROM entries WHERE key = ?1";
+    pub const FIRST: &str =
+        "SELECT key, value FROM entries WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT ?3";
+    pub const LAST: &str =
+        "SELECT key, value FROM entries WHERE key >= ?1 AND key < ?2 ORDER BY key DESC LIMIT ?3";
+}
+
 /// A version of an engine that has no file.
 struct Nothing;
 impl Version for Nothing {

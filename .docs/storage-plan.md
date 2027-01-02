@@ -17,9 +17,12 @@
 [iceberg]: <https://iceberg.apache.org/spec/#schema-evolution>
 [kernel-compaction]: <../docs/glossary/kernel-compaction.md>
 [neutral-events]: <neutral-events.md>
+[redb]: <https://docs.rs/redb>
 [redb-fork]: <https://github.com/jcmoore/redb/tree/public-page-size>
+[sqlite]: <https://www.sqlite.org/wal.html>
 [storage-spike]: <https://github.com/jcmoore/basinsync/tree/storage-spike>
 [tuple-layer]: <https://github.com/apple/foundationdb/blob/main/design/tuple.md>
+[turso]: <../docs/glossary/turso.md>
 [turso-state]: <../docs/turso-state.md>
 [vortex]: <https://docs.vortex.dev>
 
@@ -256,7 +259,7 @@ Each is a PR, with every check of the *development notes*[~][development].
 | 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
 | 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
 | 4, done | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
-| 5, begun | One store over Turso, which is done. Then redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
+| 5, begun | One store over *Turso*[~][turso], and *redb*[~][redb] and *SQLite*[~][sqlite] beside it, which are done. Then backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 Of the fourth, these rules are done:
 

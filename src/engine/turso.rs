@@ -1,5 +1,5 @@
 //! Turso, with one table of entries, in a file that goes through a VFS of ours.
-use super::{Edits, Engine, Entry, Image, PAGE_SIZE, Version};
+use super::{Edits, Engine, Entry, Image, PAGE_SIZE, Version, sql};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashMap,
@@ -15,7 +15,7 @@ use turso_core::{
 mod cow;
 
 pub const FORMAT: &str = "turso/0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88";
-const SCHEMA: &str = "CREATE TABLE entries (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL)";
+const PUT: &str = "INSERT INTO entries VALUES (?1, ?2)";
 
 pub struct Turso {
     conn: Arc<Connection>,
@@ -31,7 +31,7 @@ impl Turso {
     fn begin(&self) -> Result<()> {
         self.conn.pragma_update("page_size", PAGE_SIZE)?;
         self.conn.pragma_update("journal_mode", "'mvcc'")?;
-        self.conn.execute(SCHEMA)?;
+        self.conn.execute(sql::SCHEMA)?;
         self.checkpoint()
     }
     /// In a file that has some.
@@ -70,8 +70,8 @@ impl Turso {
         Ok(())
     }
     fn change(&self, edits: &Edits) -> Result<()> {
-        let mut delete = self.conn.prepare("DELETE FROM entries WHERE key = ?1")?;
-        let mut put = self.conn.prepare("INSERT INTO entries VALUES (?1, ?2)")?;
+        let mut delete = self.conn.prepare(sql::DELETE)?;
+        let mut put = self.conn.prepare(PUT)?;
         for (key, value) in edits {
             delete.bind_at(1.try_into()?, Value::from_blob(key.clone()))?;
             delete.run_ignore_rows()?;
@@ -169,21 +169,17 @@ fn blob(row: &turso_core::Row, n: usize) -> Result<Vec<u8>> {
 impl Version for Held {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut found = None;
-        let sql = "SELECT value FROM entries WHERE key = ?1";
-        self.select(sql, [Value::from_blob(key.into())], |row| {
+        self.select(sql::GET, [Value::from_blob(key.into())], |row| {
             found = Some(blob(row, 0)?);
             Ok(())
         })?;
         Ok(found)
     }
     fn first(&self, range: Range<&[u8]>, limit: usize) -> Result<Vec<Entry>> {
-        let sql =
-            "SELECT key, value FROM entries WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT ?3";
-        self.range(sql, range, limit)
+        self.range(sql::FIRST, range, limit)
     }
     fn last(&self, range: Range<&[u8]>, limit: usize) -> Result<Vec<Entry>> {
-        let sql = "SELECT key, value FROM entries WHERE key >= ?1 AND key < ?2 ORDER BY key DESC LIMIT ?3";
-        self.range(sql, range, limit)
+        self.range(sql::LAST, range, limit)
     }
 }
 
@@ -198,7 +194,7 @@ mod tests {
             let keys = (0..=255u8).map(|key| vec![key, 0]);
             keys.map(|key| (key, Some(vec![from; 999]))).collect()
         };
-        let mut engine = Turso::create(Image::new()?)?;
+        let mut engine = Turso::create(Image::new(crate::engine::Kind::Turso)?)?;
         engine.apply(&edits(1))?;
         let all = |version: &dyn Version| version.first(&[][..]..&[255, 255][..], usize::MAX);
         let before = engine.version()?;

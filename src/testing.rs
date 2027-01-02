@@ -3,7 +3,6 @@ use crate::{
     collections::{self, Rows},
     commits,
     database::Database,
-    engine,
     lexidecimal::Viewpoint,
     rows::{Changes, Value},
     store::{Draft, Read, Record, Scan},
@@ -34,7 +33,7 @@ impl Table {
     /// Those that are somewhere else, in a file of its own.
     pub(crate) fn of(rows: &Rows) -> Result<Self> {
         let (image, _) = collections::copy(rows)?;
-        let database = Database::over(engine::open(image)?)?;
+        let database = Database::over(image.open()?)?;
         Ok(Self(Mutex::new(database)))
     }
     fn make(&self, changes: &Changes) -> Result<()> {

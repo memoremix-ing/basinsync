@@ -19,7 +19,7 @@ use axum::{
 use base64::Engine;
 use basinsync::{
     deltaflow::{Append, encode},
-    envbuf,
+    envbuf, scratch,
 };
 use std::{
     collections::BTreeMap,
@@ -376,7 +376,18 @@ pub(crate) fn with_servers_held_at<F: Future<Output = Result<()>>>(
             commit(&fake.bucket(&servers[2].name), flow).await?;
         }
         test(servers).await
-    })
+    })?;
+    // Those killed leave notes, which every server that starts here would read.
+    let (folder, endpoint) = (scratch::root()?, fake.endpoint());
+    drop(runtime);
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        let note = std::fs::read_to_string(path.join("endpoint.json")).unwrap_or_default();
+        if note.contains(&format!("{endpoint}/")) {
+            std::fs::remove_dir_all(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// A server that loses a race hands its own clients' requests, in order, to the

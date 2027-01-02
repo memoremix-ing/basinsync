@@ -6,6 +6,8 @@
 [leader]: <glossary/leader.md>
 [milestone]: <glossary/milestone.md>
 [publication]: <glossary/publication.md>
+[redb]: <https://docs.rs/redb>
+[sqlite]: <https://www.sqlite.org/wal.html>
 [timeline]: <glossary/timeline.md>
 [tuple-layer]: <https://github.com/apple/foundationdb/blob/main/design/tuple.md>
 [turso]: <glossary/turso.md>
@@ -60,7 +62,22 @@ locking what it uses, so that one that starts can delete what a killed one left.
 
 The index of *recent events*[~][deltaflow-protocol] is a store of its own, as it isn't of the *Basin's*[~][basin] rows.
 
-## Turso
+## Engines
+
+A server keeps its rows in one engine, which it can choose among those that it has. An image names the engine that wrote it, and only that
+can open it. So whoever starts from the image of another engine opens it with that one, writes every row into a file of its own,
+and goes on with those. Its next *backup*[~][basin-backup] is of the new engine. Refuse an image of an engine that the server lacks, but replay the
+event that publishes it, which takes no such engine.
+
+Each engine has pages of 16 KB, and keeps all entries together. What it takes besides:
+
+| `engine` | Setup | Old versions |
+| --- | --- | --- |
+| `turso/0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88` | As below | A copy-on-write *VFS*[~][virtual-file-system] keeps their pages |
+| `redb/3` | *redb*[~][redb], with a file that isn't synced. Close it in order before anyone copies the file, or whoever opens that has to read all of it | *redb*[~][redb] keeps their pages in the file, which grows while anyone reads one. After a write that failed it refuses every other, so have the server stop and recover |
+| `sqlite/3` | *SQLite*[~][sqlite] in WAL mode, with `synchronous = OFF` and a table `WITHOUT ROWID` | The log keeps what came since. It can only start over while nobody needs it, and somebody always has the latest version. So before a change, once the log is long, copy it into the file, and move the latest version onto a new connection, which needs the file alone |
+
+### Turso
 
 Use *Turso*[~][turso] at upstream *revision 032f5bb*[~][turso-source]
 (crate `turso_core`, release 0.9.0-pre.1), with default features off and `fs`,
@@ -73,5 +90,4 @@ CREATE TABLE entries (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL);
 
 Disable automatic checkpoints, and checkpoint after every change, or the engine keeps each version of a row in memory. Have the file go through a
 copy-on-write *VFS*[~][virtual-file-system]: a version that someone reads keeps the pages that it had, so what a change costs grows with what
-it changes, not with the store. An image's `engine` is
-`turso/0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88`. Refuse images of any other.
+it changes, not with the store.

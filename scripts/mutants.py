@@ -314,7 +314,8 @@ class Builds:
         code, errors, text = self.cargo("test", "--workspace", "--lib", "--bins", "--test", "binary", "--test",
                                         "events", "--test", "websocket", "--no-run")
         if code == 0:
-            code, errors, text = self.cargo("build", "--bin", "basinsync")
+            # Client suites run both.
+            code, errors, text = self.cargo("build", "--bin", "basinsync", "--example", "recovery-fixture")
         return code, errors, text
 
 

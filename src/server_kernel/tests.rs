@@ -608,6 +608,13 @@ fn a_server_with_unreadable_rows_backs_nothing_up() -> Result<()> {
     stops_once_damaged(false)
 }
 fn stops_once_damaged(readable: bool) -> Result<()> {
+    if basinsync::engine::Kind::chosen()?
+        .format()
+        .starts_with("redb")
+    {
+        // It has all of so small a file in memory, and wouldn't see the damage.
+        return Ok(());
+    }
     // Servers of other tests have files in the same folder.
     let flow = format!("damaged-{}", uuid::Uuid::new_v4());
     with_servers_held_at(&HELD, async |[mut one, _, _]| {

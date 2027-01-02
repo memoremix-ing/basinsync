@@ -5,7 +5,7 @@ use crate::{
     collections::{self, Rows},
     commits::{self, Location},
     database::Database,
-    engine::{self, Image},
+    engine::Image,
     event,
     feeds::{Index, Recent, Touched},
     follower::{Author, Lost, Site, author},
@@ -78,7 +78,7 @@ impl State {
         crc32c: u32,
         head: String,
     ) -> Result<Self> {
-        let database = Database::over(engine::open(image)?)?;
+        let database = collections::load(image)?;
         let rows = Rows::of(database.layers().clone());
         ensure!(
             rows.changed(collections::BASIN)?.as_ref() == Some(&milestone),
@@ -263,7 +263,7 @@ impl Snapshot {
         Ok(image)
     }
 }
-/// A server's own rows aren't those that events made, or can't be read. Only recovering
+/// A server's own rows aren't those that events made, or can't be read or written. Only recovering
 /// makes them right.
 #[derive(Clone, Copy, Debug)]
 pub struct Damaged;
@@ -315,6 +315,13 @@ impl Stager {
     /// Note that all through this prefix is published, so that nothing takes it back.
     pub fn published(&mut self, prefix: &Prefix) {
         self.published = (prefix.milestone.clone(), prefix.coordinate.clone());
+    }
+    /// Fails as `Damaged` if a write to its files failed, after which no other can succeed.
+    pub fn usable(&self) -> Result<()> {
+        let state = &self.state;
+        let usable = state.database.usable() && state.recent.usable();
+        let usable = usable.then_some(()).ok_or(Damaged);
+        usable.context("a write to this server's files failed")
     }
     /// Do all of this, or if it fails nothing.
     fn transaction<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -1541,8 +1548,10 @@ mod group_tests {
         let mut stager = State::default().into_stager();
         let first = stager.prepare(vec![command("1")])?;
         let snapshot = first.snapshot();
-        let node = crate::kernel::Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
-        let graph = crate::kernel::Graph::new(&snapshot.prefix, node)?;
+        let node =
+            crate::kernel::Node::new(crate::engine::PAGE_SIZE as u64, event::digest(b"image"));
+        let graph =
+            crate::kernel::Graph::new(&snapshot.prefix, crate::engine::Kind::chosen()?, node)?;
         let (reserved, vp) =
             stager.prepare_kernel(crate::kernel::Operation::Reserve(graph.clone()))?;
         let command = crate::kernel::Commit::new(vp.decimal(), graph.clone())?;

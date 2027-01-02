@@ -406,6 +406,10 @@ impl Recent {
                 .collect(),
         )
     }
+    /// Whether all of its files can go on.
+    pub(crate) fn usable(&self) -> bool {
+        self.0.iter().all(|file| file.database.usable())
+    }
     /// Add one of the Basin's events.
     pub(crate) fn add(&mut self, entries: &[Entry]) {
         let Some(first) = entries.first() else {

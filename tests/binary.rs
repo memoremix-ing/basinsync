@@ -86,7 +86,9 @@ impl Server {
         let limits = Limits::default();
         let socket = websocket::connect(&url, &Setup::default(), limits, NoResponder).await?;
         let (sender, mut receiver) = socket.request_channel(Payload::new(request), 8)?;
-        let reply = timeout(PATIENCE, receiver.recv()).await?;
+        let reply = timeout(PATIENCE, receiver.recv())
+            .await
+            .context("no answer")?;
         #[derive(serde::Deserialize)]
         struct Reply {
             error: Option<serde_json::Value>,
@@ -122,7 +124,8 @@ impl Server {
                 sleep(Duration::from_millis(20)).await;
             }
         })
-        .await?
+        .await
+        .context("still running")?
     }
 }
 

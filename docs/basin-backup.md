@@ -100,7 +100,7 @@ x-amz-meta-engine: <that wrote the image, and its version>
 
 Retain the *CRC32C*[~][crc32c] as the recovered prefix's accumulator.
 Other digests are hexadecimal *SHA-384*[~][sha384]. Unwrap the raw *EnvBuf message*[~][envbuf], validate metadata and its checksum,
-then validate the root's `engine` and recovery prefix. An image is for that engine alone, so refuse one that this server can't open.
+then validate the root's `engine` and recovery prefix. An image is for that engine alone, so refuse one that this server can't open. If it has that engine but uses another, have it *go on with that*[~][turso-state].
 
 Before publishing a *Basin*[~][basin] *CommitMarker*[~][commit-marker], have each
 *Flow's*[~][flow] *BulkOrders*[~][bulk-order] *hold its events*[~][deltaflow-protocol] through its
