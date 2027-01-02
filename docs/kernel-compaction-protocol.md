@@ -103,7 +103,7 @@ delete the rows of those *nodes*[~][node].
 ## State
 
 ```sql
-CREATE TABLE kernel_compactions (     -- in kernel.turso
+CREATE TABLE kernel_compactions (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   requested TEXT NOT NULL,            -- decimal Milestones, or 0
   through TEXT NOT NULL,

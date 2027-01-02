@@ -32,6 +32,15 @@ pub trait Read {
         }
     }
 }
+/// Rows that are here could not be read, whatever was asked of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Unread;
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this server's rows could not be read")
+    }
+}
+impl std::error::Error for Unread {}
 /// How many rows to read at once where there may be many.
 const PAGE: usize = if cfg!(test) { 2 } else { 256 };
 
@@ -50,10 +59,10 @@ pub struct Record {
 impl Record {
     /// A row that has only its key yet.
     pub fn new(of: &str, key: Key) -> Result<Self> {
-        let (of, row) = (crate::turso::rows::collection(of)?, Row::new());
+        let (of, row) = (crate::collections::collection(of)?, Row::new());
         Ok(Self { of, key, row })
     }
-    fn value(&self, id: u32) -> Result<&Value> {
+    pub(crate) fn value(&self, id: u32) -> Result<&Value> {
         if let Some(at) = self.of.key.iter().position(|key| *key == id) {
             return self.key.get(at).context("a short key");
         }
@@ -112,7 +121,7 @@ impl Record {
         }
         Ok(())
     }
-    fn place(&self, by: &[u32]) -> Result<Vec<Value>> {
+    pub(crate) fn place(&self, by: &[u32]) -> Result<Vec<Value>> {
         by.iter().map(|id| self.value(*id).cloned()).collect()
     }
 }
@@ -137,14 +146,14 @@ fn orders(of: &Collection) -> impl Iterator<Item = &Vec<u32>> {
     std::iter::once(&of.key).chain(of.indexes.iter().map(|index| &index.fields))
 }
 /// An order's fields and then the rest of the key, so that no two rows are at one place.
-fn whole(of: &Collection, order: &[u32]) -> Vec<u32> {
+pub(crate) fn whole(of: &Collection, order: &[u32]) -> Vec<u32> {
     let rest = of.key.iter().filter(|id| !order.contains(id));
     order.iter().chain(rest).copied().collect()
 }
 impl Scan {
     /// Of a collection, by the fields of its key or of an index that it has.
     pub fn of(name: &str, by: &str) -> Result<Self> {
-        let of = crate::turso::rows::collection(name)?;
+        let of = crate::collections::collection(name)?;
         let fields = by.split(' ').map(|name| Ok(of.named(name)?.id));
         let fields: Vec<_> = fields.collect::<Result<_>>()?;
         ensure!(
@@ -266,7 +275,7 @@ impl<'a, R: Read> Draft<'a, R> {
 }
 impl<R: Read> Read for Draft<'_, R> {
     fn get(&self, of: &str, key: &[Value]) -> Result<Option<Record>> {
-        let of = crate::turso::rows::collection(of)?;
+        let of = crate::collections::collection(of)?;
         let key = key.to_vec();
         let at = (of.id, key);
         match self.changes.rows.get(&at) {
@@ -331,7 +340,7 @@ impl<R: Read> Read for Draft<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turso::{self, writer::Writer};
+    use crate::{collections::collection, testing::Table};
     use proptest::{prelude::*, test_runner::TestRunner};
 
     /// Each has a key of two fields and an index: of a field that isn't in the key and then all that is, or of
@@ -380,7 +389,7 @@ mod tests {
                 true => key.to_vec(),
                 false => vec![Value::Text(format!("z{:?}", key[0])), key[1].clone()],
             };
-            let of = turso::rows::collection(name)?;
+            let of = collection(name)?;
             let at = (of.name.as_str(), key.clone());
             let mut record = Record {
                 of,
@@ -454,43 +463,38 @@ mod tests {
             .collect()
     }
 
-    /// Whatever a rule has changed in its draft, it reads the same as once that is in the database.
+    /// Whatever a rule has changed in its draft, it reads the same as once that is done.
     #[test]
     fn drafts_read_as_what_they_become() {
         let cases = std::env::var("PROPTEST_CASES")
             .ok()
             .and_then(|c| c.parse().ok());
         let config = ProptestConfig::with_cases(cases.unwrap_or(64));
-        // One database for all, as opening it takes longer than a case.
-        let writer = Writer::genesis(turso::ID, turso::SCHEMA).unwrap();
-        let conn = writer.connection();
-        let rows = turso::Rows::of(conn.clone());
         let drafts = prop::collection::vec(prop::collection::vec(step(), 0..24), 1..4);
         let scans = prop::collection::vec(scan(), 12);
         let case = |(drafts, scans): (Vec<Vec<Step>>, Vec<_>)| {
             let mut all = Rows::new();
+            let table = Table::new()?;
             for steps in drafts {
                 let mut before = all.clone();
-                turso::rows::decide(turso::ID, conn, |draft| {
+                table.decide(|draft| {
                     take(draft, &mut all, &steps)?;
                     agree(draft, &all, &scans)
                 })?;
-                agree(&rows, &all, &scans)?;
+                agree(&table, &all, &scans)?;
                 // One that fails changes nothing.
-                let failed = turso::rows::decide(turso::ID, conn, |draft| {
+                let failed = table.decide(|draft| {
                     take(draft, &mut before, &steps[..steps.len() / 2])?;
                     anyhow::bail!("after every change")
                 });
                 ensure!(failed.is_err());
-                agree(&rows, &all, &[])?;
+                agree(&table, &all, &[])?;
             }
             Ok(())
         };
         let mut runner = TestRunner::new(config);
         let done = runner.run(&(drafts, scans), |input| {
-            conn.execute("BEGIN CONCURRENT").unwrap();
             let done: Result<()> = case(input);
-            conn.execute("ROLLBACK").unwrap();
             done.map_err(|error| TestCaseError::fail(format!("{error:#}")))
         });
         done.unwrap();

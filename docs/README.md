@@ -57,7 +57,7 @@ Retain and promote committed graphs with
 
 Coalesce and retrieve history with *Timeline recovery acceleration*[~][diy/0zg4/261117-timeline-recovery-acceleration].
 
-Back up paired database graphs with
+Back up through the Heap with
 *Shallow Basin backup nodes*[~][diy/0zg7/261118-shallow-basin-backup-nodes].
 
 Inspect request publication and background progress with

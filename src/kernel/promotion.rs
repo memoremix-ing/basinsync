@@ -1,7 +1,7 @@
 //! Bounded promotion of the shallow Basin backup graphs.
 use super::*;
 use crate::object_read::Retrying;
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 use tracing::Instrument;
 
 #[derive(Clone, Debug)]
@@ -49,14 +49,14 @@ struct Work {
     task: Task,
     nodes: Vec<Candidate>,
 }
-fn pending(view: &Arc<turso::cow::View>, limits: Limits) -> Result<Vec<roots::Index>> {
+fn pending(rows: &impl Read, limits: Limits) -> Result<Vec<roots::Index>> {
     ensure!(
         (1..=4096).contains(&limits.tasks)
             && (1..=4096).contains(&limits.nodes)
             && (1..=4096).contains(&limits.concurrency),
         "invalid KernelSpace promotion limits"
     );
-    waiting(&turso::Rows::of(view.connect()?), limits.tasks)
+    waiting(rows, limits.tasks)
 }
 /// The roots whose tasks wait, those due first first.
 fn waiting(rows: &impl Read, limit: usize) -> Result<Vec<roots::Index>> {
@@ -73,11 +73,10 @@ fn waiting(rows: &impl Read, limit: usize) -> Result<Vec<roots::Index>> {
     }
     Ok(found)
 }
-fn inspect(view: &Arc<turso::cow::View>, task: Task) -> Result<Work> {
-    let rows = turso::Rows::of(view.connect()?);
-    queued(&rows, &task)?;
+fn inspect(rows: &impl Read, task: Task) -> Result<Work> {
+    queued(rows, &task)?;
     let candidate = |node: &Node| {
-        let found = named(&rows, &task, node)?;
+        let found = named(rows, &task, node)?;
         Ok(Candidate {
             proof: Proof {
                 node: node.clone(),
@@ -87,7 +86,7 @@ fn inspect(view: &Arc<turso::cow::View>, task: Task) -> Result<Work> {
             promoted: !found.text("promoted")?.is_empty(),
         })
     };
-    let nodes = task.commit.graph.databases.values().map(candidate);
+    let nodes = task.commit.graph.nodes().map(candidate);
     let nodes = nodes.collect::<Result<_>>()?;
     Ok(Work { task, nodes })
 }
@@ -139,7 +138,7 @@ pub(crate) fn decide(draft: &mut Draft<impl Read>, change: &Change) -> Result<()
         Change::Signed(sign) => &sign.task,
     };
     let queued = queued(draft, task)?;
-    let graph = &task.commit.graph.databases;
+    let graph = &task.commit.graph;
     match change {
         Change::Mark { nodes, at, .. } | Change::Promoted { nodes, at, .. } => {
             ensure!(
@@ -150,7 +149,7 @@ pub(crate) fn decide(draft: &mut Draft<impl Read>, change: &Change) -> Result<()
             let promoted = matches!(change, Change::Promoted { .. });
             for proof in nodes {
                 ensure!(
-                    graph.values().any(|node| *node == proof.node),
+                    graph.nodes().any(|node| *node == proof.node),
                     "node outside kernel graph"
                 );
                 let mut node = named(draft, task, &proof.node)?;
@@ -172,7 +171,7 @@ pub(crate) fn decide(draft: &mut Draft<impl Read>, change: &Change) -> Result<()
             }
         }
         Change::Signed(_) => {
-            for node in graph.values() {
+            for node in graph.nodes() {
                 ensure!(
                     !named(draft, task, node)?.text("promoted")?.is_empty(),
                     "kernel graph not completely promoted"
@@ -259,12 +258,12 @@ async fn work(
     limits: Limits,
     cache: &mut roots::Cache,
 ) -> Result<Vec<Work>> {
-    let view = targets
+    let rows = targets
         .borrow()
         .as_ref()
-        .map(|s| s.kernel_view.clone())
+        .map(|s| s.rows.clone())
         .context("missing kernel promotion snapshot")?;
-    let pinned = view.clone();
+    let pinned = rows.clone();
     let indices = tokio::task::spawn_blocking(move || pending(&pinned, limits)).await??;
     let mut tasks = vec![];
     for index in indices {
@@ -277,7 +276,7 @@ async fn work(
         });
     }
     tokio::task::spawn_blocking(move || {
-        tasks.into_iter().map(|task| inspect(&view, task)).collect()
+        tasks.into_iter().map(|task| inspect(&rows, task)).collect()
     })
     .await?
 }
@@ -315,14 +314,13 @@ pub(crate) async fn cycle(
             break;
         }
     }
-    let view = targets
+    let rows = targets
         .borrow()
         .as_ref()
-        .map(|s| s.kernel_view.clone())
+        .map(|s| s.rows.clone())
         .context("missing kernel promotion snapshot")?;
     let eligible = tokio::task::spawn_blocking(move || {
         let queue = Scan::of("kernelspace_nodes", "promoted marked")?.with(texts([""]));
-        let rows = turso::Rows::of(view.connect()?);
         let nodes = rows.first(&queue.after(texts([""])), limits.nodes)?;
         let ids = nodes.iter().map(|node| Ok(node.text("id")?.to_owned()));
         ids.collect::<Result<BTreeSet<_>>>()
@@ -404,7 +402,7 @@ pub(crate) async fn cycle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event;
+    use crate::{collections::Rows, event};
     fn limits() -> Limits {
         Limits {
             tasks: 1,
@@ -412,12 +410,12 @@ mod tests {
             concurrency: 1,
         }
     }
-    fn scan(view: &Arc<turso::cow::View>, limits: Limits, task: &Task) -> Result<Vec<Work>> {
-        pending(view, limits)?
+    fn scan(rows: &Rows, limits: Limits, task: &Task) -> Result<Vec<Work>> {
+        pending(rows, limits)?
             .into_iter()
             .map(|index| {
                 ensure!(index == task.index, "unexpected root index");
-                inspect(view, task.clone())
+                inspect(rows, task.clone())
             })
             .collect()
     }
@@ -439,31 +437,13 @@ mod tests {
             )]),
         }])?;
         let snapshot = first.snapshot();
-        let graph = Graph::new(
-            &snapshot.prefix,
-            BTreeMap::from([
-                (
-                    turso::ID.into(),
-                    Node::new(
-                        snapshot.view.image()?.len() as u64,
-                        event::digest(&snapshot.view.image()?),
-                    ),
-                ),
-                (
-                    ID.into(),
-                    Node::new(
-                        snapshot.kernel_view.image()?.len() as u64,
-                        event::digest(&snapshot.kernel_view.image()?),
-                    ),
-                ),
-            ]),
-        )?;
+        let node = Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
+        let graph = Graph::new(&snapshot.prefix, node)?;
         let (reserved, vp) = stager.prepare_kernel(Operation::Reserve(graph.clone()))?;
         let command = Commit::new(vp.decimal(), graph)?;
         let etags = command
             .graph
-            .databases
-            .values()
+            .nodes()
             .map(|n| (n.id.clone(), "verified".into()))
             .collect();
         let index = roots::Index::from_command(&command, &(stager.prefix().milestone() + 1u8))?;
@@ -474,30 +454,23 @@ mod tests {
             index,
         };
         let (committed, _) = stager.prepare_kernel(Operation::Commit { command, etags })?;
-        queued(
-            &turso::Rows::of(committed.snapshot().kernel_view.connect()?),
-            &task,
-        )?;
+        queued(&committed.snapshot().rows, &task)?;
         Ok((stager, vec![first, reserved, committed], task))
     }
     #[test]
     fn task_identity_is_bound_to_index_and_source_checksum() -> Result<()> {
         let (_, events, mut task) = initial()?;
-        let state =
-            turso::State::from_image(&events.last().unwrap().snapshot().kernel_view.image()?)?;
-        let state = turso::writer::Writer::resume(state)?;
-        let conn = state.connection();
-        let rows = turso::Rows::of(conn.clone());
+        let rows = crate::testing::Table::of(&events.last().unwrap().snapshot().rows)?;
         queued(&rows, &task)?;
         task.blob.insert(0, 0);
         assert!(queued(&rows, &task).is_err());
         task.blob.remove(0);
-        conn.execute("UPDATE kernel_commits SET covered='0zg2'")?;
+        rows.each("kernel_commits", |root| root.set("covered", "0zg2"))?;
         assert!(queued(&rows, &task).is_err());
         Ok(())
     }
     #[test]
-    fn bounded_phases_recheck_proofs_and_replay_both_databases() -> Result<()> {
+    fn bounded_phases_recheck_proofs_and_replay() -> Result<()> {
         let (mut stager, mut events, task) = initial()?;
         let initial_activity = events.last().unwrap().snapshot().activity;
         let signed = Change::Signed(ConfirmedSign { task: task.clone() });
@@ -508,12 +481,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(stager.prefix(), prefix);
-        let row = scan(
-            &events.last().unwrap().snapshot().kernel_view,
-            limits(),
-            &task,
-        )?
-        .remove(0);
+        let row = scan(&events.last().unwrap().snapshot().rows, limits(), &task)?.remove(0);
         let proofs: Vec<_> = row.nodes.into_iter().map(|n| n.proof).collect();
         let at = crate::cleanup::now()?;
         assert!(
@@ -547,14 +515,15 @@ mod tests {
                     .0,
             );
         }
-        let marked = scan(
-            &events.last().unwrap().snapshot().kernel_view,
-            limits(),
-            &task,
-        )?
-        .remove(0);
+        let marked = scan(&events.last().unwrap().snapshot().rows, limits(), &task)?.remove(0);
         assert!(marked.nodes.iter().all(|n| n.marked && !n.promoted));
-        for (i, proof) in proofs.into_iter().enumerate() {
+        for proof in proofs {
+            // Its copy may still be on its way.
+            assert!(
+                stager
+                    .prepare_kernel(Operation::Promote(signed.clone()))
+                    .is_err()
+            );
             events.push(
                 stager
                     .prepare_kernel(Operation::Promote(Change::Promoted {
@@ -564,17 +533,10 @@ mod tests {
                     }))?
                     .0,
             );
-            if i == 0 {
-                assert!(
-                    stager
-                        .prepare_kernel(Operation::Promote(signed.clone()))
-                        .is_err()
-                );
-            }
         }
         events.push(stager.prepare_kernel(Operation::Promote(signed.clone()))?.0);
         let last = events.last().unwrap().snapshot();
-        assert!(scan(&last.kernel_view, limits(), &task)?.is_empty());
+        assert!(scan(&last.rows, limits(), &task)?.is_empty());
         assert_eq!(
             last.activity, initial_activity,
             "promotion bookkeeping must not recursively trigger backups"

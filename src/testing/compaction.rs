@@ -1,5 +1,5 @@
 //! Tests of compaction and branches, and replays of their specs, against a Basin's rows.
-use super::{cleanup::strings, *};
+use super::*;
 use crate::{
     compaction::{Command, Erasure, Kept, Progress, Span, Step},
     deltaflow::Leases,

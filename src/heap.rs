@@ -783,6 +783,10 @@ impl Outcome {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::{
+        store::{Record, texts},
+        testing::{Table, all},
+    };
     use base64::Engine;
     pub(crate) fn seeded(flows: &[&str]) -> Result<crate::timeline::State> {
         let markers = flows
@@ -869,37 +873,39 @@ pub(crate) mod tests {
         );
     }
 
-    /// The UserSpace database that `state` has, in a file of its own.
-    fn copy(state: &crate::timeline::State) -> Result<crate::turso::State> {
-        crate::turso::State::from_image(&state.database.as_ref().unwrap().image()?)
-    }
-
     #[test]
     fn reservations_replay_without_tokens() -> Result<()> {
         let secret = b"heap-test-secret-only-the-client-knows-92741";
         let mut missing = request("missing", secret, 128);
         missing.retainers = vec![stage("missing", Viewpoint::first().next())];
         let mut request = request("f", secret, 128);
-        let mut leader = seeded(&["f"])?;
-        let before = copy(&leader)?;
-        let writer = leader.database.as_mut().unwrap();
-        let (captured, outcome) = writer.prepare_heap(&leader.milestone, &missing)?;
-        assert!(captured.is_none());
+        let leader = seeded(&["f"])?;
+        let before = leader.rows();
+        let now = crate::cleanup::now()?;
+        let (command, outcome) = crate::reservation::plan(&before, &missing, &now)?;
+        assert!(command.is_none());
         assert_eq!(outcome.retainers[&0].code, "viewpoint_mismatch");
         assert_eq!(outcome.errors[&0].code, "invalid_root");
         request.retainers = vec![stage("f", Viewpoint::first().next())];
-        let (captured, outcome) = writer.prepare_heap(&leader.milestone, &request)?;
+        let mut stager = leader.into_stager();
+        let (prepared, outcome) = stager.prepare_heap(&request)?;
         assert_eq!(outcome.results.len(), 1);
-        let (command, changes) = captured.unwrap();
-        let bytes = leader.finish(event::FlowChunks::new(&[])?, changes)?;
-        let envelopes = crate::envbuf::all(crate::event::envelope(&bytes)?.content)?;
+        let prepared = prepared.unwrap();
+        let bytes = prepared.bytes();
+        let envelopes = crate::envbuf::all(crate::event::envelope(bytes)?.content)?;
         assert_eq!(envelopes.len(), 2);
-        assert_eq!(crate::event::envelope(&bytes)?.end, bytes.len());
-        assert!(event::blob_ranges(&bytes)?.is_empty());
+        assert_eq!(crate::event::envelope(bytes)?.end, bytes.len());
+        assert!(event::blob_ranges(bytes)?.is_empty());
         assert!(!bytes.windows(secret.len()).any(|w| w == secret));
-        let state = leader.database.as_ref().unwrap();
-        assert!(!state.image()?.windows(secret.len()).any(|w| w == secret));
+        let state = prepared.snapshot().rows;
+        let image = std::fs::read(prepared.snapshot().image()?.path())?;
+        assert!(!image.windows(secret.len()).any(|w| w == secret));
         assert_eq!(state.latest("f")?, Some(Viewpoint::first()));
+        let reserved = state.staging_area("f")?.unwrap().heartbeat;
+        let command = crate::reservation::plan(&before, &request, &reserved)?.0;
+        let mut command = command.unwrap();
+        // A revision is made anew each time.
+        command.nodes[0].revision = state.heap_node(&command.nodes[0].id)?.unwrap().revision;
         state.verify_heap(&before, &command)?;
         for fault in 0..4 {
             let mut command = command.clone();
@@ -938,7 +944,7 @@ pub(crate) mod tests {
 
         let (prepared, _) = stager.prepare_heap(&request("f", b"node", 1))?;
         replay.apply_entry(1u8.into(), prepared.unwrap().bytes())?;
-        let staged = copy(&replay)?;
+        let staged = replay.rows();
         let revision = staged.flow_revision("f")?;
         assert!(revision.is_some());
         assert_eq!((staged.latest("f")?, replay.latest("f")?), (None, None));
@@ -947,7 +953,7 @@ pub(crate) mod tests {
         let markers = [("f".into(), marker("1"))].into();
         let commit = stager.prepare(vec![event::FlowCommand { markers }])?;
         replay.apply_entry(2u8.into(), commit.bytes())?;
-        let committed = copy(&replay)?;
+        let committed = replay.rows();
         assert_eq!(committed.latest("f")?, Some(Viewpoint::first()));
         assert_eq!(committed.flow_revision("f")?, revision);
         assert!(committed.sweeping_task(&crate::cleanup::Task {
@@ -1016,7 +1022,7 @@ pub(crate) mod tests {
         assert!(outcome.errors.is_empty() && prepared.is_some());
         assert!(stager.prepare_heap(&repeat)?.0.is_none());
         let snapshot = prepared.unwrap().snapshot();
-        let state = crate::turso::State::at(snapshot.view.clone())?;
+        let state = snapshot.rows;
         let stage = retainer("f", &Viewpoint::first().next());
         let held = [
             vec![stage, leasing_window("f", &[])],
@@ -1028,8 +1034,8 @@ pub(crate) mod tests {
                 assert!(state.heap_edge(id, retainer)?, "{retainer}");
             }
         }
-        let edges = held.iter().flatten().count() as u64;
-        assert_eq!(state.heap_counts()?["userspace_edges"], edges + 1);
+        let edges = held.iter().flatten().count();
+        assert_eq!(all(&state, "userspace_edges")?.len(), edges + 1);
 
         // So is one that the request names twice, by all that either names.
         let leases = ["f", "new"].map(|f| json!([0, "lease", { "flow": f, "strength": "0*Bw" }]));
@@ -1038,19 +1044,24 @@ pub(crate) mod tests {
         again.roots = [1].into();
         twice.nodes.push(Ok(again));
         let snapshot = stager.prepare_heap(&twice)?.0.unwrap().snapshot();
-        let state = crate::turso::State::at(snapshot.view.clone())?;
+        let state = snapshot.rows;
         let id = &twice.nodes[0].as_ref().unwrap().node.id;
         for flow in ["f", "new"] {
             assert!(state.heap_edge(id, &leasing_window(flow, &[7]))?, "{flow}");
         }
 
         // A Flow that has been compacted tells how strong a lease must be.
-        let raised = state.writable()?;
-        let raise = "INSERT INTO flow_compactions(flow,viewpoint,finished,floor) VALUES('f','0','0',x'0700')";
-        raised.connection().execute(raise)?;
+        let raised = Table::of(&state)?;
+        raised.decide(|draft| {
+            let mut floor = Record::new("flow_compactions", texts(["f"]))?;
+            floor.set("viewpoint", "0")?;
+            floor.set("finished", "0")?;
+            floor.set_bytes("floor", &[7, 0])?;
+            draft.put(floor)
+        })?;
         let lease = |strength| json!([0, "lease", { "flow": "f", "strength": strength }]);
         let leases = json!([lease("0*Bw"), lease("0*BwA"), lease("0*CA")]);
-        let (_, outcome) = raised.plan_heap(&parse(leases, &[])?)?;
+        let (_, outcome) = raised.rows().plan_heap(&parse(leases, &[])?)?;
         assert_eq!(codes(&outcome).0, [(0, "lease_too_weak")]);
         let refusal = serde_json::to_value(&outcome.retainers[&0])?;
         assert_eq!(refusal["strength"], "0*BwA");
@@ -1126,14 +1137,14 @@ pub(crate) mod tests {
         let (prepared, outcome) = ask(&mut stager, &mut request)?;
         assert!(outcome.errors.is_empty() && !outcome.results[&0].write);
         let snapshot = prepared.unwrap().snapshot();
-        let state = crate::turso::State::at(snapshot.view.clone())?;
+        let state = snapshot.rows;
         let node = &request.nodes[0].as_ref().unwrap().node;
         let row = state.heap_node(&node.id)?.unwrap();
         assert_eq!((row.etag.as_str(), &*row.context["tag"]), ("\"etag\"", "x"));
         for strength in [[7], [8]] {
             assert!(state.heap_edge(&node.id, &leasing_window("f", &strength))?);
         }
-        assert_eq!(state.heap_counts()?["userspace_nodes"], 1);
+        assert_eq!(all(&state, "userspace_nodes")?.len(), 1);
         // No HEAD is needed again.
         let mut again = known("0*CQ")?;
         stager.inspect_heap(&mut again)?;

@@ -11,14 +11,19 @@ use crate::{
     analogue::{Builder, End},
     archive::Upkeep,
     backup::{self, Urgency},
-    batch, envbuf,
+    batch,
+    collections::Rows,
+    envbuf,
     fake_s3::{self, Fake, Held, Kind},
     follower::{Identity, Lost, Site},
     mbt::replay,
     recovery, sequence,
 };
 use quint_connect::{Driver, State as SpecState, Step as Taken, switch};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 type Done = quint_connect::Result;
@@ -76,9 +81,8 @@ impl Log {
         let found = requests.nth(n - 1).map(|(i, _)| i + 1);
         found.unwrap_or(self.events.len() + n)
     }
-    fn rows(&self) -> Option<turso::Rows> {
-        let kernel = self.state.kernel_database.as_ref();
-        kernel.map(|kernel| kernel.rows())
+    fn rows(&self) -> Option<Rows> {
+        (self.state.milestone != BigUint::ZERO).then(|| self.state.rows())
     }
 }
 
@@ -173,8 +177,7 @@ fn of_operation(operation: &Operation) -> usize {
 const ALL: usize = 4;
 
 impl Leader {
-    fn new(mut state: timeline::State) -> Result<Self> {
-        state.open()?;
+    fn new(state: timeline::State) -> Result<Self> {
         Ok(Self {
             snapshots: watch::Sender::new(state.snapshot()?),
             prefix: state.prefix(),
@@ -633,7 +636,7 @@ impl Cluster {
         let root = store.objects.get(&key).context("no backup was made")?;
         let graph = Graph::decode(envbuf::message(&root.bytes)?)?;
         if !sound {
-            let key = graph.databases[turso::ID].key(Young)?;
+            let key = graph.image.key(Young)?;
             let image = store.objects.get_mut(&key).context("no image")?;
             image.bytes.reverse();
         }
@@ -723,7 +726,7 @@ impl Cluster {
     fn forget(&mut self, s: &str) -> Done {
         let forgot = self.forgot()?;
         let kept = self.graphs[forgot..].iter();
-        let nodes = kept.flat_map(|graph| graph.databases.values());
+        let nodes = kept.flat_map(|graph| graph.nodes());
         let nodes = nodes.map(|node| node.id.clone()).collect();
         self.take(s, Step::Forget { nodes })
     }
@@ -797,7 +800,7 @@ impl Cluster {
     fn whole(&self, there: impl Fn(&Node) -> Result<bool>) -> Result<BTreeSet<usize>> {
         let mut found = BTreeSet::new();
         for (n, graph) in (1..).zip(&self.graphs) {
-            let nodes = graph.databases.values();
+            let nodes = graph.nodes();
             let there = nodes.map(&there).collect::<Result<Vec<_>>>()?;
             ensure!(
                 there.iter().all(|one| *one == there[0]),

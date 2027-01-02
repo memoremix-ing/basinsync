@@ -1,73 +1,22 @@
 use super::*;
-#[cfg(test)]
-use crate::{cleanup::Task, store::Read};
-#[cfg(test)]
-use std::num::NonZeroUsize;
+use crate::cleanup::{Command, Task};
 
-#[cfg(test)]
-pub(super) fn execute(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Result<()> {
-    let values = values.iter().map(|value| (*value).to_owned());
-    execute_values(conn, sql, values.map(Value::build_text))
-}
-#[cfg(test)]
-pub(super) fn execute_values(
-    conn: &Arc<Connection>,
-    sql: &str,
-    values: impl IntoIterator<Item = Value>,
-) -> Result<()> {
-    let mut q = conn.prepare(sql)?;
-    for (i, value) in values.into_iter().enumerate() {
-        q.bind_at(NonZeroUsize::new(i + 1).unwrap(), value)?;
-    }
-    q.run_ignore_rows()?;
-    Ok(())
-}
-#[cfg(test)]
-pub(super) fn strings(conn: &Arc<Connection>, sql: &str, values: &[&str]) -> Result<Vec<String>> {
-    let mut q = conn.prepare(sql)?;
-    for (i, value) in values.iter().enumerate() {
-        q.bind_at(
-            NonZeroUsize::new(i + 1).unwrap(),
-            Value::build_text((*value).to_owned()),
-        )?;
-    }
-    let mut out = Vec::new();
-    q.run_with_row_callback(|row| {
-        out.push(row.get(0)?);
-        Ok(())
-    })?;
-    Ok(out)
-}
-impl State {
-    #[cfg(test)]
+impl Rows {
     pub(crate) fn sweeping_task(&self, task: &Task) -> Result<bool> {
-        Ok(self.rows.get("sweeping_tasks", &task.key())?.is_some())
+        Ok(self.get("sweeping_tasks", &task.key())?.is_some())
     }
-    #[cfg(test)]
-    fn edges(&self) -> Result<std::collections::BTreeSet<(String, String)>> {
-        let sql = "SELECT node,retainer FROM userspace_edges";
-        let mut query = self.native.conn.prepare(sql)?;
-        let mut edges = std::collections::BTreeSet::new();
-        query.run_with_row_callback(|row| {
-            edges.insert((row.get(0)?, row.get(1)?));
-            Ok(())
-        })?;
-        Ok(edges)
+    fn edges(&self) -> Result<BTreeSet<(String, String)>> {
+        let edge = |edge: &Record| Ok((edge.text("node")?.into(), edge.text("retainer")?.into()));
+        all(self, "userspace_edges")?.iter().map(edge).collect()
     }
     /// That a cleanup did only what it may, and what it did to nodes is right.
-    #[cfg(test)]
-    pub(crate) fn verify_cleanup(
-        &self,
-        before: Option<&State>,
-        command: &crate::cleanup::Command,
-    ) -> Result<()> {
+    pub(crate) fn verify_cleanup(&self, before: &Rows, command: &Command) -> Result<()> {
         command.validate()?;
-        let before = before.ok_or_else(|| anyhow::anyhow!("cleanup requires prior state"))?;
         ensure!(
-            self.flows()? == before.flows()?,
+            commits::flows(self)? == commits::flows(before)?,
             "cleanup advanced Flow state"
         );
-        for flow in before.flows()?.keys() {
+        for flow in commits::flows(before)?.keys() {
             ensure!(
                 self.floor(flow)? == before.floor(flow)?,
                 "cleanup changed a Flow's floor"
@@ -87,7 +36,7 @@ impl State {
             );
             staged.push(owner);
         }
-        let mut affected = std::collections::BTreeSet::new();
+        let mut affected = BTreeSet::new();
         for (node, retainer) in gone {
             ensure!(
                 staged.contains(retainer)
@@ -217,7 +166,7 @@ mod tests {
                 .prepare_cleanup(sweep(vec![task("f", "2")], 1))?
                 .unwrap(),
         )?;
-        let db = replay.database.as_ref().unwrap();
+        let db = replay.rows();
         assert!(db.sweeping_task(&task("f", "2"))?);
         let id = &request.nodes[0].as_ref().unwrap().node.id;
         assert!(
@@ -238,16 +187,7 @@ mod tests {
         assert!(work.tasks.is_empty());
         assert_eq!(work.freed.len(), 3);
         for node in &work.freed {
-            assert!(
-                !replay
-                    .database
-                    .as_ref()
-                    .unwrap()
-                    .heap_node(&node.id)?
-                    .unwrap()
-                    .freed
-                    .is_empty()
-            );
+            assert!(!replay.rows().heap_node(&node.id)?.unwrap().freed.is_empty());
         }
         let mut retry = reserve("f", &[1]);
         retry.retainers = vec![heap::tests::stage("f", Viewpoint::parse("4")?)];
@@ -283,7 +223,7 @@ mod tests {
             let prepared = writer.prepare_cleanup(sweep(vec![task("f", viewpoint)], 1))?;
             apply(&mut replay, prepared.unwrap())?;
         }
-        let row = replay.database.as_ref().unwrap().heap_node(id)?.unwrap();
+        let row = replay.rows().heap_node(id)?.unwrap();
         assert!(!row.freed.is_empty());
         Ok(())
     }
@@ -326,7 +266,7 @@ mod tests {
         apply(&mut replay, writer.prepare(vec![commit("f", "2")])?)?;
         let prepared = writer.prepare_cleanup(sweep(vec![task("f", "2")], 4))?;
         apply(&mut replay, prepared.unwrap())?;
-        let db = replay.database.as_ref().unwrap();
+        let db = replay.rows();
         for (node, leased) in request.nodes.iter().zip([true, false]) {
             let id = &node.as_ref().unwrap().node.id;
             assert_eq!(db.heap_edge(id, &window)?, leased);
@@ -346,9 +286,7 @@ mod tests {
                 let (prepared, _) = writer.prepare_heap(&reserve(flow, &[1]))?;
                 apply(&mut replay, prepared.unwrap())?;
             }
-            let area = |replay: &timeline::State, flow| {
-                replay.database.as_ref().unwrap().staging_area(flow)
-            };
+            let area = |replay: &timeline::State, flow| replay.rows().staging_area(flow);
             assert_eq!(area(&replay, "f")?.unwrap().viewpoint, "2");
             let other = area(&replay, "g")?;
             let commits = commits.iter().map(|vp| commit("f", vp)).collect();
@@ -369,13 +307,13 @@ mod tests {
         let old_snapshot = prepared.snapshot();
         apply(&mut replay, prepared)?;
         let mut command = sweep(vec![task("f", "2")], 1);
-        let before = State::from_image(&replay.database.as_ref().unwrap().image()?)?;
+        let before = replay.rows();
         let prepared = writer.prepare_cleanup(command.clone())?.unwrap();
         apply(&mut replay, prepared)?;
-        let after = replay.database.as_ref().unwrap();
-        after.verify_cleanup(Some(&before), &command)?;
+        let after = replay.rows();
+        after.verify_cleanup(&before, &command)?;
         command.freed_at = "2000-01-01T00:00:00Z".into();
-        assert!(after.verify_cleanup(Some(&before), &command).is_err());
+        assert!(after.verify_cleanup(&before, &command).is_err());
         let old_work = cleanup::scan(&old_snapshot, 16, 32)?;
         assert_eq!(old_work.tasks.len(), 1);
         assert_eq!(old_work.tasks[0], task("f", "2"));

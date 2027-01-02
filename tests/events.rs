@@ -135,7 +135,7 @@ proptest::proptest! {
             let event = stager.prepare(commands).unwrap();
             reader.apply_entry((index + 1).into(), event.bytes()).unwrap();
             proptest::prop_assert_eq!(reader.prefix(), stager.prefix());
-            proptest::prop_assert_eq!(&reader.database.as_ref().unwrap().flows().unwrap(), &latest);
+            proptest::prop_assert_eq!(&reader.flows().unwrap(), &latest);
         }
     }
 }

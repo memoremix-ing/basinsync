@@ -80,8 +80,8 @@ impl World {
         self.replay
             .apply_entry(prepared.milestone().clone(), prepared.bytes())
     }
-    pub(super) fn db(&self) -> &writer::Writer {
-        self.replay.database.as_ref().unwrap()
+    pub(super) fn db(&self) -> Rows {
+        self.replay.rows()
     }
     /// Make a Flow with no marker.
     pub(super) fn open(&mut self, flow: &str) -> Result<()> {
@@ -228,11 +228,11 @@ impl World {
         self.clean(command)
     }
     fn clean(&mut self, command: cleanup::Command) -> Result<bool> {
-        let before = State::from_image(&self.db().image()?)?;
+        let before = self.db();
         let prepared = self.writer.prepare_cleanup(command.clone())?;
         if let Some(prepared) = prepared {
             self.apply(prepared)?;
-            self.db().verify_cleanup(Some(&before), &command)?;
+            self.db().verify_cleanup(&before, &command)?;
             return Ok(true);
         }
         Ok(false)
@@ -551,8 +551,7 @@ fn a_pointer_names_one_allocation_of_its_node() -> Result<()> {
 
 /// Whether a marking task still waits.
 fn waits(world: &World, task: &crate::promotion::Task) -> Result<bool> {
-    let rows = Rows::of(world.db().connection().clone());
-    Ok(crate::promotion::queued(&rows, task)?.is_some())
+    Ok(crate::promotion::queued(&world.db(), task)?.is_some())
 }
 #[test]
 fn marker_graphs_mark_in_bounded_postorder_and_survive_staging_sweeps() -> Result<()> {

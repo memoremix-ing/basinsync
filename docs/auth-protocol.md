@@ -1,7 +1,6 @@
 [api-key]: <glossary/api-key.md>
 [authentication]: <https://github.com/rsocket/rsocket/blob/master/Extensions/Security/Authentication.md>
 [basin]: <glossary/basin.md>
-[basin-backup]: <basin-backup.md>
 [basin-rows]: <basin-rows.md>
 [basin-timeline]: <basin-timeline.md>
 [bearer]: <https://www.rfc-editor.org/rfc/rfc6750>
@@ -29,6 +28,7 @@
 [rsocket]: <glossary/rsocket.md>
 [sha384]: <glossary/sha384.md>
 [timeline]: <glossary/timeline.md>
+[turso-state]: <turso-state.md>
 [zanzibar]: <https://www.usenix.org/conference/atc19/presentation/pang>
 
 # Authorization protocol
@@ -181,7 +181,7 @@ Shared definitions such as `command` are in the *message schemas*[~][message-sch
 Apply `deletes`, then `keys`, then `writes`. A deleted key's *grants*[~][grant] are all
 in `deletes`. Refuse a change that deletes what is not there or writes what is.
 
-Journal each in an event of its own, whose *rows*[~][basin-rows] make it in `auth.turso`. It is in
+Journal each in an event of its own, whose *rows*[~][basin-rows] make it in the group `auth`. It is in
 effect for every request prepared after it, and is answered once *published*[~][publication],
 as a commit is. So a client that hears of a change finds it in effect on every server, except that a
 *status*[~][epilogue-protocol] or a *read*[~][flow-reads] may still be allowed from before
@@ -194,7 +194,7 @@ its marker may show the rest of it. For the same reason, no other event says any
 ## State
 
 ```sql
-CREATE TABLE api_keys (               -- in auth.turso
+CREATE TABLE api_keys (
   id TEXT PRIMARY KEY NOT NULL,
   verifier TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
@@ -211,14 +211,11 @@ CREATE TABLE grants (
 CREATE INDEX grants_by_user ON grants (user, object, relation);
 ```
 
-`auth.turso` also has the *Basin's*[~][basin] table of its applied
-*Milestone*[~][milestone]. Unlike the other databases it takes part only in events
-that change it, so its *Milestone*[~][milestone] is that of the last
-such event, and it doesn't exist before the first. *Backups*[~][basin-backup]
-include it once it does. A reader checks that each change can be made to
+These are the group `auth`, which is there from the first event that changes it, and has the *Milestone*[~][milestone] of the last.
+A reader checks that each change can be made to
 the state before it, and that the rows it names are then as the event leaves them.
 
-Keys and *grants*[~][grant] may outgrow memory, so read them from `auth.turso` as requests
+Keys and *grants*[~][grant] may outgrow memory, so read them from *the store*[~][turso-state] as requests
 need them, in the version that each is decided by, and remember a bounded number of answers.
 
 ## Key API

@@ -104,18 +104,18 @@ impl World {
     }
 
     fn task(&self, flow: &str, r: &Range) -> Result<Erasure> {
-        let rows = self.db().rows();
+        let rows = self.db();
         erasure::beginning(&rows, flow, &at(r.first))?.context("no such task")
     }
     fn tasks(&self, flow: &str) -> Result<BTreeSet<Range>> {
-        let tasks = erasure::erasures(&self.db().rows(), flow)?.into_iter();
+        let tasks = erasure::erasures(&self.db(), flow)?.into_iter();
         let tasks = tasks.map(|task| Range::of(&task.viewpoint, &task.until, &task.span));
         tasks.collect()
     }
     /// The ranges kept, each with the leases that it relies on.
     fn kept(&self, flow: &str) -> Result<Vec<(Range, Option<Leases>)>> {
         let kept = Scan::of("kept_ranges", "flow viewpoint")?.with(texts([flow]));
-        let kept = self.db().rows().first(&kept, usize::MAX)?;
+        let kept = self.db().first(&kept, usize::MAX)?;
         let kept = kept.iter().map(|kept| {
             let marker = Viewpoint::from_natural(kept.text("viewpoint")?)?;
             let range = Range::kept(&marker, &erasure::span(kept)?)?;

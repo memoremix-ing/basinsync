@@ -1,14 +1,14 @@
 //! Process-local telemetry. Never pass client data as metric labels or Debug arguments.
 use crate::{
+    collections::Rows,
     rows::Value,
     store::{Read, Scan, texts},
-    turso::{Rows, cow::View},
 };
 use anyhow::{Context, Result};
 use axum::{extract::Request, middleware::Next, response::Response};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 use tracing::{Instrument, Span};
 
 pub fn init() -> Result<PrometheusHandle> {
@@ -376,10 +376,9 @@ fn pending(rows: &impl Read, (queue, of, by, with): Queue) -> Result<(usize, Opt
     })?;
     Ok((count, oldest))
 }
-fn sample_queues(space: &'static str, view: &Arc<View>, queues: &[Queue]) -> Result<()> {
-    let rows = Rows::of(view.connect()?);
+fn sample_queues(space: &'static str, rows: &Rows, queues: &[Queue]) -> Result<()> {
     for queue in queues {
-        let (count, oldest) = pending(&rows, *queue)?;
+        let (count, oldest) = pending(rows, *queue)?;
         let queue = queue.0;
         gauge!("basinsync_background_pending", "space"=>space,"queue"=>queue).set(count as f64);
         gauge!("basinsync_background_oldest_age_seconds", "space"=>space,"queue"=>queue)
@@ -388,8 +387,8 @@ fn sample_queues(space: &'static str, view: &Arc<View>, queues: &[Queue]) -> Res
     Ok(())
 }
 fn sample(snapshot: &crate::timeline::Snapshot) -> Result<()> {
-    sample_queues("userspace", &snapshot.view, &USERSPACE)?;
-    sample_queues("kernelspace", &snapshot.kernel_view, &KERNELSPACE)?;
+    sample_queues("userspace", &snapshot.rows, &USERSPACE)?;
+    sample_queues("kernelspace", &snapshot.rows, &KERNELSPACE)?;
     gauge!("basinsync_background_sample_timestamp_seconds")
         .set(time::OffsetDateTime::now_utc().unix_timestamp() as f64);
     Ok(())
@@ -499,9 +498,9 @@ mod tests {
     /// Only nodes that can be promoted or reclaimed wait for that, from when they were marked or freed.
     #[test]
     fn nodes_wait_once_marked_or_freed() -> Result<()> {
-        use crate::{store::Record, turso};
-        let state = turso::State::genesis_schema(turso::ID, turso::SCHEMA)?.writable()?;
-        turso::rows::decide(turso::ID, state.connection(), |draft| {
+        use crate::{store::Record, testing::Table};
+        let table = Table::new()?;
+        table.decide(|draft| {
             for (id, promoted, marked, freed) in [
                 ("reserved", "", "", ""),
                 ("promoted", "t1", "t1", ""),
@@ -527,7 +526,7 @@ mod tests {
             Ok(())
         })?;
         for (queue, since) in [(USERSPACE[4], "t4"), (USERSPACE[5], "t2")] {
-            let found = pending(&state.rows(), queue)?;
+            let found = pending(&table, queue)?;
             assert_eq!(found, (2, Some(since.into())), "{}", queue.0);
         }
         Ok(())

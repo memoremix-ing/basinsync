@@ -1145,7 +1145,12 @@ fn the_analogue_needs_no_event_from_s3() -> Result<()> {
             let sent = request(&[("a", n, n, &[n + 1])]);
             assert_eq!(client.ask(sent).await?.code(), "ok");
         }
-        let last = one.milestone();
+        // Those that only index BulkOrders may follow it already.
+        let asks = |bytes: &[u8]| !event::decode_entry(bytes).unwrap().commands.is_empty();
+        let store = fake.store().objects.clone();
+        let mut events = store.iter().filter(|(key, _)| key.starts_with(EVENTS));
+        let (last, _) = (events.find(|(_, event)| asks(&event.bytes))).context("no event")?;
+        let last = timeline::from_key(last)?;
         let has_all = || analogue(&fake).unwrap().contains_key(&last);
         until("BulkOrders", has_all).await?;
         let (mut before, mut since) = (last, std::time::Instant::now());

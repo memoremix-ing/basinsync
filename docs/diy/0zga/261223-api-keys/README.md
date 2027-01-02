@@ -5,6 +5,7 @@ prerequisites:
 
 [api-key]: <../../../glossary/api-key.md>
 [auth-protocol]: <../../../auth-protocol.md>
+[basin-rows]: <../../../basin-rows.md>
 [benchmark]: <benchmark/benchmark.md>
 [development]: <../../../development.md>
 [flow]: <../../../glossary/flow.md>
@@ -22,8 +23,8 @@ Let only clients with an *API key*[~][api-key] use a server, and only as its
 1. Specify the protocol in Quint, with servers that crash and follow.
    Requests sent once a change is reported all see it. Only a status may be allowed from
    before the change, and then it shows nothing written since.
-2. Add `auth.turso`, a database that takes part in some events only,
-   through backup, recovery, and *followers'*[~][follower] updates. Read it on disk.
+2. Keep keys and grants in a *group*[~][basin-rows] of their own, which only some events change,
+   through backup, recovery, and *followers'*[~][follower] updates. Read them from disk.
 3. Decide requests by the fixed *OpenFGA*[~][openfga] model, with an evaluator tested
    against it, and `BASINSYNC_ADMIN_KEY` as the first administrator.
 4. Journal each change in an event of its own.

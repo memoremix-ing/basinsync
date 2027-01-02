@@ -50,7 +50,7 @@ into its write action; clients must send the returned headers unchanged. Persist
 lowercase-key context as JSON text with the reservation. Repeated reservations
 require identical context, even before upload; mismatches return an indexed error.
 
-Expand `default.turso`:
+Add these collections:
 
 ```sql
 CREATE TABLE userspace_nodes (

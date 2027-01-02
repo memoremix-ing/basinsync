@@ -1,14 +1,19 @@
 use crate::{
     auth::{self, Change, Directory},
     batch::{Before, Draft},
-    branching, commits, event,
-    feeds::{self, Index, Recent, Touched},
+    branching,
+    collections::{self, Rows},
+    commits::{self, Location},
+    database::Database,
+    engine::{self, Image},
+    event,
+    feeds::{Index, Recent, Touched},
     follower::{Author, Lost, Site, author},
     lexidecimal::{self, Viewpoint},
-    rounds,
-    rows::{self, Summary},
+    reservation, rounds,
+    rows::{self, Changes, Summary},
     spool::Spool,
-    turso::{Rows, writer::Writer},
+    store,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::{BigInt, BigUint};
@@ -52,18 +57,13 @@ pub struct State {
     pub milestone: BigUint,
     pub coordinate: BigUint,
     pub crc32c: u32,
-    /// Absent, as the next is, until something needs it.
-    pub database: Option<Writer>,
-    pub kernel_database: Option<Writer>,
+    /// Every row, but for those that the next event adds if it is the first.
+    pub database: Database,
     /// The digests of all rows, and the schemas that they have.
     pub summary: Summary,
-    /// Whether the databases may disagree, after one of them failed.
-    pub stopped: bool,
     pub head: Option<String>,
     /// Keys and grants, whose last change may be long before `milestone`.
     pub auth: Arc<Directory>,
-    /// Absent until a first change, and last edited by the last.
-    pub auth_database: Option<Writer>,
     /// The latest events.
     pub spool: Spool,
     pub touched: Touched,
@@ -71,53 +71,74 @@ pub struct State {
 }
 
 impl State {
-    pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
-        self.settled()?
-            .map_or(Ok(None), |database| database.flow_revision(flow))
+    /// What a backup has of the events through a Milestone, and the coordinate after that.
+    pub(crate) fn load(
+        image: Image,
+        (milestone, coordinate): (BigUint, BigUint),
+        crc32c: u32,
+        head: String,
+    ) -> Result<Self> {
+        let database = Database::over(engine::open(image)?)?;
+        let rows = Rows::of(database.layers().clone());
+        ensure!(
+            rows.changed(collections::BASIN)?.as_ref() == Some(&milestone),
+            "backup image Milestone mismatch"
+        );
+        let auth = Directory::of(&rows)?;
+        ensure!(
+            auth.milestone <= milestone,
+            "auth backup Milestone mismatch"
+        );
+        Ok(Self {
+            auth: auth.into(),
+            summary: collections::summarize(&rows)?,
+            milestone,
+            coordinate,
+            crc32c,
+            head: Some(head),
+            database,
+            ..Default::default()
+        })
     }
-    /// The database, if it has what is published and no more.
-    fn settled(&self) -> Result<Option<&Writer>> {
-        ensure!(!self.stopped, "database group is poisoned");
-        if let Some(database) = &self.database {
-            ensure!(
-                database.cursor() == &self.milestone,
-                "unpublished database state"
-            );
-        }
-        Ok(self.database.as_ref())
+    /// Every row that it has now.
+    pub fn rows(&self) -> Rows {
+        Rows::of(self.database.layers().clone())
+    }
+    pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
+        commits::revision(&self.rows(), flow)
     }
     /// Where a Flow's own events end, or `None` if there is no such Flow.
     pub fn flow(&self, flow: &str) -> Result<Option<crate::deltaflow::Row>> {
-        self.rows(|rows| crate::deltaflow::Row::load(rows, flow))
+        crate::deltaflow::Row::load(&self.rows(), flow)
+    }
+    /// Every Flow, with zero for one that has no commit yet.
+    pub fn flows(&self) -> Result<std::collections::BTreeMap<String, Viewpoint>> {
+        commits::flows(&self.rows())
     }
     /// The index of Flows' BulkOrders.
     pub fn bulk_orders(&self) -> Result<Vec<crate::flow_orders::Planned>> {
-        self.rows(crate::flow_orders::all)
+        crate::flow_orders::all(&self.rows())
     }
 
     pub fn compaction(&self, flow: &str) -> Result<crate::compaction::Progress> {
-        self.rows(|rows| rounds::progress(rows, flow))
+        rounds::progress(&self.rows(), flow)
     }
 
     /// Whether a Flow's marker is kept for a branch, though the Flow is compacted past it.
     pub fn keeps(&self, flow: &str, marker: &Viewpoint) -> Result<bool> {
-        self.rows(|rows| rounds::keeps(rows, flow, marker))
+        rounds::keeps(&self.rows(), flow, marker)
     }
 
     /// How far the Basin itself has been compacted.
     pub fn compacted(&self) -> Result<crate::kernel::compaction::Progress> {
-        self.kernel_database.as_ref().map_or_else(
-            || Ok(Default::default()),
-            |database| crate::kernel::compaction::progress(&database.rows()),
-        )
-    }
-    fn rows<T: Default>(&self, read: impl FnOnce(&Rows) -> Result<T>) -> Result<T> {
-        let database = self.settled()?;
-        database.map_or_else(|| Ok(T::default()), |database| read(&database.rows()))
+        match self.milestone == BigUint::ZERO {
+            true => Ok(Default::default()),
+            false => crate::kernel::compaction::progress(&self.rows()),
+        }
     }
     /// Where a Flow came from, if it is a branch.
     pub fn origin(&self, flow: &str) -> Result<Option<branching::Origin>> {
-        self.rows(|rows| branching::origin(rows, flow))
+        branching::origin(&self.rows(), flow)
     }
     /// The locks on a Flow, lowest first.
     pub fn flow_locks(
@@ -126,7 +147,7 @@ impl State {
         after: Option<&str>,
         limit: usize,
     ) -> Result<branching::Page<branching::Lock>> {
-        self.rows(|rows| branching::locks(rows, target, after, limit))
+        branching::locks(&self.rows(), target, after, limit)
     }
     /// Branches from the same point as a Flow whose first marker can be used again.
     pub fn peers(
@@ -136,27 +157,20 @@ impl State {
         limit: usize,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<branching::Page<String>> {
-        self.rows(|rows| branching::peers(rows, flow, after, limit, wanted))
+        branching::peers(&self.rows(), flow, after, limit, wanted)
     }
 
     pub fn latest(&self, flow: &str) -> Result<Option<Viewpoint>> {
-        self.settled()?
-            .map_or(Ok(None), |database| database.latest(flow))
+        commits::latest(&self.rows(), flow)
     }
 
-    pub fn location(
-        &self,
-        flow: &str,
-        viewpoint: &Viewpoint,
-    ) -> Result<Option<crate::turso::Location>> {
-        self.settled()?
-            .map_or(Ok(None), |database| database.location(flow, viewpoint))
+    pub fn location(&self, flow: &str, viewpoint: &Viewpoint) -> Result<Option<Location>> {
+        commits::location(&self.rows(), flow, viewpoint)
     }
 
     /// Where the Flow's latest marker is.
     pub fn place(&self, flow: &str) -> Result<event::Place> {
-        self.settled()?
-            .map_or_else(|| Ok(Default::default()), |database| database.place(flow))
+        commits::place(&self.rows(), flow)
     }
 
     pub fn expected(&self, flow: &str) -> Result<Viewpoint> {
@@ -173,9 +187,7 @@ pub struct Prepared {
     milestone: BigUint,
     parent: Option<String>,
     digest: String,
-    view: Arc<crate::turso::cow::View>,
-    kernel_view: Arc<crate::turso::cow::View>,
-    auth_view: Option<Arc<crate::turso::cow::View>>,
+    rows: Rows,
     auth: Arc<Directory>,
     summary: Summary,
     spool: Spool,
@@ -214,9 +226,7 @@ impl Prefix {
 #[derive(Clone)]
 pub struct Snapshot {
     pub(crate) prefix: Prefix,
-    pub(crate) view: Arc<crate::turso::cow::View>,
-    pub(crate) kernel_view: Arc<crate::turso::cow::View>,
-    pub(crate) auth_view: Option<Arc<crate::turso::cow::View>>,
+    pub(crate) rows: Rows,
     pub(crate) spool: Spool,
     pub(crate) touched: Touched,
     pub(crate) feeds: Index,
@@ -228,24 +238,29 @@ impl Snapshot {
         &self.prefix
     }
     pub fn flow_revision(&self, flow: &str) -> Result<Option<uuid::Uuid>> {
-        commits::revision(&Rows::of(self.view.connect()?), flow)
+        commits::revision(&self.rows, flow)
     }
     /// Count every row anew. Fails as `Damaged` unless they are those that events made.
+    #[cfg(test)]
     pub(crate) fn recount(&self) -> Result<()> {
-        let expected = &self.prefix.summary;
-        let views = [
-            (crate::turso::ID, Some(&self.view)),
-            (crate::kernel::ID, Some(&self.kernel_view)),
-            (crate::auth::ID, self.auth_view.as_ref()),
-        ];
-        let mut views = views.into_iter().filter_map(|(id, view)| Some((id, view?)));
-        let counted = views.try_fold(Summary::default(), |summary, (id, view)| {
-            crate::turso::rows::summarize(summary, id, &view.connect()?)
-        });
-        match counted.context(Damaged)? == *expected {
+        match collections::summarize(&self.rows).context(Damaged)? == self.prefix.summary {
             true => Ok(()),
             false => Err(Damaged.into()),
         }
+    }
+    /// As whoever loads a backup of it has it.
+    #[cfg(test)]
+    pub(crate) fn load(&self) -> Result<State> {
+        let prefix = self.prefix.clone();
+        let at = (prefix.milestone, prefix.coordinate);
+        State::load(self.image()?, at, prefix.crc32c, prefix.digest.unwrap())
+    }
+    /// A file that has all of its rows, for a backup. Whoever loads that has nothing to compare them with, so each
+    /// is counted anew as it is written, and this fails as `Damaged` unless they are those that events made.
+    pub fn image(&self) -> Result<Image> {
+        let (image, summary) = collections::copy(&self.rows)?;
+        ensure!(summary == self.prefix.summary, Damaged);
+        Ok(image)
     }
 }
 /// A server's own rows aren't those that events made, or can't be read. Only recovering
@@ -260,6 +275,8 @@ impl std::fmt::Display for Damaged {
 impl std::error::Error for Damaged {}
 pub struct Stager {
     state: State,
+    /// The Milestone and the coordinate after the last event that is known to be published.
+    published: (BigUint, BigUint),
 }
 impl Stager {
     pub fn prefix(&self) -> Prefix {
@@ -295,59 +312,35 @@ impl Stager {
     pub fn compacted(&self) -> Result<crate::kernel::compaction::Progress> {
         self.state.compacted()
     }
-    pub fn poisoned(&self) -> bool {
-        self.state.stopped
+    /// Note that all through this prefix is published, so that nothing takes it back.
+    pub fn published(&mut self, prefix: &Prefix) {
+        self.published = (prefix.milestone.clone(), prefix.coordinate.clone());
     }
+    /// Do all of this, or if it fails nothing.
     fn transaction<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        ensure!(!self.state.stopped, "database group is poisoned");
-        self.state.open()?;
-        let prefix = self.state.prefix();
-        let save = |database: &Option<Writer>| -> Result<_> {
-            database.as_ref().map(Writer::savepoint).transpose()
-        };
-        let saved = [
-            save(&self.state.database)?,
-            save(&self.state.kernel_database)?,
-            save(&self.state.auth_database)?,
-        ];
-        match operation(self) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                self.state.stopped = true;
-                // Reopen all of them before swapping any. Fresh sidecars discard local SQL commits,
-                // partially checkpointed WALs, and engine caches together.
-                let restored: Vec<_> = saved
-                    .into_iter()
-                    .map(|saved| saved.map(Writer::restore).transpose())
-                    .collect::<Result<_>>()?;
-                let [database, kernel, auth] = restored.try_into().ok().expect("three databases");
-                self.state.recent.undo(&prefix.coordinate)?;
-                self.state.database = database;
-                self.state.kernel_database = kernel;
-                self.state.auth_database = auth;
-                self.state.auth = prefix.auth;
-                self.state.summary = prefix.summary;
-                self.state.milestone = prefix.milestone;
-                self.state.coordinate = prefix.coordinate;
-                self.state.crc32c = prefix.crc32c;
-                self.state.head = prefix.digest;
-                self.state.stopped = false;
-                Err(error)
-            }
+        self.state.settle(&self.published)?;
+        let (prefix, waiting) = (self.state.prefix(), self.state.database.waiting());
+        let done = operation(self);
+        if done.is_err() {
+            let state = &mut self.state;
+            state.recent.undo(&prefix.coordinate);
+            state.database.forget(waiting);
+            state.auth = prefix.auth;
+            state.summary = prefix.summary;
+            state.milestone = prefix.milestone;
+            state.coordinate = prefix.coordinate;
+            state.crc32c = prefix.crc32c;
+            state.head = prefix.digest;
         }
+        done
     }
-    /// Change `default.turso` in an event of no command.
+    /// Change rows in an event of no command.
     #[cfg(test)]
     pub(crate) fn change(
         &mut self,
-        rule: impl FnOnce(&mut crate::store::Draft<Rows>) -> Result<()>,
+        rule: impl FnOnce(&mut store::Draft<Rows>) -> Result<()>,
     ) -> Result<Prepared> {
-        self.transaction(|this| {
-            let state = &mut this.state;
-            let database = state.database.as_mut().unwrap();
-            let changes = database.decide(&state.milestone, rule)?;
-            this.seal(changes)
-        })
+        self.seal(rule)
     }
     /// Do this, and then fail.
     #[cfg(test)]
@@ -362,171 +355,118 @@ impl Stager {
         operation: crate::kernel::Operation,
     ) -> Result<(Prepared, Viewpoint)> {
         self.transaction(|this| {
+            use crate::kernel::{self, Operation};
             let state = &mut this.state;
-            let kernel = state.kernel_database.as_ref().unwrap();
-            let viewpoint = crate::kernel::next(&kernel.rows())?;
             let at = crate::cleanup::now()?;
-            let mut kernels = vec![];
             let upstream = &state.milestone + 1u8;
-            let kernel = state.kernel_database.as_mut().unwrap();
-            let companion = kernel.decide(&state.milestone, |draft| {
-                use crate::kernel::{self, Operation};
-                match &operation {
-                    Operation::Promote(change) => kernel::promotion::decide(draft, change),
-                    Operation::Compact(step) => kernel::compaction::decide(draft, step, &upstream),
-                    Operation::Reserve(graph) => {
-                        ensure!(
-                            graph.milestone.parse::<BigUint>()? <= state.milestone,
-                            "backup prefix is not durable"
-                        );
-                        kernel::reserve(draft, graph, &viewpoint, &at)
-                    }
-                    Operation::Orders(change) => kernel::orders::decide(draft, change, &upstream),
-                    Operation::Commit { command, etags } => {
-                        ensure!(
-                            command.graph.milestone.parse::<BigUint>()? < upstream,
-                            "invalid backup prefix"
-                        );
-                        kernel::commit(draft, command, etags, &upstream, &at)
-                    }
+            let mut next = state.next(false)?;
+            let viewpoint = kernel::next(&next.rows)?;
+            next.decide(|draft| match &operation {
+                Operation::Promote(change) => kernel::promotion::decide(draft, change),
+                Operation::Compact(step) => kernel::compaction::decide(draft, step, &upstream),
+                Operation::Reserve(graph) => {
+                    ensure!(
+                        graph.milestone.parse::<BigUint>()? <= state.milestone,
+                        "backup prefix is not durable"
+                    );
+                    kernel::reserve(draft, graph, &viewpoint, &at)
                 }
-            })?;
-            let database = state.database.as_mut().unwrap();
-            let mut changes = database.decide(&state.milestone, |draft| match &operation {
-                crate::kernel::Operation::Orders(change) => crate::archive::decide(draft, change),
-                crate::kernel::Operation::Commit { .. } => {
+                Operation::Orders(change) => {
+                    kernel::orders::decide(draft, change, &upstream)?;
+                    crate::archive::decide(draft, change)
+                }
+                Operation::Commit { command, etags } => {
+                    ensure!(
+                        command.graph.milestone.parse::<BigUint>()? < upstream,
+                        "invalid backup prefix"
+                    );
                     ensure!(
                         crate::flow_orders::is_finished(draft)?,
                         "a backup before its BulkOrders"
                     );
-                    Ok(())
+                    kernel::commit(draft, command, etags, &upstream, &at)
                 }
-                _ => Ok(()),
             })?;
-            if let crate::kernel::Operation::Commit { command, .. } = operation {
+            let mut kernels = vec![];
+            if let Operation::Commit { command, .. } = operation {
                 kernels.push(command);
             }
-            changes.then(companion)?;
-            let rows = state.ingest_rows(changes)?;
-            let bytes = event::FlowChunks::new(&[])?.finish(&rows, &kernels, &state.coordinate)?;
-            let prepared = this.state.prepared(bytes)?;
+            let prepared = state.make(event::FlowChunks::new(&[])?, &kernels, next.changes)?;
             let mut prepared = this.advance(prepared)?;
-            this.state.cover(&kernels)?;
+            this.state.cover(covered(&kernels)?);
             prepared.spool = this.state.spool.clone();
             prepared.feeds = this.state.recent.index();
             Ok((prepared, viewpoint))
         })
     }
-    pub fn inspect_heap(&mut self, request: &mut crate::heap::Request) -> Result<()> {
-        self.state.open()?;
-        self.state.database.as_ref().unwrap().inspect_heap(request)
+    pub fn inspect_heap(&self, request: &mut crate::heap::Request) -> Result<()> {
+        reservation::inspect(&self.state.rows(), request)
     }
     pub fn inspect_children(
-        &mut self,
+        &self,
         edges: &std::collections::BTreeSet<String>,
         proofs: &mut crate::heap::Proofs,
     ) -> Result<()> {
-        self.state.open()?;
-        self.state
-            .database
-            .as_ref()
-            .unwrap()
-            .inspect_children(edges, proofs)
+        reservation::inspect_children(&self.state.rows(), edges, proofs)
     }
     pub fn check_children(
-        &mut self,
+        &self,
         edges: &std::collections::BTreeSet<String>,
         stated: &crate::heap::Stated,
         proofs: &crate::heap::Proofs,
     ) -> Result<Option<crate::heap::NodeError>> {
-        self.state.open()?;
-        self.state
-            .database
-            .as_ref()
-            .unwrap()
-            .check_children(edges, stated, proofs)
+        reservation::check_children(&self.state.rows(), edges, stated, proofs)
     }
     pub fn prepare_promotion(
         &mut self,
         command: crate::promotion::Command,
     ) -> Result<Option<Prepared>> {
-        self.transaction(|this| this.prepare_promotion_inner(command))
-    }
-    fn prepare_promotion_inner(
-        &mut self,
-        command: crate::promotion::Command,
-    ) -> Result<Option<Prepared>> {
-        self.state.open()?;
-        let database = self.state.database.as_mut().unwrap();
-        let changes = database.prepare_promotion(&self.state.milestone, &command)?;
-        changes.map(|changes| self.seal(changes)).transpose()
+        let changes = crate::promotion::decide(&self.state.rows(), &command)?;
+        changes
+            .map(|changes| self.seal_changes(changes))
+            .transpose()
     }
     pub fn prepare_heap(
         &mut self,
         request: &crate::heap::Request,
     ) -> Result<(Option<Prepared>, crate::heap::Outcome)> {
-        self.transaction(|this| this.prepare_heap_inner(request))
-    }
-    fn prepare_heap_inner(
-        &mut self,
-        request: &crate::heap::Request,
-    ) -> Result<(Option<Prepared>, crate::heap::Outcome)> {
-        self.state.open()?;
-        let database = self.state.database.as_mut().unwrap();
-        let (captured, outcome) = database.prepare_heap(&self.state.milestone, request)?;
-        let prepared = captured.map(|(_, changes)| self.seal(changes));
-        Ok((prepared.transpose()?, outcome))
+        let now = crate::cleanup::now()?;
+        let (command, outcome) = reservation::plan(&self.state.rows(), request, &now)?;
+        let reserve = |command| self.seal(|draft| reservation::reserve(draft, &command));
+        Ok((command.map(reserve).transpose()?, outcome))
     }
     pub fn prepare_cleanup(
         &mut self,
         command: crate::cleanup::Command,
     ) -> Result<Option<Prepared>> {
-        self.transaction(|this| this.prepare_cleanup_inner(command))
-    }
-    fn prepare_cleanup_inner(
-        &mut self,
-        command: crate::cleanup::Command,
-    ) -> Result<Option<Prepared>> {
-        self.state.open()?;
-        let database = self.state.database.as_mut().unwrap();
-        let changes = database.prepare_cleanup(&self.state.milestone, command)?;
-        changes.map(|changes| self.seal(changes)).transpose()
+        let changes = crate::cleanup::decide(&self.state.rows(), &command)?;
+        changes
+            .map(|changes| self.seal_changes(changes))
+            .transpose()
     }
     /// Take a step of a Flow's compaction, if it has anything to do.
     pub fn prepare_compaction(
         &mut self,
         command: &crate::compaction::Command,
     ) -> Result<Option<Prepared>> {
-        self.transaction(|this| {
-            this.state.open()?;
-            let database = this.state.database.as_mut().unwrap();
-            if !rounds::applies(&database.rows(), command)? {
-                return Ok(None);
-            }
-            let milestone = &this.state.milestone;
-            let changes = database.decide(milestone, |draft| rounds::decide(draft, command))?;
-            this.seal(changes).map(Some)
-        })
+        if !rounds::applies(&self.state.rows(), command)? {
+            return Ok(None);
+        }
+        self.seal(|draft| rounds::decide(draft, command)).map(Some)
     }
     /// Make a branch, or say why not.
     pub fn prepare_branch(
         &mut self,
         command: &branching::Command,
     ) -> Result<std::result::Result<(Prepared, branching::Made), branching::Refusal>> {
-        self.transaction(|this| {
-            this.state.open()?;
-            let recent = this.state.recent.index();
-            let database = this.state.database.as_mut().unwrap();
-            let made = match branching::decide(&database.rows(), &recent, command)? {
-                Ok(made) => made,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            let changes = database.decide(&this.state.milestone, |draft| {
-                branching::make(draft, &command.destination, &made, &command.at)
-            })?;
-            let prepared = this.seal(changes)?;
-            Ok(Ok((prepared, made)))
-        })
+        let recent = self.state.recent.index();
+        let made = match branching::decide(&self.state.rows(), &recent, command)? {
+            Ok(made) => made,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let prepared =
+            self.seal(|draft| branching::make(draft, &command.destination, &made, &command.at))?;
+        Ok(Ok((prepared, made)))
     }
     /// Do what a draft of clients' commands has, in one event.
     pub fn prepare_batch(&mut self, draft: &Draft) -> Result<Prepared> {
@@ -543,30 +483,35 @@ impl Stager {
         self.transaction(|this| {
             let state = &mut this.state;
             state.auth.accepts(change)?;
-            let database = state.database.as_mut().unwrap();
-            let mut changes = database.decide(&state.milestone, |_| Ok(()))?;
-            let database = match &mut state.auth_database {
-                Some(database) => database,
-                none => none.insert(auth_genesis()?),
-            };
-            let next = &state.milestone + 1u8;
-            changes.then(database.decide_at(&next, |draft| auth::store(draft, change))?)?;
-            // However the next changes them.
-            state.auth = Arc::new(Directory::open(database.snapshot()?.connect()?)?);
+            let mut next = state.next(true)?;
+            next.decide(|draft| auth::store(draft, change))?;
             let mut chunks = event::FlowChunks::new(&[])?;
             chunks.append_change(change)?;
-            let bytes = state.finish(chunks, changes)?;
-            let prepared = state.prepared(bytes)?;
+            let prepared = state.finish(chunks, next)?;
             this.advance(prepared)
         })
     }
-    /// Advance past an event of no command but these changes.
-    fn seal(&mut self, changes: rows::Changes) -> Result<Prepared> {
-        let bytes = self.state.finish(event::FlowChunks::new(&[])?, changes)?;
-        let prepared = self.state.prepared(bytes)?;
-        self.advance(prepared)
+    /// Advance past an event of no command but what this rule changes.
+    fn seal(
+        &mut self,
+        rule: impl FnOnce(&mut store::Draft<Rows>) -> Result<()>,
+    ) -> Result<Prepared> {
+        self.transaction(|this| {
+            let mut next = this.state.next(false)?;
+            next.decide(rule)?;
+            let prepared = (this.state).finish(event::FlowChunks::new(&[])?, next)?;
+            this.advance(prepared)
+        })
     }
-    /// Advance past an event that the databases already include.
+    fn seal_changes(&mut self, changes: Changes) -> Result<Prepared> {
+        self.transaction(|this| {
+            let mut next = this.state.next(false)?;
+            next.changes.then(changes)?;
+            let prepared = (this.state).finish(event::FlowChunks::new(&[])?, next)?;
+            this.advance(prepared)
+        })
+    }
+    /// Advance past an event whose rows are there.
     fn advance(&mut self, prepared: Prepared) -> Result<Prepared> {
         self.state.coordinate += event::coordinate_length(&prepared.bytes)?;
         self.state.milestone = prepared.milestone.clone();
@@ -659,9 +604,7 @@ impl Prepared {
                 auth: self.auth.clone(),
                 summary: self.summary.clone(),
             },
-            view: self.view.clone(),
-            kernel_view: self.kernel_view.clone(),
-            auth_view: self.auth_view.clone(),
+            rows: self.rows.clone(),
             spool: self.spool.clone(),
             touched: self.touched.clone(),
             feeds: self.feeds.clone(),
@@ -717,75 +660,118 @@ impl State {
             summary: self.summary.clone(),
         }
     }
-    /// See to it that there are databases.
-    pub fn open(&mut self) -> Result<()> {
-        use crate::{kernel, turso};
-        for (database, name, schema) in [
-            (&mut self.database, turso::ID, turso::SCHEMA),
-            (&mut self.kernel_database, kernel::ID, &kernel::schema()),
-        ] {
-            if database.is_none() {
-                *database = Some(Writer::genesis(name, schema)?);
-            }
-        }
-        Ok(())
-    }
-    pub fn snapshot(&mut self) -> Result<Option<Snapshot>> {
+    pub fn snapshot(&self) -> Result<Option<Snapshot>> {
         if self.milestone == 0u8.into() {
             return Ok(None);
         }
-        let database = self.settled()?.context("no database")?;
-        let kernel = self.kernel_database.as_ref().context("no database")?;
-        let auth = self.auth_database.as_ref();
+        let rows = self.rows();
         Ok(Some(Snapshot {
             prefix: self.prefix(),
-            view: database.snapshot()?,
-            kernel_view: kernel.snapshot()?,
-            auth_view: auth.map(Writer::snapshot).transpose()?,
+            activity: crate::kernel::activity(&rows)?,
+            rows,
             // Another event may have been prepared here, and dropped.
             spool: self.spool.until(&self.coordinate),
             touched: self.touched.clone(),
             feeds: self.recent.index(),
-            activity: crate::kernel::activity(&kernel.rows())?,
         }))
     }
     pub fn into_stager(self) -> Stager {
-        Stager { state: self }
+        Stager {
+            published: (self.milestone.clone(), self.coordinate.clone()),
+            state: self,
+        }
     }
-    /// Forget events that these backups cover.
-    fn cover(&mut self, backups: &[crate::kernel::Commit]) -> Result<()> {
-        if let Some(last) = backups.last() {
-            let coordinate = last.graph.coordinate.parse()?;
+    /// Forget events that a backup covers: no server needs them.
+    fn cover(&mut self, coordinate: Option<BigUint>) {
+        if let Some(coordinate) = coordinate {
             self.spool.covered(&coordinate);
             self.recent.covered(&coordinate);
         }
-        Ok(())
     }
-    /// The next event, of `chunks` and what they change.
-    pub(crate) fn finish(
+    /// Have files keep what is published by now, if enough waits.
+    fn settle(&mut self, (milestone, coordinate): &(BigUint, BigUint)) -> Result<()> {
+        ensure!(*milestone <= self.milestone, "an event that isn't here");
+        let left = usize::try_from(&self.milestone - milestone)?;
+        // What a server starts with doesn't wait.
+        self.database.settle(left.min(self.database.waiting()))?;
+        self.recent.settle(coordinate)
+    }
+    /// The next event, before any rule has changed anything. `auth` says whether it is about keys or grants.
+    fn next(&self, auth: bool) -> Result<Next> {
+        let mut rows = self.rows();
+        let mut changes = Changes::default();
+        for group in collections::groups(auth) {
+            if rows.changed(group)?.is_none() {
+                changes.then(collections::genesis(group)?)?;
+            }
+        }
+        if !changes.schema.is_empty() {
+            let edits = collections::edits(&rows, &(&self.milestone + 1u8), &changes)?;
+            rows = rows.with(Arc::new(edits));
+        }
+        Ok(Next { rows, changes })
+    }
+    /// The next event, of `chunks` and a draft, whose rows say that its markers are at `locations`.
+    #[cfg(test)]
+    pub(crate) fn event_at(
         &mut self,
         chunks: event::FlowChunks,
-        mut changes: rows::Changes,
+        draft: &Draft,
+        locations: &[event::BlobRange],
     ) -> Result<Vec<u8>> {
-        let activity = (&self.milestone + 1u8).to_string();
-        let kernel = self.kernel_database.as_mut().unwrap();
-        changes.then(kernel.decide(&self.milestone, |draft| {
-            crate::kernel::be_active(draft, &activity)
-        })?)?;
-        let rows = self.ingest_rows(changes)?;
-        chunks.finish(&rows, &[], &self.coordinate)
+        let (mut next, at) = (self.next(false)?, crate::cleanup::now()?);
+        let milestone = &self.milestone + 1u8;
+        next.decide(|rows| draft.decide(rows, &milestone, locations, &at))?;
+        Ok(self.finish(chunks, next)?.bytes)
     }
-    /// The next event's `ingestrows`.
-    fn ingest_rows(&mut self, changes: rows::Changes) -> Result<Vec<u8>> {
-        let after = self.summary.after(&changes)?;
-        let event = rows::Event {
-            milestone: &self.milestone + 1u8,
+    /// The next event, of `chunks` and what they change, which shows that someone is at work.
+    fn finish(&mut self, chunks: event::FlowChunks, mut next: Next) -> Result<Prepared> {
+        let milestone = (&self.milestone + 1u8).to_string();
+        next.decide(|draft| crate::kernel::be_active(draft, &milestone))?;
+        self.make(chunks, &[], next.changes)
+    }
+    /// The next event, which has these changes.
+    fn make(
+        &mut self,
+        chunks: event::FlowChunks,
+        kernels: &[crate::kernel::Commit],
+        changes: Changes,
+    ) -> Result<Prepared> {
+        let milestone = &self.milestone + 1u8;
+        let edits = collections::edits(&self.rows(), &milestone, &changes)?;
+        let summary = self.summary.after(&changes)?;
+        let rows = rows::Event {
+            milestone: milestone.clone(),
             parent: self.head.clone(),
             changes,
         };
-        let bytes = event.encode(&after)?;
-        self.summary = after;
-        Ok(bytes)
+        let bytes = chunks.finish(&rows.encode(&summary)?, kernels, &self.coordinate)?;
+        self.spool
+            .put(&self.coordinate, event::coordinate_bytes(&bytes)?)?;
+        self.touched.put(&milestone, Default::default());
+        self.database.push(Arc::new(edits));
+        self.summary = summary;
+        let rows = self.rows();
+        self.auth = Arc::new(self.auth.at(&rows)?);
+        let prepared = Prepared {
+            crc32c_base: self.crc32c,
+            crc32c: crate::checksum::event(self.crc32c, &bytes)?,
+            milestone,
+            parent: self.head.clone(),
+            digest: event::entry_digest(&bytes)?,
+            bytes,
+            activity: crate::kernel::activity(&rows)?,
+            rows,
+            spool: self.spool.clone(),
+            touched: self.touched.clone(),
+            feeds: self.recent.index(),
+            auth: self.auth.clone(),
+            summary: self.summary.clone(),
+        };
+        // That its rows are all that changed takes long to see.
+        #[cfg(test)]
+        prepared.snapshot().recount().unwrap();
+        Ok(prepared)
     }
     fn prepare_draft(&mut self, draft: &Draft) -> Result<Prepared> {
         ensure!(!draft.commands().is_empty(), "empty command batch");
@@ -795,72 +781,30 @@ impl State {
             self.milestone == 0u8.into() || self.head.is_some(),
             "missing predecessor event digest"
         );
-        self.open()?;
         let mut chunks = event::FlowChunks::new(&[])?;
         let mut starts = vec![];
         for command in draft.commands() {
             starts.push(chunks.append_command(command)?);
         }
-        let entries = draft.entries(&self.coordinate, &starts);
-        let mut recent = std::mem::take(&mut self.recent);
-        let done = beside(&mut recent, &entries, |_| {
-            let database = self.database.as_mut().unwrap();
-            let changes = database.prepare_batch(&self.milestone, draft, chunks.ranges())?;
-            self.finish(chunks, changes)
-        });
-        self.recent = recent;
-        let mut prepared = self.prepared(done?)?;
+        let mut next = self.next(false)?;
+        let at = crate::cleanup::now()?;
+        next.decide(|rows| draft.decide(rows, &milestone, chunks.ranges(), &at))?;
+        self.recent.add(&draft.entries(&self.coordinate, &starts));
+        let mut prepared = self.finish(chunks, next)?;
         let appended = draft.appended().cloned();
         self.touched.put(&milestone, appended.collect());
         prepared.touched = self.touched.clone();
         Ok(prepared)
     }
-    /// The next event, with the databases as they are after it.
-    fn prepared(&mut self, bytes: Vec<u8>) -> Result<Prepared> {
-        let milestone = &self.milestone + 1u8;
-        self.spool
-            .put(&self.coordinate, event::coordinate_bytes(&bytes)?)?;
-        self.touched.put(&milestone, Default::default());
-        let kernel = self.kernel_database.as_ref().unwrap();
-        let auth = self.auth_database.as_ref();
-        let prepared = Prepared {
-            crc32c_base: self.crc32c,
-            crc32c: crate::checksum::event(self.crc32c, &bytes)?,
-            milestone,
-            parent: self.head.clone(),
-            digest: event::entry_digest(&bytes)?,
-            bytes,
-            view: self.database.as_ref().unwrap().snapshot()?,
-            kernel_view: kernel.snapshot()?,
-            auth_view: auth.map(Writer::snapshot).transpose()?,
-            spool: self.spool.clone(),
-            touched: self.touched.clone(),
-            feeds: self.recent.index(),
-            auth: self.auth.clone(),
-            summary: self.summary.clone(),
-            activity: crate::kernel::activity(&kernel.rows())?,
-        };
-        // That its rows are all that changed takes long to see.
-        #[cfg(test)]
-        prepared.snapshot().recount().unwrap();
-        Ok(prepared)
-    }
     /// Replay the next event, or change nothing.
     pub fn apply_entry(&mut self, milestone: BigUint, bytes: &[u8]) -> Result<()> {
-        let applied = self.apply_event(milestone, bytes);
-        if applied.is_err() {
-            self.recent.undo(&self.coordinate)?;
-        }
-        applied
-    }
-    fn apply_event(&mut self, milestone: BigUint, bytes: &[u8]) -> Result<()> {
         ensure!(milestone == &self.milestone + 1u8, "Timeline Milestone gap");
         ensure!(
             event::coordinate(bytes)? == self.coordinate,
             "Timeline byte coordinate gap"
         );
-        // Whoever prepared an event that isn't published can't go on with another.
-        self.settled()?;
+        // Whoever replays has only what is published.
+        self.settle(&(self.milestone.clone(), self.coordinate.clone()))?;
         let crc32c = crate::checksum::event(self.crc32c, bytes)?;
         self.spool
             .put(&self.coordinate, event::coordinate_bytes(bytes)?)?;
@@ -871,9 +815,9 @@ impl State {
             change,
             rows,
         } = event::decode_entry(bytes)?;
-        let (rows, summary) = rows::Event::decode(&rows, &self.summary)?;
+        let (event, summary) = rows::Event::decode(&rows, &self.summary)?;
         ensure!(
-            rows.milestone == milestone && rows.parent == self.head,
+            event.milestone == milestone && event.parent == self.head,
             "rows of another event"
         );
         let (starts, commands): (Vec<_>, _) = commands.into_iter().unzip();
@@ -887,24 +831,43 @@ impl State {
             kernels: &kernels,
             change: change.as_ref(),
         };
-        let mut recent = std::mem::take(&mut self.recent);
-        let done = beside(&mut recent, &entries, |indexed| {
-            self.ingest(&rows.changes, checks, indexed)
-        });
-        self.recent = recent;
-        done?;
+        let rows = self.rows();
+        collections::validate(&rows, &event.changes, change.is_some())?;
+        let edits = Arc::new(collections::edits(&rows, &milestone, &event.changes)?);
+        let rows = rows.with(edits.clone());
+        let auth = Arc::new(self.auth.at(&rows)?);
+        checks.hold(&rows, &self.auth, &auth)?;
+        let (length, head) = (
+            event::coordinate_length(bytes)?,
+            event::entry_digest(bytes)?,
+        );
+        let covered = covered(&kernels)?;
+        // Nothing fails from here on.
+        self.recent.add(&entries);
+        self.database.push(edits);
+        self.auth = auth;
         self.summary = summary;
-        #[cfg(test)]
-        assert_eq!(self.count_rows()?, self.summary, "rows that no event has");
+        self.touched.put(&milestone, flows);
         self.milestone = milestone;
         self.crc32c = crc32c;
-        self.coordinate += event::coordinate_length(bytes)?;
-        self.head = Some(event::entry_digest(bytes)?);
-        self.touched.put(&self.milestone, flows);
-        self.cover(&kernels)
+        self.coordinate += length;
+        self.head = Some(head);
+        self.cover(covered);
+        #[cfg(test)]
+        assert_eq!(
+            collections::summarize(&self.rows())?,
+            self.summary,
+            "rows that no event has"
+        );
+        Ok(())
     }
 }
 
+/// Where the last of these backups ends.
+fn covered(backups: &[crate::kernel::Commit]) -> Result<Option<BigUint>> {
+    let last = backups.last().map(|backup| backup.graph.coordinate.parse());
+    Ok(last.transpose()?)
+}
 /// What an event says of itself, that its rows have to agree with.
 struct Checks<'a> {
     milestone: &'a BigUint,
@@ -914,87 +877,37 @@ struct Checks<'a> {
     change: Option<&'a Change>,
 }
 impl Checks<'_> {
-    /// Check what the event makes of its databases, before anyone else can read it.
-    fn hold(&self, databases: &[&mut Writer], auth: &Directory) -> Result<()> {
-        self.draft.verify(databases[0])?;
-        validate_locations(databases[0], self.milestone, self.ranges)?;
+    /// Check what the event makes of the rows, before anyone else can read it.
+    fn hold(&self, rows: &Rows, before: &Directory, after: &Directory) -> Result<()> {
+        self.draft.verify(rows)?;
+        validate_locations(rows, self.milestone, self.ranges)?;
         for command in self.kernels {
             let vp = Viewpoint::parse(&command.viewpoint)?;
-            let index = crate::kernel::roots::Index::get(&databases[1].rows(), &vp)?;
+            let index = crate::kernel::roots::Index::get(rows, &vp)?;
             let stated = crate::kernel::roots::Index::from_command(command, self.milestone)?;
             ensure!(index == Some(stated), "recovered commitkernel mismatch");
         }
-        if let Some(change) = self.change {
-            let after = Directory::open(databases[2].connection().clone())?;
-            ensure!(
-                after.milestone == *self.milestone && auth.led_to(change, &after)?,
-                "recovered auth state mismatch"
-            );
-        }
+        let sound = match self.change {
+            // It may say what is there already, and then changes nothing.
+            Some(change) => before.led_to(change, after)?,
+            None => after.milestone != *self.milestone,
+        };
+        ensure!(sound, "recovered auth state mismatch");
         Ok(())
     }
 }
 
-impl State {
-    /// Change the rows as an event did in each database, or if it doesn't hold in none.
-    fn ingest(&mut self, changes: &rows::Changes, checks: Checks, indexed: Indexed) -> Result<()> {
-        self.open()?;
-        let first = checks.change.is_some() && self.auth_database.is_none();
-        if first {
-            self.auth_database = Some(auth_genesis()?);
-        }
-        let done = self.ingest_together(changes, checks, indexed);
-        if first && done.is_err() {
-            self.auth_database = None;
-        }
-        done
-    }
-    fn ingest_together(
-        &mut self,
-        changes: &rows::Changes,
-        checks: Checks,
-        indexed: Indexed,
-    ) -> Result<()> {
-        let auth = self.auth_database.as_mut();
-        let mut databases: Vec<_> = [&mut self.database, &mut self.kernel_database]
-            .into_iter()
-            .flatten()
-            .chain(auth.filter(|_| checks.change.is_some()))
-            .collect();
-        crate::turso::rows::validate(changes, &databases)?;
-        let made = (databases.iter())
-            .try_for_each(|database| database.follow(checks.milestone, changes))
-            .and_then(|()| checks.hold(&databases, &self.auth))
-            .and_then(|()| indexed());
-        if made.is_err() {
-            databases.iter().for_each(|database| database.undo());
-            return made;
-        }
-        // If one can't keep them, another may have.
-        self.stopped = true;
-        for database in &mut databases {
-            database.keep(checks.milestone, changes.rows.len())?;
-        }
-        if checks.change.is_some() {
-            self.auth = Arc::new(Directory::open(databases[2].snapshot()?.connect()?)?);
-        }
-        self.stopped = false;
-        Ok(())
-    }
-    /// Count every row, as its databases have them.
-    pub(crate) fn summarized(mut self) -> Result<Self> {
-        self.summary = self.count_rows()?;
-        Ok(self)
-    }
-    fn count_rows(&self) -> Result<Summary> {
-        let databases = [&self.database, &self.kernel_database, &self.auth_database];
-        let mut summary = Summary::default();
-        // One that no event has changed has only what the next will say.
-        let known = databases.into_iter().flatten().filter(|it| !it.is_new());
-        for it in known {
-            summary = crate::turso::rows::summarize(summary, it.name(), it.connection())?;
-        }
-        Ok(summary)
+/// An event that is being made: the rows as it finds them, with what its first adds, and all that it changes.
+struct Next {
+    rows: Rows,
+    changes: Changes,
+}
+impl Next {
+    /// Have a rule make more changes, to other rows than any before it.
+    fn decide(&mut self, rule: impl FnOnce(&mut store::Draft<Rows>) -> Result<()>) -> Result<()> {
+        let mut draft = store::Draft::over(&self.rows);
+        rule(&mut draft)?;
+        self.changes.then(draft.finish())
     }
 }
 
@@ -1011,7 +924,7 @@ impl Before for State {
     }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
         let recent = self.recent.index();
-        self.rows(|rows| crate::flow_orders::strength_since(rows, &recent, flow, event))
+        crate::flow_orders::strength_since(&self.rows(), &recent, flow, event)
     }
 }
 impl Before for Stager {
@@ -1029,42 +942,11 @@ impl Before for Stager {
     }
 }
 
-/// Waits until the index of recent events has the next one.
-type Indexed<'a> = &'a mut dyn FnMut() -> Result<()>;
-/// Do `main` as `recent` takes `entries`, if any. Either may fail both, so if `main` can't be
-/// undone, it has to wait before it ends.
-fn beside<T>(
-    recent: &mut Recent,
-    entries: &[feeds::Entry],
-    main: impl FnOnce(Indexed) -> Result<T>,
-) -> Result<T> {
-    if entries.is_empty() {
-        return main(&mut || Ok(()));
-    }
-    std::thread::scope(|scope| {
-        let mut adding = Some(scope.spawn(|| recent.add(entries)));
-        let mut indexed = || match adding.take() {
-            Some(adding) => adding
-                .join()
-                .map_err(|_| anyhow::anyhow!("indexing recent events panicked"))?,
-            None => Ok(()),
-        };
-        let done = main(&mut indexed);
-        indexed().and(done)
-    })
-}
-fn auth_genesis() -> Result<Writer> {
-    Writer::genesis(auth::ID, auth::SCHEMA)
-}
-fn validate_locations(
-    state: &crate::turso::State,
-    milestone: &BigUint,
-    ranges: &[event::BlobRange],
-) -> Result<()> {
+fn validate_locations(rows: &Rows, milestone: &BigUint, ranges: &[event::BlobRange]) -> Result<()> {
     for range in ranges {
         ensure!(
-            state.location(&range.flow, &range.viewpoint)?
-                == Some(crate::turso::Location {
+            commits::location(rows, &range.flow, &range.viewpoint)?
+                == Some(Location {
                     upstream: milestone.clone(),
                     offset: range.offset,
                     length: range.length,
@@ -1128,7 +1010,8 @@ pub async fn recover_with(bucket: &Site, config: crate::recovery::Config) -> Res
     advance(bucket, &mut state).await?;
     // Reading every row takes long.
     if cfg!(debug_assertions) {
-        assert_eq!(state.count_rows()?, state.summary, "rows that no event has");
+        let counted = collections::summarize(&state.rows())?;
+        assert_eq!(counted, state.summary, "rows that no event has");
     }
     Ok(state)
 }
@@ -1222,14 +1105,6 @@ async fn advance_from(
     Ok(())
 }
 
-/// A database as a backup of `view` has it.
-#[cfg(test)]
-fn loaded(view: &Arc<crate::turso::cow::View>) -> Result<Writer> {
-    let name = std::path::Path::new(view.path()).file_name().unwrap();
-    let name = name.to_str().unwrap();
-    Writer::resume(crate::turso::State::named(name, &view.image()?)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,23 +1188,7 @@ mod tests {
         }
         // Pins outlive many more checkpoints, with page growth and repeated updates.
         for snapshot in checkpoints {
-            let image = snapshot.view.image()?;
-            let (mut file, digest) = snapshot.view.export()?;
-            let mut exported = vec![];
-            std::io::Seek::rewind(&mut file)?;
-            std::io::Read::read_to_end(&mut file, &mut exported)?;
-            assert_eq!(exported, image);
-            assert_eq!(digest, event::digest(&image));
-            let mut recovered = State {
-                milestone: snapshot.prefix.milestone.clone(),
-                coordinate: snapshot.prefix.coordinate.clone(),
-                crc32c: snapshot.prefix.crc32c,
-                head: snapshot.prefix.digest.clone(),
-                database: Some(loaded(&snapshot.view)?),
-                kernel_database: Some(loaded(&snapshot.kernel_view)?),
-                ..Default::default()
-            }
-            .summarized()?;
+            let mut recovered = snapshot.load()?;
             let start: usize = recovered.milestone.to_string().parse()?;
             for (i, bytes) in entries.iter().enumerate().skip(start) {
                 recovered.apply_entry((i + 1).into(), bytes)?;
@@ -1340,36 +1199,20 @@ mod tests {
     }
 
     #[test]
-    fn a_follower_that_leads_goes_on_in_its_files() -> Result<()> {
-        let files = |snapshot: &Snapshot| -> Vec<_> {
-            [&snapshot.view, &snapshot.kernel_view]
-                .map(|v| v.path().to_owned())
-                .into()
-        };
-        let mut leader = State::default().into_stager();
-        let mut follower = State::default();
-        let mut seen = std::collections::BTreeSet::new();
-        for n in 0..4u32 {
+    fn servers_take_turns_to_lead() -> Result<()> {
+        let [mut leader, mut other] = [(); 2].map(|()| State::default().into_stager());
+        for n in 1..=12u32 {
             let event = leader.prepare(vec![event::FlowCommand {
-                markers: BTreeMap::from([("flow".into(), marker(&(n + 1).to_string()))]),
+                markers: BTreeMap::from([("flow".into(), marker(&n.to_string()))]),
             }])?;
-            follower.apply_entry((n + 1).into(), event.bytes())?;
-            seen.insert(files(&follower.snapshot()?.unwrap()));
+            other.state.apply_entry(n.into(), event.bytes())?;
+            assert_eq!(leader.prefix(), other.prefix());
+            leader.published(&other.prefix());
+            other.published(&leader.prefix());
+            if n % 5 != 0 {
+                std::mem::swap(&mut leader, &mut other);
+            }
         }
-        let mut follower = follower.into_stager();
-        let next = vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker("5"))]),
-        }];
-        let event = follower.prepare(next)?;
-        seen.insert(files(&event.snapshot()));
-        assert_eq!(seen.len(), 1, "a database was copied to another file");
-        // The former leader follows, then leads again.
-        leader.state.apply_entry(5u8.into(), event.bytes())?;
-        let event = leader.prepare(vec![event::FlowCommand {
-            markers: BTreeMap::from([("flow".into(), marker("6"))]),
-        }])?;
-        follower.state.apply_entry(6u8.into(), event.bytes())?;
-        assert_eq!(leader.prefix(), follower.prefix());
         Ok(())
     }
 
@@ -1427,6 +1270,10 @@ mod tests {
 #[cfg(test)]
 mod group_tests {
     use super::*;
+    use crate::{
+        store::{Record, texts},
+        testing::{Table, all},
+    };
     use std::collections::BTreeMap;
     /// A server that repeats uncertain writes gives up at once where nothing can be published.
     #[test]
@@ -1472,95 +1319,43 @@ mod group_tests {
             )]),
         }
     }
+    /// Whatever fails while events are made, and however many were, those before it stay.
     #[test]
-    fn partial_local_commits_restore_every_database_without_object_storage() -> Result<()> {
-        for (phase, reverse) in (0..4).flat_map(|phase| [(phase, false), (phase, true)]) {
-            let mut stager = State::default().into_stager();
-            let first = stager.prepare(vec![command("1")])?;
-            let prefix = stager.prefix();
-            let primary = stager.state.database.as_ref().unwrap().snapshot()?;
-            let kernel = stager.state.kernel_database.as_ref().unwrap().snapshot()?;
-            let a = primary.image()?;
-            let b = kernel.image()?;
-            let failure: Result<()> = stager.transaction(|this| {
-                let s = &mut this.state;
-                let (first, second) = if reverse {
-                    (
-                        s.kernel_database.as_mut().unwrap(),
-                        s.database.as_mut().unwrap(),
-                    )
-                } else {
-                    (
-                        s.database.as_mut().unwrap(),
-                        s.kernel_database.as_mut().unwrap(),
-                    )
-                };
-                first.decide(&s.milestone, |_| Ok(()))?;
-                ensure!(phase != 0, "after the first");
-                second.decide(&s.milestone, |draft| {
-                    let flow = commits::flow("another", &Viewpoint::default());
-                    ensure!(
-                        phase != 1,
-                        "before the second changes {:?}",
-                        draft.put(flow?)
-                    );
-                    Ok(())
-                })?;
-                if phase == 2 {
-                    first.snapshot()?;
+    fn what_fails_takes_back_every_event_that_it_made() -> Result<()> {
+        for made in 0..3u8 {
+            for published in [false, true] {
+                let mut stager = State::default().into_stager();
+                let first = stager.prepare(vec![command("1")])?;
+                let prefix = stager.prefix();
+                if published {
+                    stager.published(&prefix);
                 }
-                anyhow::bail!("after both")
-            });
-            assert!(failure.is_err());
-            assert!(!stager.poisoned());
-            assert_eq!(stager.prefix(), prefix);
-            assert_eq!(stager.state.database.as_ref().unwrap().image()?, a);
-            assert_eq!(stager.state.kernel_database.as_ref().unwrap().image()?, b);
-            assert_eq!(primary.image()?, a);
-            assert_eq!(kernel.image()?, b);
-            // The earlier prepared group is preserved; the rejected group consumes no position.
-            let second = stager.prepare(vec![command("2")])?;
-            let mut recovered = State::default();
-            recovered.apply_entry(1u8.into(), first.bytes())?;
-            recovered.apply_entry(2u8.into(), second.bytes())?;
-            assert_eq!(recovered.latest("group")?.unwrap().decimal(), "2");
-            assert_eq!(recovered.prefix(), stager.prefix());
-        }
-        Ok(())
-    }
-    #[test]
-    fn checkpoint_io_failure_restores_the_pair_and_reopens_clean_sidecars() -> Result<()> {
-        let mut stager = State::default().into_stager();
-        stager.prepare(vec![command("1")])?;
-        let prefix = stager.prefix();
-        let before = stager.state.database.as_ref().unwrap().image()?;
-        let companion = stager.state.kernel_database.as_ref().unwrap().image()?;
-        let failure: Result<()> = stager.transaction(|this| {
-            let state = &mut this.state;
-            state.database.as_ref().unwrap().fail_checkpoint_after(1);
-            state
-                .database
-                .as_mut()
-                .unwrap()
-                .decide(&state.milestone, |draft| {
-                    for n in 0..500 {
-                        let flow = format!("growth-{n}-{}", "x".repeat(128));
-                        draft.put(commits::flow(&flow, &Viewpoint::first())?)?;
+                let before = first.snapshot();
+                let failure = stager.transaction(|this| {
+                    for n in 0..made {
+                        this.prepare(vec![command(&(n + 2).to_string())])?;
                     }
-                    Ok(())
-                })?;
-            state.database.as_ref().unwrap().snapshot().map(drop)
-        });
-        let failure = failure.unwrap_err().to_string();
-        assert!(failure.contains("injected"), "{failure}");
-        assert_eq!(stager.prefix(), prefix);
-        assert!(!stager.poisoned());
-        assert_eq!(stager.state.database.as_ref().unwrap().image()?, before);
-        assert_eq!(
-            stager.state.kernel_database.as_ref().unwrap().image()?,
-            companion
-        );
-        stager.prepare(vec![command("2")])?;
+                    let mut next = this.state.next(false)?;
+                    next.decide(|draft| {
+                        draft.put(commits::flow("another", &Viewpoint::default())?)?;
+                        anyhow::bail!("within a rule")
+                    })
+                });
+                assert!(failure.is_err());
+                assert_eq!(stager.prefix(), prefix);
+                for snapshot in [&before, &stager.state.snapshot()?.unwrap()] {
+                    assert_eq!(snapshot.prefix, prefix);
+                    snapshot.recount()?;
+                }
+                // The next takes the place of what failed.
+                let second = stager.prepare(vec![command("2")])?;
+                let mut recovered = State::default();
+                recovered.apply_entry(1u8.into(), first.bytes())?;
+                recovered.apply_entry(2u8.into(), second.bytes())?;
+                assert_eq!(recovered.latest("group")?.unwrap().decimal(), "2");
+                assert_eq!(recovered.prefix(), stager.prefix());
+            }
+        }
         Ok(())
     }
     /// A deltaflow event that is rolled back, or refused by whoever replays it, leaves
@@ -1607,7 +1402,7 @@ mod group_tests {
         let first = leader.prepare_batch(&first)?;
         let second = draft(&mut leader, 2, 2)?;
         let failed = leader.fail(|this| this.prepare_batch(&second).map(drop));
-        assert!(failed.is_err() && !leader.poisoned());
+        assert!(failed.is_err());
         assert_eq!(recent(&mut leader.state)?, [[1]]);
         let second = leader.prepare_batch(&second)?;
         assert_eq!(recent(&mut leader.state)?, [[1], [2]]);
@@ -1632,19 +1427,9 @@ mod group_tests {
         assert_eq!(recent(&mut follower)?, [[1], [2]]);
         Ok(())
     }
+    /// An event that is refused changes nothing, nor how the right one applies.
     #[test]
-    fn an_empty_live_observer_can_adopt_the_first_database_group() -> Result<()> {
-        let mut observer = State::default();
-        observer.open()?;
-        let first = State::default().into_stager().prepare(vec![command("1")])?;
-        observer.apply_entry(1u8.into(), first.bytes())?;
-        assert_eq!(observer.latest("group")?.unwrap().decimal(), "1");
-        assert_eq!(observer.kernel_database.as_ref().unwrap().milestone()?, "1");
-        Ok(())
-    }
-    /// An event that doesn't hold in one database changes none of them, nor how the right one applies.
-    #[test]
-    fn a_refused_event_changes_no_database() -> Result<()> {
+    fn a_refused_event_changes_nothing() -> Result<()> {
         let mut stager = State::default().into_stager();
         let mut state = State::default();
         let first = stager.prepare(vec![command("1")])?;
@@ -1653,12 +1438,11 @@ mod group_tests {
             let prefix = state.prefix();
             let entry = event::decode_entry(event.bytes())?;
             let (rows, _) = rows::Event::decode(&entry.rows, &state.summary)?;
-            // What only `kernel.turso` refuses, after `default.turso` has taken its rows.
+            // One row isn't what it says was there.
             let mut bad = rows.clone();
-            let kernel = (20, vec![rows::Value::Int(1)]);
-            let (_, new) = bad.changes.rows.remove(&kernel).unwrap();
-            let kernel = (20, vec![rows::Value::Int(2)]);
-            bad.changes.rows.insert(kernel, (None, new));
+            let state_of_basin = (20, vec![rows::Value::Int(1)]);
+            let row = bad.changes.rows.get_mut(&state_of_basin).unwrap();
+            row.0 = row.1.clone();
             let mut chunks = event::FlowChunks::new(&[])?;
             for (_, command) in &entry.commands {
                 chunks.append_command(command)?;
@@ -1667,65 +1451,26 @@ mod group_tests {
             let bad = chunks.finish(&bad, &[], &prefix.coordinate)?;
             assert!(state.apply_entry(milestone.into(), &bad).is_err());
             assert_eq!(state.prefix(), prefix);
-            assert_eq!(state.count_rows()?, state.summary);
+            assert_eq!(collections::summarize(&state.rows())?, state.summary);
             state.apply_entry(milestone.into(), event.bytes())?;
         }
         assert_eq!(state.prefix(), stager.prefix());
         Ok(())
     }
-    /// An event that the index of recent events can't take changes nothing, and can be replayed
-    /// again.
-    #[test]
-    fn an_event_without_its_index_changes_no_database() -> Result<()> {
-        use crate::deltaflow::{Append, Request, encode};
-        let mut stager = State::default().into_stager();
-        let created = crate::batch::tests::create(&mut stager, &["a"])?;
-        let mut state = State::default();
-        state.apply_entry(1u8.into(), created.bytes())?;
-        let append = Append {
-            update: b"id".to_vec(),
-            events: vec![crate::envbuf::nest(&crate::envbuf::wrap(b"event")?)?],
-            ..Default::default()
-        };
-        let request = Request::decode(encode(&BTreeMap::from([("a".into(), append)]))?)?;
-        let mut draft = Draft::default();
-        assert_eq!(
-            draft.append(request, &stager)?,
-            crate::batch::Verdict::Accepted
-        );
-        let event = stager.prepare_batch(&draft)?;
-
-        let prefix = state.prefix();
-        // The index has it already, as it never does.
-        let entries = draft.entries(&state.coordinate, &[0]);
-        state.recent.add(&entries)?;
-        assert!(state.apply_entry(2u8.into(), event.bytes()).is_err());
-        assert_eq!(state.prefix(), prefix);
-        assert_eq!(state.count_rows()?, state.summary);
-        state.apply_entry(2u8.into(), event.bytes())?;
-        assert_eq!(state.prefix(), stager.prefix());
-        Ok(())
-    }
     /// A server's state, but at a later Milestone, and with other rows than its events made.
-    fn altered(stager: &Stager, milestone: &BigUint, sql: &str) -> Result<State> {
-        let alter = |database: &Option<Writer>, sql: &str| -> Result<Option<Writer>> {
-            let mut database = loaded(&database.as_ref().unwrap().snapshot()?)?;
-            database.follow(milestone, &Default::default())?;
-            database.connection().execute(sql)?;
-            database.keep(milestone, 1)?;
-            Ok(Some(database))
-        };
+    fn altered(
+        stager: &Stager,
+        milestone: &BigUint,
+        change: impl Fn(&Table) -> Result<()>,
+    ) -> Result<State> {
+        let table = Table::of(&stager.state.rows())?;
+        change(&table)?;
+        let rows = table.rows();
+        let later = collections::edits(&rows, milestone, &Default::default())?;
+        let (image, _) = collections::copy(&rows.with(Arc::new(later)))?;
         let prefix = stager.prefix();
-        Ok(State {
-            database: alter(&stager.state.database, sql)?,
-            kernel_database: alter(&stager.state.kernel_database, "")?,
-            milestone: milestone.clone(),
-            summary: prefix.summary,
-            head: prefix.digest,
-            coordinate: prefix.coordinate,
-            crc32c: prefix.crc32c,
-            ..State::default()
-        })
+        let at = (milestone.clone(), prefix.coordinate);
+        State::load(image, at, prefix.crc32c, prefix.digest.unwrap())
     }
     /// A server whose rows aren't those that its events made can't go on as if they were.
     #[test]
@@ -1733,11 +1478,14 @@ mod group_tests {
         let mut stager = State::default().into_stager();
         stager.prepare(vec![command("1")])?;
         let now = 2u8.into();
-        let mut leader = altered(&stager, &now, "")?.into_stager();
-        let mut same = altered(&stager, &now, "")?;
+        let mut leader = altered(&stager, &now, |_| Ok(()))?.into_stager();
+        let mut same = altered(&stager, &now, |_| Ok(()))?;
         // Of a row that changes, its other fields have to be the same too.
-        let sql = "UPDATE flows SET revision='another'";
-        let mut other = altered(&stager, &now, sql)?;
+        let mut other = altered(&stager, &now, |table| {
+            table.each("flows", |flow| flow.set("revision", "another"))
+        })?;
+        // It doesn't know.
+        other.summary = same.summary.clone();
         let event = leader.prepare(vec![command("2")])?.bytes().to_vec();
         same.apply_entry(3u8.into(), &event)?;
         let refused = other.apply_entry(3u8.into(), &event).unwrap_err();
@@ -1754,22 +1502,35 @@ mod group_tests {
         stager.prepare(vec![command("1")])?;
         let huge = BigUint::from(1u8) << 256usize;
         let place = lexidecimal::encode(&huge.clone().into());
-        let sql = format!(
-            "UPDATE flows SET viewpoint='{huge}'; UPDATE marker_ranges SET downstream='{place}', upstream='{place}'"
-        );
-        let [leader, mut follower] =
-            [(); 2].map(|()| altered(&stager, &huge, &sql).unwrap().summarized().unwrap());
+        // A marker's place is its key, so it has to be made anew.
+        let raise = |table: &Table| {
+            table.each("flows", |flow| flow.set("viewpoint", &huge.to_string()))?;
+            table.decide(|draft| {
+                for marker in all(draft, "marker_ranges")? {
+                    let mut moved = Record::new("marker_ranges", texts(["group", &place]))?;
+                    moved.row = marker.row.clone();
+                    moved.set("upstream", &place)?;
+                    draft.delete(&marker)?;
+                    draft.put(moved)?;
+                }
+                Ok(())
+            })
+        };
+        let [leader, mut follower] = [(); 2].map(|()| altered(&stager, &huge, raise).unwrap());
         let mut leader = leader.into_stager();
         let next = &huge + 1u8;
         let event = leader.prepare(vec![command(&next.to_string())])?;
         follower.apply_entry(next.clone(), event.bytes())?;
         assert_eq!(follower.prefix(), leader.prefix());
-        assert_eq!(follower.count_rows()?, follower.summary);
-        let database = follower.database.as_ref().unwrap();
-        let latest = database.latest("group")?.unwrap();
+        let rows = follower.rows();
+        assert_eq!(collections::summarize(&rows)?, follower.summary);
+        let latest = follower.latest("group")?.unwrap();
         let next = next.to_string();
-        assert_eq!([database.milestone()?, latest.decimal()], [&*next, &*next]);
-        let found = database.location("group", &latest)?.unwrap();
+        assert_eq!(
+            [follower.milestone.to_string(), latest.decimal()],
+            [&*next, &*next]
+        );
+        let found = commits::location(&rows, "group", &latest)?.unwrap();
         assert_eq!(found.upstream.to_string(), next);
         let blob = found.offset as usize..(found.offset + found.length) as usize;
         assert_eq!(event.bytes()[blob], [42]);
@@ -1780,25 +1541,8 @@ mod group_tests {
         let mut stager = State::default().into_stager();
         let first = stager.prepare(vec![command("1")])?;
         let snapshot = first.snapshot();
-        let graph = crate::kernel::Graph::new(
-            &snapshot.prefix,
-            BTreeMap::from([
-                (
-                    crate::turso::ID.into(),
-                    crate::kernel::Node::new(
-                        snapshot.view.image()?.len() as u64,
-                        event::digest(&snapshot.view.image()?),
-                    ),
-                ),
-                (
-                    crate::kernel::ID.into(),
-                    crate::kernel::Node::new(
-                        snapshot.kernel_view.image()?.len() as u64,
-                        event::digest(&snapshot.kernel_view.image()?),
-                    ),
-                ),
-            ]),
-        )?;
+        let node = crate::kernel::Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
+        let graph = crate::kernel::Graph::new(&snapshot.prefix, node)?;
         let (reserved, vp) =
             stager.prepare_kernel(crate::kernel::Operation::Reserve(graph.clone()))?;
         let command = crate::kernel::Commit::new(vp.decimal(), graph.clone())?;
@@ -1813,8 +1557,7 @@ mod group_tests {
         );
         assert_eq!(stager.prefix(), before);
         let etags = graph
-            .databases
-            .values()
+            .nodes()
             .map(|n| (n.id.clone(), "verified".into()))
             .collect();
         let (committed, _) =
@@ -1829,7 +1572,7 @@ mod group_tests {
             recovered.apply_entry((i as u8 + 1).into(), event.bytes())?;
         }
         assert_eq!(recovered.prefix(), stager.prefix());
-        let commits = crate::kernel::committed(&committed.snapshot().kernel_view)?;
+        let commits = crate::kernel::committed(&committed.snapshot().rows)?;
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].viewpoint.decimal(), "1");
         let prefix = stager.prefix();
@@ -1943,29 +1686,10 @@ mod auth_tests {
                     assert_eq!(ours.keys()?, theirs.keys()?);
                     assert_eq!(ours.grants()?, theirs.grants()?);
                 }
-                backup = Some(restored(snapshot)?);
+                backup = Some(snapshot.load()?);
             }
             Ok(backup)
         }
-    }
-    fn restored(snapshot: &Snapshot) -> Result<State> {
-        let auth_database = snapshot.auth_view.as_ref().map(loaded).transpose()?;
-        let auth = match &auth_database {
-            Some(database) => Directory::open(database.snapshot()?.connect()?)?,
-            None => Default::default(),
-        };
-        State {
-            milestone: snapshot.prefix.milestone.clone(),
-            coordinate: snapshot.prefix.coordinate.clone(),
-            crc32c: snapshot.prefix.crc32c,
-            head: snapshot.prefix.digest.clone(),
-            auth: Arc::new(auth),
-            kernel_database: Some(loaded(&snapshot.kernel_view)?),
-            database: Some(loaded(&snapshot.view)?),
-            auth_database,
-            ..Default::default()
-        }
-        .summarized()
     }
     fn marker(viewpoint: u32) -> event::FlowCommand {
         event::FlowCommand {
@@ -2037,6 +1761,22 @@ mod auth_tests {
             }
             basin.replays().unwrap();
         }
+    }
+
+    /// Whoever makes a key what it is already publishes an event as good as any other.
+    #[test]
+    fn a_change_that_changes_nothing_replays() -> Result<()> {
+        let mut basin = History::new();
+        let change = toggle(&mut Expected::new(), true, 1, 1, "made");
+        let again = Change {
+            keys: change.keys.clone(),
+            ..Default::default()
+        };
+        for change in [&change, &again] {
+            let prepared = basin.stager.prepare_change(change)?;
+            basin.add(prepared);
+        }
+        basin.replays().map(drop)
     }
 
     /// An event is not applied if its rows weren't there before, don't do what it says, or don't come to

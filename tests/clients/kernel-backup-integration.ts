@@ -13,7 +13,7 @@ import { passed } from "./scenarios";
 import { committedObjects } from "./listing";
 
 type Node={id:string;revision:string;length:number;sha384:string};
-type Graph={version:string;milestone:string;coordinate:string;crc32c:string;parent:string;databases:Record<string,Node>};
+type Graph={engine:string;milestone:string;coordinate:string;crc32c:string;parent:string;image:Node};
 const f=await fixture("kernel-backup");
 async function object(bucket:string,key:string){const r=await f.s3.send(new GetObjectCommand({Bucket:bucket,Key:key}));return {body:await r.Body!.transformToByteArray(),metadata:r.Metadata!};}
 async function latest(bucket:string){const l=await committedObjects(f.s3,bucket,objectKeys.basinEpilogue);const key=l.find(o=>o.Size!>=16&&o.Key!.startsWith(`${objectKeys.basinEpilogue}0y`))?.Key;if(!key)return null;const r=await object(bucket,key);return {...r,key,graph:toObject(message(r.body)) as Graph};}
@@ -35,7 +35,7 @@ try {
   await eventually(async()=>JSON.stringify((await latest(bucket))!.graph),v=>v===JSON.stringify(cp.graph));
   await f.stop(app.process);
   const root=(await latest(bucket))!;
-  assert.deepEqual(Object.keys(root.graph.databases).sort(),["default.turso","kernel.turso"]);
+  assert.equal(root.metadata.engine,root.graph.engine);
   assert.equal(root.metadata.sha384,sha384(message(root.body)));
   // Some events only reserve, or only commit, what the backup needs.
   const listed=await committedObjects(f.s3,bucket,objectKeys.timeline);
@@ -47,20 +47,20 @@ try {
   }
   assert(reserved&&committed);
   const basin=await replay(f.s3,bucket,BigInt(root.graph.milestone));
-  for(const [id,node] of Object.entries(root.graph.databases)){
-    const r=await nodeObject(bucket,node);assert.equal(r.body.length,node.length);assert.equal(sha384(r.body),node.sha384);
-    const {milestone,tables}=tablesIn(r.body,`${f.artifacts}/${id}`);assert.equal(milestone,root.graph.milestone);sameRows(id as "default.turso"|"kernel.turso",tables,basin);
+  {
+    const node=root.graph.image,r=await nodeObject(bucket,node);assert.equal(r.body.length,node.length);assert.equal(sha384(r.body),node.sha384);
+    const {milestone,tables}=await tablesIn(r.body,`${f.artifacts}/rows`);assert.equal(milestone,root.graph.milestone);sameRows(tables,basin);
   }
   const before=await f.recover(bucket,"sequential");
-  const damaged=root.graph.databases["kernel.turso"],stored=await nodeObject(bucket,damaged),bad=stored.body.slice();bad[100]^=1;
+  const damaged=root.graph.image,stored=await nodeObject(bucket,damaged),bad=stored.body.slice();bad[100]^=1;
   await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:stored.key,Body:bad,Metadata:stored.metadata}));
-  // A corrupt image discards its whole pair: recovery uses an older anchor or the Timeline.
+  // Without an image that it can use, recovery uses an older anchor or the Timeline.
   for(const corrupt of [bad,bad.slice(1)]){
     await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:stored.key,Body:corrupt,Metadata:stored.metadata}));
     const replayed=await f.recover(bucket,"sequential");assert.deepEqual([replayed.state,replayed.milestone,replayed.crc32c],[before.state,before.milestone,before.crc32c]);
   }
   await f.s3.send(new DeleteObjectCommand({Bucket:bucket,Key:stored.key}));
-  await assert.rejects(()=>f.recover(bucket,"sequential"),"missing companion image must fail the whole recovery");
+  await assert.rejects(()=>f.recover(bucket,"sequential"),"a missing image must fail the recovery");
   await f.s3.send(new PutObjectCommand({Bucket:bucket,Key:stored.key,Body:stored.body,Metadata:stored.metadata}));
   // Evict only the covered prefix, preserving the backup's own reservation/commit suffix.
   for(const key of keys)if(fromKey(key)<=BigInt(root.graph.milestone))await f.s3.send(new DeleteObjectCommand({Bucket:bucket,Key:key}));
@@ -80,7 +80,7 @@ try {
   const repaired=await eventually(()=>latest(interrupted),Boolean);assert(repaired);
   // Shutdown drains uploads started in this window, so the count is settled.
   await Bun.sleep(150);await f.stop(restarted.process);
-  assert.equal((await committedObjects(f.s3,interrupted,objectKeys.kernelHeap)).length,2,"bookkeeping must not recursively create backups");
+  assert.equal((await committedObjects(f.s3,interrupted,objectKeys.kernelHeap)).length,1,"bookkeeping must not recursively create backups");
   // Shutdown keeps the internal handler alive while a pinned image PUT is blocked.
   const draining=await f.bucket(),uploadEntered=Promise.withResolvers<void>(),uploadRelease=Promise.withResolvers<void>();let paused=false;
   const blocked=f.relay(async(request,next)=>{if(!paused&&request.method==="PUT"&&new URL(request.url).pathname.includes(`/${objectKeys.kernelHeap}young/`)){paused=true;uploadEntered.resolve();await uploadRelease.promise;}return next();});
@@ -105,13 +105,13 @@ try {
   assert.equal((await f.recover(ambiguous,"sequential")).flows.uncertain,"1");
   // Restore uses whichever generation holds the image its root names.
   const kept=await latest(ambiguous);assert(kept);
-  for(const node of Object.values(kept.graph.databases as Record<string,Node>)){
-    const image=await nodeObject(ambiguous,node);assert.equal(sha384(image.body),node.sha384);
+  {
+    const node=kept.graph.image,image=await nodeObject(ambiguous,node);assert.equal(sha384(image.body),node.sha384);
     await f.s3.send(new PutObjectCommand({Bucket:ambiguous,Key:nodeKey(node),Body:image.body,Metadata:image.metadata}));
     await f.s3.send(new PutObjectCommand({Bucket:ambiguous,Key:nodeKey(node,"old"),Body:new Uint8Array([1])}));
   }
   assert.equal((await f.recover(ambiguous,"sequential")).flows.uncertain,"1");
-  // A corrupt newest pair falls back to the older anchor once the Timeline alone cannot replace it.
+  // A corrupt newest image falls back to the older anchor once the Timeline alone cannot replace it.
   const layered=await f.bucket(),layers=await f.server(layered,{BASINSYNC_BACKUP_INTERVAL_MS:"30"});
   assert.equal((await commit(layers.url,"layered",new Uint8Array([1]),1n)).status,201);
   const older=await eventually(()=>latest(layered),Boolean);assert(older);
@@ -122,7 +122,7 @@ try {
   for(const key of events)if(fromKey(key)<=BigInt(older.graph.milestone))await f.s3.send(new DeleteObjectCommand({Bucket:layered,Key:key}));
   // Wrong bytes of the right length.
   const corrupt=async(node:Node)=>{const {body,key,metadata}=await nodeObject(layered,node);const bytes=body.slice();bytes[100]^=1;await f.s3.send(new PutObjectCommand({Bucket:layered,Key:key,Body:bytes,Metadata:metadata}));};
-  const newest=newer.graph.databases["default.turso"] as Node;
+  const newest=newer.graph.image;
   // A read that fails proves nothing about the image, so recovery stops instead of falling back.
   const unreadable=f.relay(async(request,next)=>request.method==="GET"&&decodeURIComponent(new URL(request.url).pathname).includes(newest.id)?new Response("unavailable",{status:500}):next());
   await assert.rejects(()=>f.recover(layered,"sequential",unreadable),"a failed read is not a mismatch");
@@ -141,18 +141,20 @@ try {
   assert.equal((await commit(retry.url,"retry",new Uint8Array([2]),2n)).status,201);const tip=(await epilogueStatus(retry.url,"retry")).timelines.basin.milestone;
   await eventually(()=>latest(failed),cp=>!!cp&&BigInt(cp.graph.milestone)>=tip);await f.stop(retry.process);
   // Whatever was promoted counts as present, over an absent or mismatched young object.
-  const promoted=await f.bucket(),swapped=new Set<string>();
-  const swap=f.relay(async(request,next)=>{
-    const response=await next(),key=decodeURIComponent(new URL(request.url).pathname.slice(promoted.length+2));
-    if(request.method!=="PUT"||!key.startsWith(`${objectKeys.kernelHeap}young/`)||!response.ok||swapped.size===2)return response;
-    await f.s3.send(new PutObjectCommand({Bucket:promoted,Key:key.replace("/young/","/old/"),Body:new Uint8Array([1])}));
-    if(swapped.size===0)await f.s3.send(new DeleteObjectCommand({Bucket:promoted,Key:key}));else await f.s3.send(new PutObjectCommand({Bucket:promoted,Key:key,Body:new Uint8Array([1,2])}));
-    swapped.add(key);return response;
-  });
-  const present=await f.server(promoted,{BASINSYNC_BACKUP_INTERVAL_MS:"30",BASINSYNC_CLEANUP_INTERVAL_MS:"0"},swap);
-  assert.equal((await commit(present.url,"promoted",new Uint8Array([1]),1n)).status,201);
-  const presentRoot=await eventually(()=>latest(promoted),Boolean);assert(presentRoot);await f.stop(present.process);
-  assert.deepEqual(Object.values(presentRoot.graph.databases).map(n=>nodeKey(n)).sort(),[...swapped].sort(),"the first backup's root commits");
+  for(const absent of [true,false]){
+    const promoted=await f.bucket();let swapped:string|undefined;
+    const swap=f.relay(async(request,next)=>{
+      const response=await next(),key=decodeURIComponent(new URL(request.url).pathname.slice(promoted.length+2));
+      if(request.method!=="PUT"||!key.startsWith(`${objectKeys.kernelHeap}young/`)||!response.ok||swapped)return response;
+      await f.s3.send(new PutObjectCommand({Bucket:promoted,Key:key.replace("/young/","/old/"),Body:new Uint8Array([1])}));
+      if(absent)await f.s3.send(new DeleteObjectCommand({Bucket:promoted,Key:key}));else await f.s3.send(new PutObjectCommand({Bucket:promoted,Key:key,Body:new Uint8Array([1,2])}));
+      swapped=key;return response;
+    });
+    const present=await f.server(promoted,{BASINSYNC_BACKUP_INTERVAL_MS:"30",BASINSYNC_CLEANUP_INTERVAL_MS:"0"},swap);
+    assert.equal((await commit(present.url,"promoted",new Uint8Array([1]),1n)).status,201);
+    const presentRoot=await eventually(()=>latest(promoted),Boolean);assert(presentRoot);await f.stop(present.process);
+    assert.equal(nodeKey(presentRoot.graph.image),swapped,"the first backup's root commits");
+  }
   // A first event with one large row makes a large database, not a second server backup mode.
   const large=await f.bucket(),small=await f.bucket(),writer=await f.server(small);
   assert.equal((await commit(writer.url,"large",new Uint8Array([1]),1n)).status,201);await f.stop(writer.process);
@@ -163,7 +165,7 @@ try {
   let largePuts=0,posts=0;
   const observing=f.relay(async(request,next)=>{const path=new URL(request.url).pathname;if(path.includes(`/${objectKeys.kernelHeap}young/`)){if(request.method==="POST")posts++;if(request.method==="PUT"&&Number(request.headers.get("content-length"))>8*1024*1024){largePuts++;assert.equal(request.headers.get("if-none-match"),"*");}}return next();});
   const big=await f.server(large,{BASINSYNC_BACKUP_INTERVAL_MS:"30"},observing);
-  const largeRoot=await eventually(()=>latest(large),Boolean);assert(largeRoot);assert(largeRoot.graph.databases["default.turso"].length>8*1024*1024);assert.equal(largePuts,1);assert.equal(posts,0);await f.stop(big.process);
+  const largeRoot=await eventually(()=>latest(large),Boolean);assert(largeRoot);assert(largeRoot.graph.image.length>8*1024*1024);assert.equal(largePuts,1);assert.equal(posts,0);await f.stop(big.process);
   assert.equal((await f.recover(large,"sequential")).flows.large,"1");
   // A backup waits until catching up from the latest published one costs enough GETs or bytes.
   {
@@ -187,5 +189,5 @@ try {
     await eventually(()=>latest(bucket),cp=>!!cp&&BigInt(cp.graph.milestone)>=2n);
     await f.stop(app.process);
   }
-  passed("0zg7 backup nodes", `paired KernelSpace backup nodes, published internal reservations, commitkernel, foreground progress, prefix-only eviction, interrupted root repair, and catch-up cost thresholds; ${f.artifacts}`);
+  passed("0zg7 backup nodes", `KernelSpace backup nodes, published internal reservations, commitkernel, foreground progress, prefix-only eviction, interrupted root repair, and catch-up cost thresholds; ${f.artifacts}`);
 }finally{await f.close();}

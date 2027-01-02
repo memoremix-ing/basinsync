@@ -1,4 +1,4 @@
-//! What `default.turso` knows of Flows' BulkOrders, and how that changes.
+//! What the Basin's rows say of Flows' BulkOrders, and how that changes.
 use super::{Order, prefix};
 use crate::{
     analogue::{End, Index, Sealed},

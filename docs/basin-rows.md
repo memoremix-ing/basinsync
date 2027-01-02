@@ -74,7 +74,7 @@ the values that they had. A key never changes: that is a delete and an insert.
 - **Names are those after the event.** Each has to be in the schemas, dropped or not.
 - **Sort the rows** of a collection by their keys, as the *tuples*[~][tuple-layer] below sort.
 - **Values are what was decided**, such as revisions and times. Whoever replays an event works out none anew.
-- **Not in it** are index entries, which follow from rows, and each database's own record of its *Milestone*[~][milestone].
+- **Not in it** are index entries, which follow from rows, and the store's own record of its *Milestone*[~][milestone].
 
 A writer should store each name, each list of a row's names, and each text once in the
 *FlexBuffers*[~][flexbuffers] document, and refer to it from wherever it is again. That about halves it.
@@ -94,8 +94,8 @@ An event may change schemas, first of all, and then rows under them. The rules a
 So adding, renaming, or dropping needs no edit of rows. To change a type or split a field, add new ones, fill them, in one event
 or over many, and drop the old. To change a key, do so with a collection.
 
-The *Basin's*[~][basin] collections are the tables of its *databases*[~][turso-state], with `kernel_` before the name of one in
-`kernel.turso` whose name `default.turso` also has. The first event that edits a database has its schemas and all rows that it starts with.
+These docs show the *Basin's*[~][basin] collections *as SQL tables*[~][turso-state]. The first event that edits one of a group has the schemas of all
+of that group, and the rows that they start with.
 
 ## State
 
@@ -113,7 +113,7 @@ is made: only that shows that a row which no event has changed since is still wh
 no backup, publish nothing more, and stop. A server that starts again recovers the right rows.
 
 Groups keep apart what may be known to whom. `auth` has the collections of
-*`auth.turso`*[~][auth-protocol], and `basin` all others. Clients can read the events with their
+*authorization*[~][auth-protocol], and `basin` all others. Clients can read the events with their
 *CommitMarkers*[~][commit-marker], so none of those has edits, or the state, of `auth`.
 
 Refuse an event if its *Milestone*[~][milestone] or parent isn't the next, if an old value isn't what is there, if it breaks a rule

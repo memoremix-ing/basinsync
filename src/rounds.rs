@@ -338,15 +338,15 @@ fn keep(draft: &mut Draft<impl Read>, flow: &str, kept: &Kept) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turso;
+    use crate::testing::Table;
 
     /// Its tasks are in the order of their Viewpoints, where the tenth is after the second.
     #[test]
     fn a_flow_is_settled_before_its_first_task() -> Result<()> {
-        let state = turso::State::genesis()?.writable()?;
+        let table = Table::new()?;
         let at = |n: u32| Viewpoint::parse(&n.to_string()).unwrap();
         for tasks in ["sweeping_tasks", "marking_tasks"] {
-            turso::rows::decide(turso::ID, state.connection(), |draft| {
+            let decided = table.decide(|draft| {
                 for (flow, n) in [("f", 10), ("f", 2), ("e", 1)] {
                     let mut task = Record::new(tasks, texts([flow, &at(n).lexidecimal()]))?;
                     for field in &task.of.fields[2..] {
@@ -357,8 +357,8 @@ mod tests {
                 let found = [1, 2, 9, 10].map(|n| unsettled(draft, "f", &at(n)).unwrap());
                 assert_eq!(found, [false, true, true, true], "{tasks}");
                 anyhow::bail!("for the next")
-            })
-            .unwrap_err();
+            });
+            decided.unwrap_err();
         }
         Ok(())
     }

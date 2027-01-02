@@ -53,7 +53,7 @@ impl Rounds {
         })
     }
     fn rows(&self) -> Rows {
-        self.world.db().rows()
+        self.world.db()
     }
     fn store(&self) -> &Store {
         self.world.store.as_ref().unwrap()

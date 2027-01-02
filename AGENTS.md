@@ -13,11 +13,14 @@ the *development notes*[~][development].
 
 ## Databases
 
-Keep every database on disk, through the VFS (`src/turso/cow.rs`): on leaders and
-followers, in recovery, and in tests. Never open one in memory, nor read a whole image
-into memory; to change or replay one, write only the pages that change.
-*Files*[~][docs/turso-state] says what this gives. Tests may read a whole image into
-memory to compare it or to copy it to another file, but still open it on disk.
+Keep every database on disk: on leaders and followers, in recovery, and in tests. Never
+open one in memory, nor read a whole one, or a whole backup, into memory. Give each engine
+a small cache of a set size. To change or replay one, write only what changes. Turso's
+files go through the VFS (`src/engine/turso/cow.rs`). Only edits may wait in memory: those
+of events that aren't published yet, and of the latest that are, up to the set numbers
+in `src/database.rs`. *Files*[~][docs/turso-state] says what this gives. Tests may read a
+whole image into memory to compare it or to copy it to another file, but still open it on
+disk.
 
 ## Test suites
 

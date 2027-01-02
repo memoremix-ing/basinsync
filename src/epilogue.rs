@@ -1,10 +1,6 @@
 //! Reservoir object namespaces and durable Basin recovery anchors.
 use crate::object_read::Retrying;
-use crate::{
-    event,
-    lexidecimal::Viewpoint,
-    turso::{self, writer::Writer},
-};
+use crate::{engine, event, lexidecimal::Viewpoint};
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderValue};
 use num_bigint::BigUint;
@@ -222,7 +218,8 @@ pub struct Checkpoint {
     pub milestone: BigUint,
     pub digest: String,
     pub sha384: String,
-    pub version: String,
+    /// What kind of file its image is.
+    pub engine: String,
 }
 impl Checkpoint {
     fn from_headers(viewpoint: Viewpoint, headers: &HashMap<String, String>) -> Result<Self> {
@@ -251,12 +248,9 @@ impl Checkpoint {
             crc32c: crate::checksum::parse(&field("crc32c")?)?,
             digest: field("event-sha384")?,
             sha384: field("sha384")?,
-            version: field("turso-version")?,
+            engine: field("engine")?,
         };
-        ensure!(
-            result.version == turso::VERSION,
-            "unsupported backup Turso version"
-        );
+        ensure!(result.engine == engine::FORMAT, "unsupported backup engine");
         for digest in [&result.digest, &result.sha384] {
             ensure!(
                 digest.len() == 96
@@ -283,7 +277,7 @@ impl Checkpoint {
             ("x-amz-meta-crc32c", crate::checksum::format(self.crc32c)),
             ("x-amz-meta-event-sha384", self.digest.clone()),
             ("x-amz-meta-sha384", self.sha384.clone()),
-            ("x-amz-meta-turso-version", self.version.clone()),
+            ("x-amz-meta-engine", self.engine.clone()),
         ] {
             headers.insert(axum::http::HeaderName::from_static(name), value.parse()?);
         }
@@ -326,46 +320,11 @@ impl Checkpoint {
                 && graph.parent == self.digest,
             "backup graph prefix mismatch"
         );
-        let restore = async |id| {
-            let state = crate::kernel::restore(bucket, id, &graph.databases[id]).await?;
-            Writer::resume(state)
-        };
-        let auth = async {
-            match graph.databases.get(crate::auth::ID) {
-                Some(_) => restore(crate::auth::ID).await.map(Some),
-                None => Ok(None),
-            }
-        };
-        let (database, kernel_database, auth_database) =
-            tokio::try_join!(restore(turso::ID), restore(crate::kernel::ID), auth)?;
-        ensure!(
-            kernel_database.milestone()? == self.milestone.to_string(),
-            "kernel backup Milestone mismatch"
-        );
-        ensure!(
-            database.milestone()? == self.milestone.to_string(),
-            "backup database Milestone mismatch"
-        );
-        let auth = match &auth_database {
-            Some(state) => crate::auth::Directory::open(state.snapshot()?.connect()?)?,
-            None => Default::default(),
-        };
-        ensure!(
-            auth.milestone <= self.milestone,
-            "auth backup Milestone mismatch"
-        );
-        crate::timeline::State {
-            auth: auth.into(),
-            auth_database,
-            milestone: self.milestone.clone(),
-            coordinate: self.coordinate.clone(),
-            crc32c: self.crc32c,
-            head: Some(self.digest.clone()),
-            database: Some(database),
-            kernel_database: Some(kernel_database),
-            ..Default::default()
-        }
-        .summarized()
+        let image = crate::kernel::restore(bucket, &graph.image).await?;
+        let (head, crc32c) = (self.digest.clone(), self.crc32c);
+        let at = (self.milestone.clone(), self.coordinate.clone());
+        let load = move || crate::timeline::State::load(image, at, crc32c, head);
+        tokio::task::spawn_blocking(load).await?
     }
 }
 
@@ -489,7 +448,7 @@ pub async fn matches_marker(
     flow: &str,
     revision: &uuid::Uuid,
     viewpoint: &Viewpoint,
-    location: &turso::Location,
+    location: &crate::commits::Location,
 ) -> Result<bool> {
     let (head, status) = crate::object_read::if_present(bucket)?
         .head_retrying(flow_key(flow, revision, viewpoint)?)
@@ -614,7 +573,7 @@ mod tests {
             milestone: 42u8.into(),
             digest: "a".repeat(96),
             sha384: "b".repeat(96),
-            version: turso::VERSION.into(),
+            engine: engine::FORMAT.into(),
         };
         let headers: HashMap<_, _> = cp
             .headers()?
@@ -631,7 +590,7 @@ mod tests {
             "crc32c",
             "event-sha384",
             "sha384",
-            "turso-version",
+            "engine",
         ] {
             let mut bad = headers.clone();
             bad.remove(&format!("x-amz-meta-{name}"));
@@ -640,7 +599,7 @@ mod tests {
         for (name, value) in [
             ("milestone", "01"),
             ("milestone", "0"),
-            ("turso-version", "old"),
+            ("engine", "old"),
             ("sha384", "ff"),
         ] {
             let mut bad = headers.clone();

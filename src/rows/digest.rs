@@ -1,5 +1,6 @@
 //! One number for a set of schemas and rows, whichever engine has them and in whatever order they came.
 use super::{Collection, Row, Value};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha384};
 
 /// Values in FoundationDB's tuple encoding, whose bytes sort as the values do.
@@ -53,6 +54,69 @@ impl Tuple {
     }
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+    /// One that goes on after these bytes.
+    pub fn after(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+    /// The values of a tuple that has no other in it.
+    pub fn read(mut bytes: &[u8]) -> Result<Vec<Value>> {
+        let mut values = vec![];
+        while let Some((tag, rest)) = bytes.split_first() {
+            let value;
+            (value, bytes) = match tag {
+                0 => (Value::Null, rest),
+                1 | 2 => {
+                    let (found, rest) = unterminated(rest)?;
+                    let value = match tag {
+                        1 => Value::Bytes(found),
+                        _ => Value::Text(String::from_utf8(found)?),
+                    };
+                    (value, rest)
+                }
+                0x0c..=0x1c => {
+                    let size = usize::from(tag.abs_diff(0x14));
+                    let (found, rest) = rest.split_at_checked(size).context("a short integer")?;
+                    let mut all = [0; 8];
+                    all[8 - size..].copy_from_slice(found);
+                    let n = u64::from_be_bytes(all);
+                    let value = match *tag >= 0x14 {
+                        true => i64::try_from(n)?,
+                        // As it was made.
+                        false => {
+                            let most = u64::MAX >> (64 - 8 * size);
+                            0i64.checked_sub_unsigned(most - n)
+                                .context("a low integer")?
+                        }
+                    };
+                    (Value::Int(value), rest)
+                }
+                _ => bail!("no value begins with {tag}"),
+            };
+            values.push(value);
+        }
+        Ok(values)
+    }
+}
+/// Bytes until a zero that isn't one of theirs, and what comes after it.
+fn unterminated(bytes: &[u8]) -> Result<(Vec<u8>, &[u8])> {
+    let mut found = vec![];
+    let mut rest = bytes;
+    loop {
+        let end = rest.iter().position(|byte| *byte == 0);
+        let end = end.context("a value without an end")?;
+        found.extend(&rest[..end]);
+        rest = &rest[end + 1..];
+        match rest.split_first() {
+            Some((0xff, after)) => {
+                found.push(0);
+                rest = after;
+            }
+            _ => return Ok((found, rest)),
+        }
     }
 }
 

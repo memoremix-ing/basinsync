@@ -296,18 +296,19 @@ impl Fields {
         }
         let mut acted = Acted::read(shown(id, &key, &new.into_iter().collect::<Vec<_>>()));
         if !change.is_empty() {
-            auth.accepts(&change)
-                .map_err(|error| match error.is::<turso_core::LimboError>() {
+            auth.accepts(&change).map_err(|error| {
+                match error.is::<basinsync::store::Unread>() {
                     true => unread(error),
                     false => invalid(format!("{error:#}")),
-                })?;
+                }
+            })?;
             acted.change = change;
         }
         Ok(acted)
     }
 }
 
-/// `auth.turso` could not be read.
+/// The keys and grants could not be read.
 fn unread(error: anyhow::Error) -> Failure {
     let message = format!("{error:#}");
     Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
@@ -601,7 +602,7 @@ fn answer(auth: &Directory, method: &Method, path: &[&str], body: &[u8]) -> Resu
             let change = auth.plan(&body()?).map_err(translated)?;
             if !change.is_empty() {
                 (auth.accepts(&change)).map_err(|error| {
-                    let code = match error.is::<turso_core::LimboError>() {
+                    let code = match error.is::<basinsync::store::Unread>() {
                         true => "internal_error",
                         false => "validation_error",
                     };

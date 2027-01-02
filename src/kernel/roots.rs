@@ -159,7 +159,7 @@ impl Cache {
 mod tests {
     use super::*;
     #[test]
-    fn bounded_disposable_messages_and_payload_free_schema() -> Result<()> {
+    fn messages_are_few_and_disposable() -> Result<()> {
         let mut cache = Cache::default();
         for i in 0..CAPACITY + 1 {
             cache.remember(i.to_le_bytes().to_vec());
@@ -179,17 +179,6 @@ mod tests {
         assert_eq!(cache.messages.len(), 1);
         cache.remember(vec![8; BYTE_LIMIT + 1]);
         assert_eq!(cache.bytes, BYTE_LIMIT);
-        let state = turso::State::genesis_schema(ID, &schema())?;
-        let sql = "PRAGMA table_info(kernel_commits)";
-        let columns = state.rows().select(sql, [], |row| {
-            Ok((row.get::<String>(1)?, row.get::<String>(2)?))
-        })?;
-        assert!(
-            !columns
-                .iter()
-                .any(|(name, kind)| name == "blob" || kind.eq_ignore_ascii_case("BLOB")),
-            "kernel roots must not be persisted as SQL payloads"
-        );
         Ok(())
     }
 }

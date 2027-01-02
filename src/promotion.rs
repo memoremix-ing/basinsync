@@ -230,8 +230,7 @@ pub fn scan(
     task_limit: usize,
     node_limit: usize,
 ) -> Result<Work> {
-    let rows = crate::turso::Rows::of(snapshot.view.connect()?);
-    look(&rows, task_limit, node_limit)
+    look(&snapshot.rows, task_limit, node_limit)
 }
 fn look(rows: &impl Read, task_limit: usize, node_limit: usize) -> Result<Work> {
     ensure!(

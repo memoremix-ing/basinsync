@@ -1,60 +1,77 @@
-[auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
 [basin-rows]: <basin-rows.md>
-[delta-event]: <glossary/delta-event.md>
 [deltaflow-protocol]: <deltaflow-protocol.md>
 [follower]: <glossary/follower.md>
 [leader]: <glossary/leader.md>
 [milestone]: <glossary/milestone.md>
+[publication]: <glossary/publication.md>
 [timeline]: <glossary/timeline.md>
+[tuple-layer]: <https://github.com/apple/foundationdb/blob/main/design/tuple.md>
 [turso]: <glossary/turso.md>
 [turso-source]: <https://github.com/tursodatabase/turso/tree/032f5bb2c7e74107f7ef9b66d576312379000a88>
 [virtual-file-system]: <glossary/virtual-file-system.md>
 
 # Materialized state
 
-Materialize state in *Turso*[~][turso] at upstream *revision 032f5bb*[~][turso-source]
-(crate `turso_core`, release 0.9.0-pre.1), with default features off and `fs`,
-`conn_raw_api`, and `uuid` enabled. Open each database with `PRAGMA page_size = 16384`
-and `PRAGMA journal_mode = mvcc`. Disable automatic checkpoints; checkpoint explicitly.
+Keep all *rows of the Basin*[~][basin-rows] in one store that maps keys to values, both of them bytes, in the order of the keys. That
+is little enough for many engines to do. So nothing but a thin layer knows which one it is, and an event is one change of one store.
 
-Events have no part of these files, only the *rows that they change*[~][basin-rows], so what a server has in them
-is its own affair, but for the images in a *backup*[~][basin-backup]. Their `version` is
-`0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88`, and readers refuse images of versions that they cannot open.
+Events have no part of the store, only the rows that they change, so what a server has in it is its own affair, but for
+the image in a *backup*[~][basin-backup].
 
-Every event's transaction records its *Milestone*[~][milestone] in the `basin` row of
-`default.turso` and of `kernel.turso`. An event that *changes who may do what*[~][auth-protocol] has rows of
-`auth.turso` too, which skips every other. The rows of a new database are those that its schema starts with, and
-its first event says them all.
+## Entries
 
-Work out which rows an event changes before any of them does: read them in the version before it, decide what each is to be, and
-leave out those that stay the same. Then make those changes as whoever replays the event does, in one transaction for each database.
+| Key | Value |
+| --- | --- |
+| The collection's id, as one byte, then `0`, then the values of the row's key | The id and value of every other field, by ascending id, without those that have their default |
+| The collection's id, then the index's, then the values of the index's fields and of those of the row's key that it lacks | Empty |
+| `0`, `0`, then the name of a *group*[~][basin-rows] | The *Milestone*[~][milestone] of the last event that changed it, as decimal text. For `basin` that is the last event |
+
+After the first two bytes, values are in *FoundationDB's tuple encoding*[~][tuple-layer], whose bytes sort as the values do. So whatever has the same
+first fields is together, and the collections of `auth`, whose ids are next to each other, are too.
+
+Where these docs show a collection as an SQL table, its columns are the fields, and what the table demands of a row is checked before
+any is put there: no null where it says `NOT NULL`, no negative number, and no other row with the same values in a `UNIQUE` index.
+A group is there from the first event that changes it, which has its schemas and the rows that those start with.
+
+## Changes
+
+Work out which rows an event changes before any of them does: read them as they were before it, decide what each is to be, and
+leave out those that stay the same. Then make those changes as whoever replays the event does. Check each old row on the way, and the new
+state before anyone else can read it. An event that is refused, or can't be made, leaves nothing.
+
+Have the changes of an event that isn't *published*[~][publication] yet wait in memory, over the store, where whoever reads finds them first. So
+what is prepared and then lost is only forgotten, and nothing has to be undone in a file. Those that are published can wait as well, for
+a few events or about a thousand entries, as a store takes several at once for little more than one.
+
+Each request reads one version, whatever comes next. An engine keeps old versions for as long as someone reads them.
 
 ## Files
 
-Keep every database in a file, whether a server leads, follows, or recovers. Never hold
-one in memory, nor a whole image of one, however small it is.
-
-Replay an event by making its rows' changes in a transaction for each database, in the files of the state before it, through a
-copy-on-write *VFS*[~][virtual-file-system]: its work grows with what the event changed,
-not with the database. Check each old row on the way, and the new state in the open transactions; if the event is refused,
-roll all of them back. Commit only once every database has passed, and stop if one then fails. Checkpoint when a version has
-to be pinned, or once 256 changed rows wait for it, not after each event: until then the engine keeps every version of them in
-memory, and a row with many takes long to read. A database that no event carries, such as
-the index of *recent events*[~][deltaflow-protocol], goes forward and back with those that do. A *follower*[~][follower] that starts to
-*lead*[~][leader] writes to the files it has. Branch a database, when needed, by sharing
-its unchanged pages. Stream a *backup's*[~][basin-backup] images to and from files, and
-compute their checksums on the way.
+Keep the store in a file, whether a server *leads*[~][leader], *follows*[~][follower], or recovers, and give the engine a small
+cache of a set size, such as 2 MB. Never hold all of it in memory, nor a whole image, however small: only the changes that wait. Stream a
+*backup's*[~][basin-backup] image to and from files, and compute its checksum on the way.
 
 Sync none of these files, whatever the engine asks. A server that starts reads only its
 *Basin's*[~][basin] backup and *Timeline*[~][timeline], never what an earlier one left in a file, so a
 crash can lose nothing that counts. Servers may share a folder for these files, each
 locking what it uses, so that one that starts can delete what a killed one left.
 
-## Groups
+The index of *recent events*[~][deltaflow-protocol] is a store of its own, as it isn't of the *Basin's*[~][basin] rows.
 
-All participants in one group share the same base (`auth.turso` aside), resulting
-*Milestone*[~][milestone], and predecessor digest. Validate every candidate before advancing the visible
-prefix. Local rollback restores the whole group, including writers' engine state
-and sidecars; the published *Timeline event*[~][delta-event] remains the boundary.
+## Turso
+
+Use *Turso*[~][turso] at upstream *revision 032f5bb*[~][turso-source]
+(crate `turso_core`, release 0.9.0-pre.1), with default features off and `fs`,
+`conn_raw_api`, and `uuid` enabled. Open each file with `PRAGMA page_size = 16384`
+and `PRAGMA journal_mode = mvcc`, and have all entries in one table:
+
+```sql
+CREATE TABLE entries (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL);
+```
+
+Disable automatic checkpoints, and checkpoint after every change, or the engine keeps each version of a row in memory. Have the file go through a
+copy-on-write *VFS*[~][virtual-file-system]: a version that someone reads keeps the pages that it had, so what a change costs grows with what
+it changes, not with the store. An image's `engine` is
+`turso/0.9.0-pre.1+032f5bb2c7e74107f7ef9b66d576312379000a88`. Refuse images of any other.

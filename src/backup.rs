@@ -5,7 +5,6 @@ use crate::{
     commits, epilogue, event, kernel,
     lexidecimal::Viewpoint,
     timeline::{self, Snapshot},
-    turso::{self, Rows},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -37,7 +36,7 @@ async fn replicate_flows(bucket: &Bucket, snapshot: &Snapshot) -> Result<()> {
     if milestone >= *snapshot.prefix.milestone() {
         return Ok(());
     }
-    let rows = Rows::of(snapshot.view.connect()?);
+    let rows = &snapshot.rows;
     let mut parent = previous.as_ref().map(|cp| cp.digest.clone());
     while milestone < *snapshot.prefix.milestone() {
         let (spool, start) = (snapshot.spool.clone(), coordinate.clone());
@@ -49,7 +48,7 @@ async fn replicate_flows(bucket: &Bucket, snapshot: &Snapshot) -> Result<()> {
         let (markers, digest, end) = read.await??;
         let mut copies = tokio::task::JoinSet::new();
         for (flow, markers) in markers {
-            let revision = commits::revision(&rows, &flow)?.context("missing Flow revision")?;
+            let revision = commits::revision(rows, &flow)?.context("missing Flow revision")?;
             if copies.len() == 8 {
                 let copy = copies.join_next().await.context("missing Flow copy")?;
                 copy??;
@@ -81,7 +80,7 @@ pub(crate) async fn replicate_marker(
     bucket: &Bucket,
     (flow, revision): (&str, &uuid::Uuid),
     viewpoint: &Viewpoint,
-    location: &turso::Location,
+    location: &commits::Location,
 ) -> Result<()> {
     let key = timeline::key(&location.upstream)?;
     let response = crate::object_read::if_present(bucket)?
@@ -119,8 +118,8 @@ pub(crate) async fn publish_roots(
     snapshot: &Snapshot,
     cache: &mut crate::kernel::roots::Cache,
 ) -> Result<()> {
-    let view = snapshot.kernel_view.clone();
-    let commits = tokio::task::spawn_blocking(move || crate::kernel::committed(&view)).await?;
+    let rows = snapshot.rows.clone();
+    let commits = tokio::task::spawn_blocking(move || crate::kernel::committed(&rows)).await?;
     // Nothing but these rows was read, so trying again would fail too.
     let commits = commits.context(timeline::Damaged)?;
     let latest = epilogue::latest_checkpoint(bucket).await?;
@@ -184,8 +183,7 @@ impl Cadence {
             return Ok(true);
         }
         // It could fetch these BulkOrders in place of the events that they have.
-        let kernel = Rows::of(snapshot.kernel_view.connect()?);
-        let orders = kernel::orders::after(&kernel, milestone).context(timeline::Damaged)?;
+        let orders = kernel::orders::after(&snapshot.rows, milestone).context(timeline::Damaged)?;
         let orders = orders.into_iter();
         let orders = orders.filter(|planned| !planned.etag.is_empty());
         let orders: Vec<_> = orders
@@ -229,50 +227,26 @@ pub(crate) async fn backup_graph(
     if enough {
         return Ok(());
     }
-    // Whoever loads it has nothing to compare its rows with.
-    let counting = snapshot.clone();
-    tokio::task::spawn_blocking(move || counting.recount()).await??;
     replicate_flows(bucket, snapshot).await?;
     let wanted = Wanted {
         flows: None,
         basin: orders.basin(),
     };
     archive::archive(bucket, snapshot, queue, orders.config.target_bytes, wanted).await?;
-    let auth = snapshot.auth_view.clone();
-    let views = [
-        (turso::ID, snapshot.view.clone()),
-        (crate::kernel::ID, snapshot.kernel_view.clone()),
-    ];
-    let images = tokio::task::spawn_blocking(move || {
-        let mut images = std::collections::BTreeMap::new();
-        for (id, view) in (views.into_iter()).chain(auth.map(|view| (crate::auth::ID, view))) {
-            images.insert(id, view.export()?);
-        }
-        Ok::<_, anyhow::Error>(images)
-    })
-    .await??;
-    let nodes = images
-        .iter()
-        .map(|(id, (file, sha384))| {
-            Ok((
-                (*id).into(),
-                crate::kernel::Node::new(file.metadata()?.len(), sha384.clone()),
-            ))
-        })
-        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    let graph = crate::kernel::Graph::new(&snapshot.prefix, nodes)?;
-    let viewpoint = internal(queue, crate::kernel::Operation::Reserve(graph.clone())).await?;
-    for (id, (file, _)) in &images {
-        let node = &graph.databases[*id];
-        let mut headers = epilogue::conditional_headers();
-        headers.insert("x-amz-meta-sha384", node.sha384.parse()?);
-        crate::observability::measured(
-            "upload",
-            "kernelspace",
-            crate::kernel::upload(bucket, node, file, headers),
-        )
-        .await?;
-    }
+    let writing = snapshot.clone();
+    let image = tokio::task::spawn_blocking(move || writing.image()).await??;
+    let (length, sha384) = crate::object_read::digest(&image.path()).await?;
+    let graph = kernel::Graph::new(&snapshot.prefix, kernel::Node::new(length, sha384))?;
+    let viewpoint = internal(queue, kernel::Operation::Reserve(graph.clone())).await?;
+    let node = &graph.image;
+    let mut headers = epilogue::conditional_headers();
+    headers.insert("x-amz-meta-sha384", node.sha384.parse()?);
+    crate::observability::measured(
+        "upload",
+        "kernelspace",
+        kernel::upload(bucket, node, &image.path(), headers),
+    )
+    .await?;
     let etags = crate::kernel::verify(bucket, &graph).await?;
     let command = crate::kernel::Commit::new(viewpoint.decimal(), graph)?;
     let blob = command.blob.clone();

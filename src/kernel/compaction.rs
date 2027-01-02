@@ -1,12 +1,13 @@
-//! Compacting the Basin: what its `kernel.turso` keeps of it, and the rounds that its
+//! Compacting the Basin: what it keeps of itself, and the rounds that its
 //! leader works through. Every step may be repeated.
 use super::*;
 use crate::{
     analogue,
+    collections::Rows,
     compaction::{Span, delete_orders_in},
     epilogue, object_read,
 };
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -44,7 +45,7 @@ pub(crate) fn progress(rows: &impl Read) -> Result<Progress> {
 }
 /// How far a published state's Basin has been compacted.
 pub fn reached(snapshot: &timeline::Snapshot) -> Result<Progress> {
-    progress(&turso::Rows::of(snapshot.kernel_view.connect()?))
+    progress(&snapshot.rows)
 }
 
 /// One change to the Basin's compaction, which has an event of its own.
@@ -243,7 +244,7 @@ pub struct Rounds {
 }
 /// What was last read, backups that can't be used, and when to demand something again.
 struct Search {
-    read: Option<(Arc<turso::cow::View>, Progress)>,
+    read: Option<(BigUint, Progress)>,
     unfit: BTreeSet<Viewpoint>,
     again: Instant,
     pause: Duration,
@@ -281,10 +282,10 @@ impl Rounds {
             pause: self.look,
         }
     }
-    /// The published state's `kernel.turso`.
-    fn state(&self) -> Result<turso::Rows> {
-        let snapshot = self.snapshots.borrow().clone().context("no state yet")?;
-        Ok(turso::Rows::of(snapshot.kernel_view.connect()?))
+    /// The published state's rows.
+    fn state(&self) -> Result<Rows> {
+        let snapshots = self.snapshots.borrow();
+        Ok(snapshots.as_ref().context("no state yet")?.rows.clone())
     }
     async fn take(&self, step: Step) -> Result<()> {
         crate::backup::internal(&self.queue, Operation::Compact(step)).await?;
@@ -293,15 +294,15 @@ impl Rounds {
 
     /// Do what is due, if anything. Whether there may be more to do at once.
     async fn work(&self, search: &mut Search) -> Result<bool> {
-        let view = (self.snapshots.borrow().as_ref()).map(|s| s.kernel_view.clone());
-        let Some(view) = view else {
+        let Some(snapshot) = self.snapshots.borrow().clone() else {
             return Ok(false);
         };
+        let at = snapshot.prefix.milestone().clone();
         let now = match &search.read {
-            Some((read, progress)) if Arc::ptr_eq(read, &view) => progress.clone(),
-            _ => progress(&turso::Rows::of(view.connect()?))?,
+            Some((read, progress)) if *read == at => progress.clone(),
+            _ => progress(&snapshot.rows)?,
         };
-        search.read = Some((view, now.clone()));
+        search.read = Some((at, now.clone()));
         if now.begun() {
             self.round(&now).await?;
             return Ok(true);
@@ -328,9 +329,7 @@ impl Rounds {
             }
         };
         let (backup, needed) = {
-            let view = self.snapshots.borrow().clone();
-            let view = view.map(|snapshot| snapshot.kernel_view);
-            let backups = committed(&view.context("missing kernel snapshot")?)?;
+            let backups = committed(&self.state()?)?;
             let covering = backups.into_iter().filter(|b| b.covered >= now.requested);
             let mut needed = now.requested.clone();
             let mut found = None;
@@ -448,14 +447,14 @@ mod tests {
 
     fn graph(milestone: u64) -> Graph {
         let digest = "ab".repeat(48);
-        let node = || Node::new(turso::PAGE_SIZE as u64, digest.clone());
+        let image = Node::new(engine::PAGE_SIZE as u64, digest.clone());
         Graph {
-            version: turso::VERSION.into(),
+            engine: engine::FORMAT.into(),
             milestone: milestone.to_string(),
             coordinate: "4096".into(),
             crc32c: "00000000".into(),
-            parent: digest.clone(),
-            databases: [turso::ID, ID].map(|id| (id.into(), node())).into(),
+            parent: digest,
+            image,
         }
     }
 
@@ -463,27 +462,23 @@ mod tests {
     /// and has, are taken, and they keep what its backup and later ones need.
     #[test]
     fn steps_keep_what_a_later_start_needs() -> Result<()> {
-        let state = turso::State::genesis_schema(ID, &schema())?.writable()?;
-        let (conn, rows) = (state.connection(), state.rows());
+        let rows = crate::testing::Table::new()?;
         let at = crate::cleanup::now()?;
         let mut graphs = vec![];
         for (n, covered) in [3, 6, 9, 12].into_iter().enumerate() {
             let graph = graph(covered);
             let viewpoint = next(&rows)?;
-            turso::rows::decide(ID, conn, |draft| reserve(draft, &graph, &viewpoint, &at))?;
-            let nodes = graph.databases.values();
+            rows.decide(|draft| reserve(draft, &graph, &viewpoint, &at))?;
+            let nodes = graph.nodes();
             let etags = nodes.map(|node| (node.id.clone(), "e".into())).collect();
             let command = Commit::new(viewpoint.decimal(), graph.clone())?;
             let upstream = (covered + 1).into();
-            turso::rows::decide(ID, conn, |draft| {
-                commit(draft, &command, &etags, &upstream, &at)
-            })?;
+            rows.decide(|draft| commit(draft, &command, &etags, &upstream, &at))?;
             assert_eq!(viewpoint.decimal(), (n + 1).to_string());
             graphs.push(graph);
         }
         let vp = |n: u32| Viewpoint::parse(&n.to_string()).unwrap();
-        let take =
-            |step: Step| turso::rows::decide(ID, conn, |draft| decide(draft, &step, &20u8.into()));
+        let take = |step: Step| rows.decide(|draft| decide(draft, &step, &20u8.into()));
         let ask = |milestone: u32| Step::Ask {
             milestone: milestone.into(),
         };
@@ -496,7 +491,7 @@ mod tests {
             recheck: "later".into(),
         };
         let forget = || {
-            let nodes = graphs.iter().flat_map(|graph| graph.databases.values());
+            let nodes = graphs.iter().flat_map(|graph| graph.nodes());
             let nodes = nodes.map(|node| node.id.clone()).collect();
             Step::Forget { nodes }
         };
@@ -513,7 +508,7 @@ mod tests {
         assert_eq!(progress(&rows)?.requested, 5u8.into());
         assert!(take(begin(2, 6)).is_err(), "unmarked");
         let marked = |n: u32| {
-            turso::rows::decide(ID, conn, |draft| {
+            rows.decide(|draft| {
                 let task = texts(["basin", &vp(n).lexidecimal()]);
                 draft.delete(&Record::new("kernel_marking_tasks", task)?)
             })
@@ -529,14 +524,14 @@ mod tests {
         assert!(take(begin(2, 6)).is_err(), "it has begun");
         assert!(take(release(2)).is_err(), "it is needed");
         take(forget())?;
-        assert_eq!(kept()?, (4, 8));
+        assert_eq!(kept()?, (4, 4));
         for _ in 0..2 {
             take(release(1))?;
-            assert_eq!(idle(&rows, "", 9)?.len(), 2);
+            assert_eq!(idle(&rows, "", 9)?.len(), 1);
         }
         for _ in 0..2 {
             take(forget())?;
-            assert_eq!(kept()?, (3, 6));
+            assert_eq!(kept()?, (3, 3));
         }
         take(finish())?;
         assert!(take(release(1)).is_err() && take(finish()).is_err());

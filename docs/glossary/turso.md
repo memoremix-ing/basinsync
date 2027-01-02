@@ -7,4 +7,4 @@
 A *SQLite-compatible database engine*[~][turso-manual] written in Rust.
 Its *MVCC*[~][mvcc] journal records row versions; checkpointing materializes them into
 B-tree pages. *DurableStorage*[~][durable-storage] permits a custom logical-log durability backend.
-basinsync uses it to learn which rows each transaction changes.
+basinsync uses it as a store of keys and values.

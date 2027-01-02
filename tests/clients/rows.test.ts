@@ -43,11 +43,8 @@ test("a null is a value, not a default", () => {
   expect(() => basin.change({ ...edit([{ b: "d" }, { id: "y", b: "e" }]), schema: [] })).toThrow();
 });
 test("a backup has every table and row of its Timeline", () => {
-  const basin = { flows: [{ id: "a" }], locks: [], kernel_state: [{ id: 1 }], kernel_tasks: [], grants: [{ user: "u" }] };
-  const { flows, locks } = basin;
-  sameRows("default.turso", { locks, flows }, basin);
-  sameRows("kernel.turso", { kernel_state: [{ id: 1n }], tasks: [] }, basin);
-  const wrong: Tables[] = [{ flows }, { flows, locks, others: [] }, { flows: [], locks }, {}];
-  for (const image of wrong) expect(() => sameRows("default.turso", image, basin)).toThrow();
-  expect(() => sameRows("kernel.turso", { kernel_state: [{ id: 1 }] }, basin)).toThrow();
+  const flows = [{ id: 1n }, { id: "b" }], locks: Tables[string] = [], basin = { flows, locks };
+  sameRows({ locks, flows: [{ id: "b" }, { id: 1 }] }, basin);
+  const wrong: Tables[] = [{ flows }, { flows, locks, others: [] }, { flows: [flows[0]!], locks }, { flows: [flows[0]!, { id: "c" }], locks }, {}];
+  for (const image of wrong) expect(() => sameRows(image, basin)).toThrow();
 });

@@ -4,22 +4,21 @@
 //! or replays them, so no event or backup has the files. A backup covers whole files at a
 //! time, which is how they go away.
 use crate::{
+    database::Database,
     deltaflow::{Leases, Request, positive},
+    engine::{Edits, Layers, Version},
     lexidecimal,
+    rows::{Tuple, Value},
     spool::{Piece, Spool},
-    turso::{self, Branch, Rows, cow::View},
 };
 use anyhow::{Context, Result};
 use num_bigint::BigUint;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
-use turso_core::{Connection, Value};
 
-pub(crate) const ID: &str = "recent.turso";
-const SCHEMA: &str = "CREATE TABLE feeds (flow TEXT NOT NULL, lowest TEXT NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, ranges TEXT NOT NULL, strength BLOB NOT NULL, deltas BLOB NOT NULL, PRIMARY KEY (flow, highest));";
 /// Bytes of events at which to end a row. An event with more has one of its own.
 const ROW: usize = if cfg!(test) { 100 } else { 256 << 10 };
 
@@ -48,15 +47,16 @@ pub struct Entry {
     parts: Vec<Part>,
 }
 impl Entry {
-    fn highest(&self) -> BigUint {
+    /// Its last event.
+    fn last(&self) -> BigUint {
         let counts = self.parts.iter().map(|part| part.count);
-        &self.after + counts.sum::<u32>() + 1u8
+        &self.after + counts.sum::<u32>()
     }
     /// Take what it has, and leave one for what follows.
     fn split(&mut self) -> Self {
         let next = Self {
             flow: self.flow.clone(),
-            after: self.highest() - 1u8,
+            after: self.last(),
             coordinate: self.coordinate.clone(),
             ranges: vec![],
             strength: (self.parts.iter().rev())
@@ -130,21 +130,6 @@ pub(crate) fn entries<'a>(
     entries
 }
 
-fn text(value: impl Into<String>) -> Value {
-    Value::build_text(value.into())
-}
-fn run(conn: &Arc<Connection>, sql: &str, rows: impl Iterator<Item = Vec<Value>>) -> Result<()> {
-    let mut statement = conn.prepare(sql)?;
-    for row in rows {
-        for (index, value) in row.into_iter().enumerate() {
-            statement.bind_at((index + 1).try_into()?, value)?;
-        }
-        statement.run_ignore_rows()?;
-        statement.reset()?;
-    }
-    Ok(())
-}
-
 /// The length that stands for nothing at all.
 const NONE: u8 = u8::MAX;
 fn pack(parts: &[Part]) -> Vec<u8> {
@@ -192,21 +177,63 @@ fn unpack(mut packed: &[u8]) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-fn insert(conn: &Arc<Connection>, entries: &[Entry]) -> Result<()> {
-    let rows = entries.iter().map(|entry| {
-        let ranges: Vec<_> = entry.ranges.iter().map(|r| (r.start, r.end)).collect();
-        vec![
-            text(&entry.flow),
-            text(positive(&(&entry.after + 1u8))),
-            text(positive(&entry.highest())),
-            text(positive(&entry.coordinate)),
-            text(serde_json::to_string(&ranges).expect("numbers")),
-            Value::from_blob(entry.strength.clone()),
-            Value::from_blob(pack(&entry.parts)),
-        ]
-    });
-    let sql = "INSERT INTO feeds (flow, lowest, highest, coordinate, ranges, strength, deltas) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-    run(conn, sql, rows)
+/// Where its entries are, in order, each by its last event.
+fn of(flow: &str) -> Vec<u8> {
+    let mut key = Tuple::default();
+    key.text(flow);
+    key.into_bytes()
+}
+/// What comes after all that begins so, as no value begins with this byte.
+fn past(mut key: Vec<u8>) -> Vec<u8> {
+    key.push(0xff);
+    key
+}
+fn place(flow: &str, last: &BigUint) -> Vec<u8> {
+    let mut key = Tuple::after(of(flow));
+    key.text(&positive(last));
+    key.into_bytes()
+}
+impl Entry {
+    fn write(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut all = Tuple::default();
+        all.text(&positive(&self.after))
+            .text(&positive(&self.coordinate))
+            .value(&Value::Bytes(self.strength.clone()))
+            .value(&Value::Bytes(pack(&self.parts)));
+        for range in &self.ranges {
+            // No event is so long that these would not fit.
+            all.int(range.start as i64).int(range.end as i64);
+        }
+        (place(&self.flow, &self.last()), all.into_bytes())
+    }
+    fn read(flow: &str, bytes: &[u8]) -> Result<Self> {
+        let mut values = Tuple::read(bytes)?.into_iter();
+        let (after, coordinate, strength, parts) =
+            match [values.next(), values.next(), values.next(), values.next()] {
+                [
+                    Some(Value::Text(after)),
+                    Some(Value::Text(coordinate)),
+                    Some(Value::Bytes(strength)),
+                    Some(Value::Bytes(parts)),
+                ] => (after, coordinate, strength, parts),
+                other => anyhow::bail!("an entry of the index with {other:?}"),
+            };
+        let mut ranges = vec![];
+        while let Some(start) = values.next() {
+            let (Value::Int(start), Some(Value::Int(end))) = (start, values.next()) else {
+                anyhow::bail!("an entry of the index without a range's end");
+            };
+            ranges.push(start.try_into()?..end.try_into()?);
+        }
+        Ok(Self {
+            flow: flow.to_owned(),
+            after: milestone(&after)?,
+            coordinate: milestone(&coordinate)?,
+            ranges,
+            strength,
+            parts: unpack(&parts)?,
+        })
+    }
 }
 fn milestone(text: &str) -> Result<BigUint> {
     lexidecimal::decode(text)?
@@ -214,27 +241,14 @@ fn milestone(text: &str) -> Result<BigUint> {
         .context("a negative number in the index")
 }
 fn each(
-    rows: &Rows,
+    entries: &Layers,
     flow: &str,
     after: &BigUint,
     mut read: impl FnMut(Entry) -> Result<bool>,
 ) -> Result<()> {
-    let sql = "SELECT lowest, coordinate, ranges, strength, deltas FROM feeds WHERE flow = ?1 AND highest > ?2 ORDER BY highest";
-    let values = [text(flow), text(positive(&(after + 1u8)))];
-    rows.each(sql, values, |row| {
-        let (Value::Blob(strength), Value::Blob(parts)) = (row.get_value(3), row.get_value(4))
-        else {
-            anyhow::bail!("a strength and deltas must be blobs");
-        };
-        let ranges: Vec<(usize, usize)> = serde_json::from_str(row.get::<&str>(2)?)?;
-        read(Entry {
-            flow: flow.to_owned(),
-            after: milestone(row.get::<&str>(0)?)? - 1u8,
-            coordinate: milestone(row.get::<&str>(1)?)?,
-            ranges: ranges.into_iter().map(|(a, b)| a..b).collect(),
-            strength: strength.clone(),
-            parts: unpack(parts)?,
-        })
+    let start = place(flow, &(after + 1u8));
+    entries.pass(&*start..&*past(of(flow)), |_, entry| {
+        read(Entry::read(flow, &entry)?)
     })
 }
 
@@ -253,29 +267,9 @@ pub struct Found<'a> {
     pub bytes: &'a [u8],
 }
 
-/// One version of a file.
-struct Version {
-    view: Arc<View>,
-    rows: OnceLock<Rows>,
-}
-impl Version {
-    fn of(view: Arc<View>) -> Arc<Self> {
-        Arc::new(Self {
-            view,
-            rows: OnceLock::new(),
-        })
-    }
-    fn rows(&self) -> Result<&Rows> {
-        if self.rows.get().is_none() {
-            let _ = self.rows.set(Rows::of(self.view.connect()?));
-        }
-        self.rows.get().context("just set")
-    }
-}
-
 /// The index as it is after one of the Basin's events. The oldest file is the first.
 #[derive(Clone, Default)]
-pub struct Index(Vec<Arc<Version>>);
+pub struct Index(Vec<Layers>);
 impl Index {
     /// Read the Flow's events after `after`, for as long as `take` returns `true` and
     /// the next is here. If the next has more than `most` bytes, and more than any that
@@ -295,7 +289,7 @@ impl Index {
             if !wanted {
                 break;
             }
-            each(file.rows()?, flow, &last.clone(), |entry| {
+            each(file, flow, &last.clone(), |entry| {
                 let mut at = entry.after;
                 if at > last {
                     wanted = false;
@@ -352,7 +346,7 @@ impl Index {
         mut take: impl FnMut(&[u8], Option<&Leases>),
     ) -> Result<()> {
         for file in &self.0 {
-            each(file.rows()?, flow, after, |entry| {
+            each(file, flow, after, |entry| {
                 let mut at = entry.after;
                 let mut strength = entry.strength;
                 for part in entry.parts {
@@ -376,11 +370,14 @@ impl Index {
     pub fn flows(&self) -> Result<BTreeSet<String>> {
         let mut flows = BTreeSet::new();
         for file in &self.0 {
-            let sql = "SELECT DISTINCT flow FROM feeds";
-            flows.extend(
-                file.rows()?
-                    .select(sql, [], |row| Ok(row.get::<String>(0)?))?,
-            );
+            let mut start = vec![];
+            while let Some((key, _)) = file.first(&*start..&[0xff], 1)?.pop() {
+                let Some(Value::Text(flow)) = Tuple::read(&key)?.into_iter().next() else {
+                    anyhow::bail!("an entry of the index without a Flow");
+                };
+                start = past(of(&flow));
+                flows.insert(flow);
+            }
         }
         Ok(flows)
     }
@@ -388,66 +385,59 @@ impl Index {
 
 /// Entries at which to begin another file.
 const FILE: usize = if cfg!(test) { 5 } else { 16384 };
+#[derive(Default)]
 struct File {
-    branch: Branch,
-    version: Arc<Version>,
+    database: Database,
+    /// Where each of the Basin's events begins whose entries wait.
+    waiting: VecDeque<BigUint>,
     count: usize,
     /// No event that it has any of begins here or after.
     end: BigUint,
-}
-impl File {
-    fn new() -> Result<Self> {
-        let genesis = turso::State::genesis_schema(ID, SCHEMA)?;
-        let view = genesis.view()?.clone();
-        Ok(Self {
-            branch: Branch::of(view.clone(), ID)?,
-            version: Version::of(view),
-            count: 0,
-            end: BigUint::ZERO,
-        })
-    }
-    /// Make its next version, or go on from this one.
-    fn change(&mut self, change: impl FnOnce(&Arc<Connection>) -> Result<()>) -> Result<()> {
-        let changed = self.branch.transaction(change);
-        match changed.and_then(|()| self.branch.snapshot()) {
-            Ok(view) => {
-                self.version = Version::of(view);
-                Ok(())
-            }
-            Err(error) => {
-                self.branch = Branch::of(self.version.view.clone(), ID)?;
-                Err(error)
-            }
-        }
-    }
 }
 /// The files that a server writes the index in.
 #[derive(Default)]
 pub struct Recent(Vec<File>);
 impl Recent {
     pub(crate) fn index(&self) -> Index {
-        Index(self.0.iter().map(|file| file.version.clone()).collect())
+        Index(
+            self.0
+                .iter()
+                .map(|file| file.database.layers().clone())
+                .collect(),
+        )
     }
     /// Add one of the Basin's events.
-    pub(crate) fn add(&mut self, entries: &[Entry]) -> Result<()> {
+    pub(crate) fn add(&mut self, entries: &[Entry]) {
         let Some(first) = entries.first() else {
-            return Ok(());
+            return;
         };
         if self.0.last().is_none_or(|last| last.count >= FILE) {
-            self.0.push(File::new()?);
+            self.0.push(File::default());
         }
-        let file = self.0.last_mut().context("just added")?;
+        let file = self.0.last_mut().expect("just added");
         file.end = &first.coordinate + 1u8;
         file.count += entries.len();
-        file.change(|conn| insert(conn, entries))
+        file.waiting.push_back(first.coordinate.clone());
+        let edits = entries.iter().map(Entry::write);
+        let edits: Edits = edits.map(|(key, value)| (key, Some(value))).collect();
+        file.database.push(Arc::new(edits));
     }
     /// Forget events from here on, which failed.
-    pub(crate) fn undo(&mut self, coordinate: &BigUint) -> Result<()> {
-        for file in self.0.iter_mut().filter(|file| file.end > *coordinate) {
-            let sql = "DELETE FROM feeds WHERE coordinate >= ?1";
-            let row = vec![text(positive(coordinate))];
-            file.change(|conn| run(conn, sql, std::iter::once(row)))?;
-            file.end.clone_from(coordinate);
+    pub(crate) fn undo(&mut self, coordinate: &BigUint) {
+        for file in &mut self.0 {
+            file.waiting.retain(|event| event < coordinate);
+            file.database.forget(file.waiting.len());
+            file.end = file.end.clone().min(coordinate.clone());
+        }
+    }
+    /// Have files keep what is published, which is all before here.
+    pub(crate) fn settle(&mut self, coordinate: &BigUint) -> Result<()> {
+        for file in &mut self.0 {
+            let left = (file.waiting.iter()).filter(|event| *event >= coordinate);
+            file.database.settle(left.count())?;
+            while file.waiting.len() > file.database.waiting() {
+                file.waiting.pop_front();
+            }
         }
         Ok(())
     }

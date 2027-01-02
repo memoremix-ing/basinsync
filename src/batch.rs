@@ -1,12 +1,12 @@
 //! What clients' commands do in one event, each decided against what those before it do.
 use crate::{
+    collections::Rows,
     commits,
     deltaflow::{Latest, Leases, Request, Row},
     event::{BlobRange, Command, FlowCommand, Marker, Place},
     feeds, flow_orders,
     lexidecimal::Viewpoint,
     store::{self, Read},
-    turso,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -250,16 +250,16 @@ impl Draft {
         Ok(draft)
     }
     /// Check that an edit did what these commands do.
-    pub(crate) fn verify(&self, after: &turso::State) -> Result<()> {
+    pub(crate) fn verify(&self, after: &Rows) -> Result<()> {
         for (flow, place) in &self.places {
-            let found = after.latest(flow)?;
+            let found = commits::latest(after, flow)?;
             ensure!(
                 found.as_ref() == Some(&place.viewpoint),
                 "recovered Viewpoint mismatch"
             );
         }
         for (flow, row) in &self.rows {
-            let found = Row::load(&after.rows(), flow)?;
+            let found = Row::load(after, flow)?;
             ensure!(
                 found.as_ref() == Some(row),
                 "recovered Flow {flow:?} disagrees with its deltaflow"
@@ -269,20 +269,20 @@ impl Draft {
     }
 }
 
-/// A version of `default.turso` on its own.
-impl Before for turso::State {
+/// A version on its own, without the latest events.
+impl Before for Rows {
     fn place(&self, flow: &str) -> Result<Place> {
-        turso::State::place(self, flow)
+        commits::place(self, flow)
     }
     fn tail(&self, flow: &str) -> Result<Option<Row>> {
-        Row::load(&self.rows(), flow)
+        Row::load(self, flow)
     }
     fn is_branch(&self, flow: &str) -> Result<bool> {
-        let origin = crate::branching::origin(&self.rows(), flow);
+        let origin = crate::branching::origin(self, flow);
         Ok(origin.context("an unreadable origin")?.is_some())
     }
     fn strength(&self, flow: &str, event: &BigUint) -> Result<Vec<u8>> {
-        flow_orders::strength_since(&self.rows(), &Default::default(), flow, event)
+        flow_orders::strength_since(self, &Default::default(), flow, event)
     }
 }
 

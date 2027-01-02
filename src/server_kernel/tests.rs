@@ -129,8 +129,7 @@ fn find(fake: &Fake) -> Result<Found> {
             let root = envbuf::message(&object.bytes)?;
             let graph = basinsync::kernel::Graph::decode(root)?;
             found.backups.push(Some(graph.milestone.parse()?));
-            let ids = graph.databases.into_values().map(|node| node.id);
-            found.named.push(ids.collect());
+            found.named.push([graph.image.id].into());
         }
     }
     for (key, _) in under("kernelspace/basin/heap/") {
@@ -612,32 +611,38 @@ fn stops_once_damaged(readable: bool) -> Result<()> {
     // Servers of other tests have files in the same folder.
     let flow = format!("damaged-{}", uuid::Uuid::new_v4());
     with_servers_held_at(&HELD, async |[mut one, _, _]| {
-        one.settings.backup_interval = Duration::ZERO;
-        one.start().await?;
+        one.start_with(backing_up()).await?;
         one.commits(&flow).await?;
-        write(&one, 1..=2).await?;
+        // The second backup has the root of the first.
+        let covered = |found: Found| found.backups.first() >= Some(&Some(found.asked));
         let mut named = flow.clone();
-        if !readable {
-            one.crash();
-            one.start_with(backing_up()).await?;
-            let covered = |found: Found| found.backups.first() >= Some(&Some(found.asked));
+        for n in 1..=2 {
+            write(&one, n..=n).await?;
             until("backups", || covered(find(&one.fake).unwrap())).await?;
-            named = latest_root(&one.fake)?;
+            if !readable && n == 1 {
+                named = latest_root(&one.fake)?;
+            }
+        }
+        // One that starts has all that its backup has in its file.
+        one.crash();
+        if readable {
+            one.settings.backup_interval = Duration::ZERO;
+        }
+        one.start().await?;
+        assert!(damage(&named)? > 0, "no file has the row");
+        // It has the file's pages in memory too, until it has put more events there.
+        let mut written = Ok(());
+        for n in 0..32 {
+            written = written.and(one.commits(&format!("g{n}")).await);
         }
         let before = find(&one.fake)?.backups;
-        // Later, or the engine would write what it has in memory over it.
-        assert!(damage(&named)? > 0, "no file has the row");
-        if readable {
-            // It backs up once something asks for that.
-            assert_eq!(compact(&one, Value::Null).await?.0, 202);
-        } else {
-            // Or may stop before it answers.
-            write(&one, 3..=3).await.ok();
-        }
+        // It backs up once something asks for that, or may have stopped by now.
+        let asked = compact(&one, Value::Null).await;
+        assert!(!readable || written.is_ok() && asked?.0 == 202);
         let mut failure = one.process().running.failure.clone();
         let failed = failure.wait_for(|failed| *failed);
         tokio::time::timeout(PATIENCE, failed).await??;
-        assert_eq!(find(&one.fake)?.backups, before);
+        assert!(!readable || find(&one.fake)?.backups == before);
         let error = one.stop().await.unwrap_err();
         assert!(error.is::<timeline::Damaged>(), "{error:#}");
         one.start().await?;

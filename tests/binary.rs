@@ -207,12 +207,13 @@ fn binaries_follow_and_succeed_each_other() -> Result<()> {
     let name = &gates["pair"].0;
     runtime.block_on(async {
         seed(&Site::new(&fake.bucket(name))).await?;
-        let endpoints = || {
+        let listed = || -> Vec<String> {
             let store = fake.store();
             let keys = store.objects.keys();
-            keys.filter(|key| key.starts_with("kernelspace/endpoints/"))
-                .count()
+            let keys = keys.filter(|key| key.starts_with("kernelspace/endpoints/"));
+            keys.map(ToString::to_string).collect()
         };
+        let endpoints = || listed().len();
         // Succession must not need the timeout.
         let environment = [
             ("BASINSYNC_IROH_LISTEN", "127.0.0.1:0"),
@@ -248,15 +249,24 @@ fn binaries_follow_and_succeed_each_other() -> Result<()> {
         assert_eq!(endpoints(), 0);
 
         // One that is killed can't delete its own, so the next beside it does.
-        drop(Server::start(&fake, name, &environment).await?);
-        assert_eq!(endpoints(), 1);
+        // It may be ready before its own is there.
+        let killed = Server::start(&fake, name, &environment).await?;
+        let another = async |than: Vec<String>| -> Result<Vec<String>> {
+            let found = async {
+                loop {
+                    let found = listed();
+                    if found.len() == 1 && found != than {
+                        return found;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            };
+            Ok(timeout(PATIENCE, found).await?)
+        };
+        let left = another(vec![]).await?;
+        drop(killed);
         let next = Server::start(&fake, name, &environment).await?;
-        timeout(PATIENCE, async {
-            while endpoints() != 1 {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
+        another(left).await?;
         assert!(next.terminate().await?.success());
         assert_eq!(endpoints(), 0);
         Ok::<_, anyhow::Error>(())

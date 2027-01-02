@@ -8,7 +8,6 @@ use crate::{
     object_read, rounds,
     store::Read,
     timeline::Snapshot,
-    turso::Rows,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -119,7 +118,7 @@ pub fn due(
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>> {
     let now = after(Duration::ZERO)?;
-    rounds::due(&Rows::of(snapshot.view.connect()?), &now, limit, wanted)
+    rounds::due(&snapshot.rows, &now, limit, wanted)
 }
 
 /// What there is to do for a Flow.
@@ -133,7 +132,7 @@ pub struct Work {
     pub recheck: Option<String>,
 }
 pub fn work(snapshot: &Snapshot, flow: &str) -> Result<Work> {
-    let rows = &Rows::of(snapshot.view.connect()?);
+    let rows = &snapshot.rows;
     let revision = commits::revision(rows, flow)?;
     let now = after(Duration::ZERO)?;
     Ok(Work {
@@ -146,7 +145,7 @@ pub fn work(snapshot: &Snapshot, flow: &str) -> Result<Work> {
 
 /// Flows of these sweeping tasks that are over, if they have been compacted.
 pub fn swept(snapshot: &Snapshot, tasks: &[crate::cleanup::Task]) -> Result<BTreeSet<String>> {
-    let rows = &Rows::of(snapshot.view.connect()?);
+    let rows = &snapshot.rows;
     let mut swept = BTreeSet::new();
     for task in tasks {
         if !rounds::progress(rows, &task.flow)?.viewpoint.is_none()
@@ -173,7 +172,7 @@ pub async fn prepare(
     (revision, viewpoint): (&Uuid, &Viewpoint),
     recheck: String,
 ) -> Result<Ready> {
-    let rows = &Rows::of(snapshot.view.connect()?);
+    let rows = &snapshot.rows;
     if rounds::unsettled(rows, flow, viewpoint)? {
         return Ok(Ready::Waiting);
     }
@@ -241,9 +240,9 @@ pub fn left(
     erasure: &Erasure,
     markers: usize,
 ) -> Result<(Vec<Viewpoint>, bool)> {
-    let rows = Rows::of(snapshot.view.connect()?);
-    let markers = erasure::markers(&rows, flow, erasure, markers)?;
-    Ok((markers, !erasure::releasable(&rows, flow, 1)?.is_empty()))
+    let rows = &snapshot.rows;
+    let markers = erasure::markers(rows, flow, erasure, markers)?;
+    Ok((markers, !erasure::releasable(rows, flow, 1)?.is_empty()))
 }
 
 /// Replace a marker with a tombstone, and only then delete its sign.
@@ -279,7 +278,7 @@ pub async fn delete_late(
     snapshot: impl Fn() -> Result<Snapshot>,
     (flow, revision): (&str, &Uuid),
 ) -> Result<usize> {
-    let compacted = flow_orders::compacted(&Rows::of(snapshot()?.view.connect()?), flow)?;
+    let compacted = flow_orders::compacted(&snapshot()?.rows, flow)?;
     let span = Span {
         after: BigUint::ZERO,
         through: compacted.milestone,
@@ -298,7 +297,7 @@ fn unwanted(
     flow: &str,
 ) -> impl Fn(&mut BTreeMap<String, Order>) -> Result<()> {
     move |found| {
-        let rows = &Rows::of(snapshot()?.view.connect()?);
+        let rows = &snapshot()?.rows;
         let mut wanted = vec![];
         for (key, order) in found.iter() {
             if !flow_orders::has_erased(rows, flow, order)? {

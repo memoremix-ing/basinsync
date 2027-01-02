@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
@@ -132,34 +131,24 @@ export async function replay(s3: S3Client, bucket: string, through?: bigint): Pr
   for (const key of keys) if (through === undefined || fromKey(key) <= through) basin.apply(rowsAt(await read(s3, bucket, key)));
   return basin.tables();
 }
-/** A backup's image as SQLite reads it, from a new file at `path`; without the engine's own tables, and the record of its Milestone. */
-export function tablesIn(image: Uint8Array, path: string): { milestone: string; tables: Tables } {
-  const plain = new Uint8Array(image);
-  // Turso marks a database that has several versions, which SQLite wouldn't open. An image has only one.
-  plain[18] = plain[19] = 1;
-  writeFileSync(path, plain);
-  const db = new Database(path, { readonly: true });
-  try {
-    assert.deepEqual(db.query("PRAGMA integrity_check").all(), [{ integrity_check: "ok" }]);
-    const names = (db.query("SELECT name FROM sqlite_schema WHERE type='table'").all() as { name: string }[])
-      .map(({ name }) => name).filter(name => !name.startsWith("sqlite_") && !name.startsWith("__turso_"));
-    const all = (name: string) => db.query(`SELECT * FROM "${name}"`).all() as Named[];
-    const { milestone } = all("basin")[0] as { milestone: string };
-    return { milestone, tables: Object.fromEntries(names.filter(name => name !== "basin").map(name => [name, all(name)])) };
-  } finally { db.close(); }
+/** What a backup's image has, written to a new file at `path`. Only its engine can read it, so this asks the server's own code. */
+export async function tablesIn(image: Uint8Array, path: string): Promise<{ milestone: string; tables: Tables }> {
+  writeFileSync(path, image);
+  const tool = `${import.meta.dir}/../../target/debug/examples/recovery-fixture`;
+  const shown = Bun.spawn([tool, "--rows", path], { stdout: "pipe", stderr: "pipe" });
+  const [text, error, code] = await Promise.all([new Response(shown.stdout).text(), new Response(shown.stderr).text(), shown.exited]);
+  assert.equal(code, 0, error);
+  return JSON.parse(text, (_, value) => typeof value?.bytes === "string" ? new Uint8Array(Buffer.from(value.bytes, "hex")) : value);
 }
 /** Rows with neither an order, nor kinds of numbers or bytes. */
 const plainly = (rows: Named[]) => rows.map(row => JSON.stringify(Object.keys(row).sort().map(name => {
   const value = row[name]!;
   return [name, value instanceof Uint8Array ? { bytes: Buffer.from(value).toString("hex") } : typeof value === "bigint" ? Number(value) : value];
 }))).sort();
-/** The database that has a collection. */
-const databaseOf = (name: string) => name.startsWith("kernel") ? "kernel.turso" : ["api_keys", "grants"].includes(name) ? "auth.turso" : "default.turso";
-/** Backups have what their Timeline says: the database of this name has all of its tables, and these rows. */
-export function sameRows(database: "default.turso" | "kernel.turso", image: Tables, basin: Tables): void {
-  const of = (name: string) => database === "kernel.turso" && basin[`kernel_${name}`] ? `kernel_${name}` : name;
-  assert.deepEqual(Object.keys(image).map(of).sort(), Object.keys(basin).filter(name => databaseOf(name) === database).sort());
-  for (const name of Object.keys(image)) assert.deepEqual(plainly(image[name]!), plainly(basin[of(name)]!), name);
+/** Backups have what their Timeline says: all of its tables, and these rows. */
+export function sameRows(image: Tables, basin: Tables): void {
+  assert.deepEqual(Object.keys(image).sort(), Object.keys(basin).sort());
+  for (const name of Object.keys(image)) assert.deepEqual(plainly(image[name]!), plainly(basin[name]!), name);
 }
 /**
  * Once a suite's servers are gone, keep the rows of each Timeline in its buckets that still has every event, and fail the suite

@@ -21,7 +21,7 @@ module reads {
     | Complete(int)  // the ETag of this BulkOrder, counted from one
     | Backup(int)    // which covers this many of the Basin's events
   type Order = { highest: int, complete: bool }
-  // What the Basin's events so far say: its `default.turso` and `auth.turso`.
+  // What the Basin's events so far say: its rows, with those of keys and grants.
   type State = { at: int, flow: List[int], allowed: bool, orders: List[Order], backup: int }
   // `recent` is what its own disk has of the Flow, and `base` how many of the Basin's
   // events the backup covers that it was recovered from.

@@ -64,15 +64,15 @@ pub(crate) struct Got {
     pub(crate) events: Vec<Vec<u8>>,
     /// Payloads with links, with feeds, and with neither.
     by: [usize; 3],
-    /// The code of its error, "end" if it completed, or "open".
+    /// The code of its error, "end" if it completed, "gone" if a link led to nothing, or "open".
     pub(crate) end: String,
     pub(crate) latest: Option<(u64, Vec<u8>)>,
     /// The last of the Basin's events that a payload was made from.
     milestone: u64,
 }
 
-/// GET a link as a browser would, with exactly the headers it came with.
-async fn fetch(link: &Link) -> Result<Vec<u8>> {
+/// GET a link as a browser would, with exactly the headers it came with, if it is still there.
+async fn fetch(link: &Link) -> Result<Option<Vec<u8>>> {
     let (host, path) = link
         .url
         .strip_prefix("http://")
@@ -93,8 +93,11 @@ async fn fetch(link: &Link) -> Result<Vec<u8>> {
         .lines()
         .next()
         .unwrap();
-    anyhow::ensure!(status.contains("206"), "{status}");
-    Ok(response.split_off(head + 4))
+    if status.contains("404") {
+        return Ok(None);
+    }
+    anyhow::ensure!(status.contains("206"), "{status} for {path}");
+    Ok(Some(response.split_off(head + 4)))
 }
 
 /// A read under way, checked as it goes.
@@ -163,7 +166,13 @@ impl Reading {
         }
         assert_eq!(number(&reply.after), self.after);
         let (kind, feed) = match (reply.link, reply.events) {
-            (Some(link), None) => (0, fetch(&link).await?),
+            (Some(link), None) => match fetch(&link).await? {
+                Some(feed) => (0, feed),
+                None => {
+                    self.got.end = "gone".into();
+                    return Ok(false);
+                }
+            },
             (None, Some(events)) => (1, events.into_vec()),
             (None, None) => (2, vec![]),
             both => panic!("{both:?}"),
@@ -213,9 +222,25 @@ pub(crate) async fn read_at(
     after: u64,
     through: Option<u64>,
 ) -> Result<Got> {
-    let mut reading = Reading::open(client, flow, after, through, false)?;
-    reading.strength = strength.into();
-    reading.finish().await
+    let mut got = Got::default();
+    let deadline = Instant::now() + PATIENCE;
+    // A follower may not have heard yet that what it links to is compacted. Then a client asks again.
+    while got.end.is_empty() || got.end == "gone" && Instant::now() < deadline {
+        let after = after + got.events.len() as u64;
+        let mut reading = Reading::open(client, flow, after, through, false)?;
+        reading.strength = strength.into();
+        let mut more = reading.finish().await?;
+        got.events.append(&mut more.events);
+        for (all, by) in got.by.iter_mut().zip(more.by) {
+            *all += by;
+        }
+        got = Got {
+            events: got.events,
+            by: got.by,
+            ..more
+        };
+    }
+    Ok(got)
 }
 
 /// Append events `from..=to` to a Flow that has those before, `each` at a time.

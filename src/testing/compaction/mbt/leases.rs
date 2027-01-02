@@ -98,7 +98,7 @@ impl LeasesDriver {
         })
     }
     fn rows(&self) -> Rows {
-        self.world.db().rows()
+        self.world.db()
     }
 
     /// Whether the server leases it.

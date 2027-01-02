@@ -101,6 +101,8 @@ struct Input {
     unfinished: usize,
     turn: Option<OwnedSemaphorePermit>,
     waiting: bool,
+    /// Whether it waited since someone last asked.
+    waited: bool,
 }
 
 impl Meter {
@@ -121,9 +123,19 @@ impl Meter {
             input.turn = None;
         }
     }
-    /// Whether the connection is not reading, so that silence means nothing.
-    pub fn waits(&self) -> bool {
-        self.input().waiting || self.memory.full()
+    /// Wait until there is room for more.
+    pub async fn room(&self) {
+        if self.memory.full() {
+            self.input().waited = true;
+            self.memory.room().await;
+        }
+    }
+    /// Whether the connection didn't read at some time since this was last asked, so that silence until now means
+    /// nothing. Its turn may have come just now, with the peer's message still to be read.
+    pub fn waited(&self) -> bool {
+        let mut input = self.input();
+        let waited = std::mem::take(&mut input.waited);
+        waited || input.waiting || self.memory.full()
     }
 }
 
@@ -155,7 +167,7 @@ impl<S> Metered<S> {
         if input.turn.is_some() || input.unfinished < SMALL {
             return Poll::Ready(());
         }
-        input.waiting = true;
+        (input.waiting, input.waited) = (true, true);
         let turn = self.turn.get_or_insert_with(|| {
             let memory = self.meter.memory.clone();
             Box::pin(async move {

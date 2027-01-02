@@ -2,6 +2,7 @@
 [auth-protocol]: <auth-protocol.md>
 [basin]: <glossary/basin.md>
 [basin-backup]: <basin-backup.md>
+[basin-rows]: <basin-rows.md>
 [basin-timeline]: <basin-timeline.md>
 [branching-protocol]: <branching-protocol.md>
 [bulk-manifest]: <glossary/bulk-manifest.md>
@@ -186,7 +187,7 @@ batch in the order they were admitted, each against what those before it did. Th
 *Range*[~][range-get] that a *status*[~][epilogue-protocol] gives into such an event shows none
 of its deltas.
 
-`default.turso` holds what validation needs, and the index of every
+The *Basin's rows*[~][basin-rows] have what validation needs, and the index of every
 *Flow's*[~][flow] *BulkOrders*[~][bulk-order]:
 
 ```sql
@@ -242,12 +243,12 @@ that it writes as it prepares or replays one:
 
 - the *Basin's*[~][basin] events themselves, where their
   *byte coordinates*[~][byte-coordinate] find them, for both kinds of *BulkOrder*[~][bulk-order];
-- `recent.turso`, an index of them: for each *Flow*[~][flow] that an event appends to, which
+- an index of them: for each *Flow*[~][flow] that an event appends to, which
   *Milestones*[~][milestone] it has, where in the event they are, the *update
   id*[~][update-id] and *leases*[~][lease-protocol] of each delta, and the
   *strength*[~][strength] after each event.
 
-No event or backup has the index. Journaling it in `default.turso` would add to every event of
+No event or backup has the index. Journaling it among the *Basin's*[~][basin] rows would add to every event of
 the *Timeline*[~][timeline] what its deltaflows already say. Recovery makes both again
 from the events it replays. What an event that failed left behind is never read. Forget what
 a `commitkernel` covers, whole files at a time.

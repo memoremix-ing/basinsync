@@ -564,23 +564,29 @@ impl Slow {
             ..Setup::default()
         };
         let mut connection = Connection::client(&setup, Limits::default())?;
-        let request = Payload::new(vec![0; length]);
-        connection.request(Interaction::Response, 0, &request, false)?;
         let setup = connection.poll_frame().unwrap();
         socket.send(Message::Binary(setup)).await?;
+        let mut slow = Self {
+            connection,
+            socket,
+            rest: Bytes::new(),
+        };
+        slow.ask(length, now).await?;
+        Ok(slow)
+    }
+    /// Begin a request of this length, with `now` bytes of it.
+    async fn ask(&mut self, length: usize, now: usize) -> Result {
+        let request = Payload::new(vec![0; length]);
+        self.connection
+            .request(Interaction::Response, 0, &request, false)?;
         // A client's message, with a mask that changes nothing.
-        let request = connection.poll_frame().unwrap();
+        let request = self.connection.poll_frame().unwrap();
         let mut rest = vec![0x82, 0xff];
         rest.extend((request.len() as u64).to_be_bytes());
         rest.extend([0; 4]);
         rest.extend(request);
-        let mut slow = Self {
-            connection,
-            socket,
-            rest: rest.into(),
-        };
-        slow.write(now).await?;
-        Ok(slow)
+        self.rest = rest.into();
+        self.write(now).await
     }
     async fn write(&mut self, length: usize) -> Result {
         let bytes = self.rest.split_to(length.min(self.rest.len()));
@@ -613,8 +619,9 @@ async fn long_messages_take_turns() -> Result {
         let url = public(policy(&memory), gate).await?;
         let mut first = Slow::start(&url, 60_000, LENGTH, LENGTH / 2).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut second = Slow::start(&url, 200, LENGTH, usize::MAX).await?;
-        let early = timeout(Duration::from_millis(1000), second.answer()).await;
+        // Far less than it waits, and far more than a busy machine keeps it from answering.
+        let mut second = Slow::start(&url, 500, LENGTH, usize::MAX).await?;
+        let early = timeout(Duration::from_millis(2000), second.answer()).await;
         assert!(early.is_err(), "answered out of turn: {early:?}");
         let short = connect(&url).await?;
         let answer = short.request_response(Payload::new("short")).await?;
@@ -622,6 +629,56 @@ async fn long_messages_take_turns() -> Result {
         first.write(usize::MAX).await?;
         assert_eq!(first.answer().await?, LENGTH.to_string());
         assert_eq!(second.answer().await?, LENGTH.to_string());
+        Ok(())
+    })
+    .await
+}
+
+/// Silence counts from when a peer's turn came, as nobody listened to it before.
+#[tokio::test]
+async fn a_turn_starts_the_lifetime_anew() -> Result {
+    within(async {
+        const LENGTH: usize = 8 * SMALL;
+        let (_open, gate) = watch::channel(false);
+        let url = public(policy(&Memory::new(1 << 30, 1)), gate).await?;
+        let mut first = Slow::start(&url, 60_000, LENGTH, LENGTH / 2).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut second = Slow::start(&url, 1000, LENGTH, LENGTH / 2).await?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        first.write(usize::MAX).await?;
+        assert_eq!(first.answer().await?, LENGTH.to_string());
+        // More than its lifetime since it started, and less since its turn came.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        second.write(usize::MAX).await?;
+        assert_eq!(second.answer().await?, LENGTH.to_string());
+        Ok(())
+    })
+    .await
+}
+
+/// So it does from when there is room again.
+#[tokio::test]
+async fn room_starts_the_lifetime_anew() -> Result {
+    within(async {
+        let memory = Memory::new(4 * SMALL, 1);
+        let (open, gate) = watch::channel(false);
+        let url = public(policy(&memory), gate).await?;
+        let mut slow = Slow::start(&url, 1000, 5, usize::MAX).await?;
+        assert_eq!(slow.answer().await?, "5");
+        let socket = connect(&url).await?;
+        let (mut output, _input) = socket.request_channel(Payload::default(), 1)?;
+        while !memory.full() {
+            output.send(Payload::new(vec![0; SMALL / 2])).await?;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The server takes this, and then no more of it.
+        slow.ask(5, usize::MAX).await?;
+        assert_eq!(slow.answer().await?, "5");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        open.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        slow.ask(5, usize::MAX).await?;
+        assert_eq!(slow.answer().await?, "5");
         Ok(())
     })
     .await
@@ -637,7 +694,8 @@ async fn a_turn_waits_for_room() -> Result {
         let url = public(policy(&memory), gate).await?;
         let mut first = Slow::start(&url, 60_000, LENGTH, LENGTH / 2).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut second = Slow::start(&url, 200, LENGTH, usize::MAX).await?;
+        // Far less than it waits, and far more than a busy machine keeps it from answering.
+        let mut second = Slow::start(&url, 500, LENGTH, usize::MAX).await?;
         let socket = connect(&url).await?;
         let (mut output, _input) = socket.request_channel(Payload::default(), 1)?;
         while !memory.full() {
@@ -646,7 +704,7 @@ async fn a_turn_waits_for_room() -> Result {
         }
         first.write(usize::MAX).await?;
         assert_eq!(first.answer().await?, LENGTH.to_string());
-        let early = timeout(Duration::from_millis(1000), second.answer()).await;
+        let early = timeout(Duration::from_millis(2000), second.answer()).await;
         assert!(early.is_err(), "answered without room: {early:?}");
         open.send_replace(true);
         assert_eq!(second.answer().await?, LENGTH.to_string());

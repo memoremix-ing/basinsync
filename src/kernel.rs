@@ -2,11 +2,11 @@
 use crate::object_read::Retrying;
 use crate::{
     cleanup::KERNELSPACE,
-    event, heap,
+    engine, event, heap,
     lexidecimal::Viewpoint,
     rows::Value,
     store::{Draft, Read, Record, Scan, texts},
-    timeline, turso,
+    timeline,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -19,7 +19,6 @@ pub mod orders;
 pub mod promotion;
 pub(crate) mod roots;
 
-pub const ID: &str = "kernel.turso";
 pub const HEAP: &str = "kernelspace/basin/heap/";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generation {
@@ -27,9 +26,17 @@ pub enum Generation {
     Old,
 }
 use Generation::{Old, Young};
-const TABLES: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK(id=1), milestone TEXT NOT NULL); INSERT INTO basin VALUES(1,'0'); CREATE TABLE kernel_state (id INTEGER PRIMARY KEY CHECK(id=1), next_viewpoint TEXT NOT NULL, activity TEXT NOT NULL); INSERT INTO kernel_state VALUES(1,'1','0'); CREATE TABLE kernelspace_nodes (id TEXT PRIMARY KEY NOT NULL, content_length INTEGER NOT NULL CHECK(content_length>=0), reserved DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, etag TEXT NOT NULL DEFAULT '', promoted DATETIME NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT (uuid4_str()) CHECK(revision<>''), freed DATETIME NOT NULL DEFAULT '', marked DATETIME NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}', sha384 TEXT NOT NULL); CREATE INDEX kernelspace_nodes_freed ON kernelspace_nodes(freed,id); CREATE INDEX kernelspace_nodes_promotion ON kernelspace_nodes(promoted,marked); CREATE TABLE kernelspace_edges (node TEXT NOT NULL, retainer TEXT NOT NULL, PRIMARY KEY(node,retainer), CHECK(retainer<node)); CREATE INDEX kernelspace_edges_retainer ON kernelspace_edges(retainer,node); CREATE TABLE marking_tasks (flow TEXT NOT NULL, viewpoint TEXT NOT NULL, upstream TEXT NOT NULL, prioritized DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(flow,viewpoint)); CREATE INDEX marking_tasks_prioritized ON marking_tasks(prioritized,flow,viewpoint); CREATE TABLE kernel_commits (viewpoint TEXT PRIMARY KEY NOT NULL, upstream TEXT NOT NULL, covered TEXT NOT NULL, sha384 TEXT NOT NULL); CREATE TABLE kernel_compactions (id INTEGER PRIMARY KEY CHECK(id=1), requested TEXT NOT NULL, through TEXT NOT NULL, finished TEXT NOT NULL, viewpoint TEXT NOT NULL, recheck DATETIME NOT NULL); INSERT INTO kernel_compactions VALUES(1,'0','0','0','0','');";
-pub fn schema() -> String {
-    format!("{TABLES} {}", orders::SCHEMA)
+/// The rows that the Basin's first event adds to what it changes.
+pub(crate) fn genesis() -> Result<[Record; 2]> {
+    let mut state = Record::new("kernel_state", vec![Value::Int(1)])?;
+    state.set("next_viewpoint", "1")?;
+    state.set("activity", "0")?;
+    let mut compactions = Record::new("kernel_compactions", vec![Value::Int(1)])?;
+    for field in ["requested", "through", "finished", "viewpoint"] {
+        compactions.set(field, "0")?;
+    }
+    compactions.set("recheck", "")?;
+    Ok([state, compactions])
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,9 +84,9 @@ impl Node {
             "expected UUIDv4 revision"
         );
         ensure!(
-            self.length >= turso::PAGE_SIZE as u64
-                && self.length.is_multiple_of(turso::PAGE_SIZE as u64),
-            "invalid database node length"
+            self.length >= engine::PAGE_SIZE as u64
+                && self.length.is_multiple_of(engine::PAGE_SIZE as u64),
+            "invalid image length"
         );
         ensure!(
             self.sha384.len() == 96
@@ -95,28 +102,30 @@ impl Node {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Graph {
-    pub version: String,
+    /// What kind of file the image is.
+    pub engine: String,
     pub milestone: String,
     pub coordinate: String,
     pub crc32c: String,
     pub parent: String,
-    pub databases: BTreeMap<String, Node>,
+    /// A file that has every row.
+    pub image: Node,
 }
 impl Graph {
-    pub fn new(prefix: &timeline::Prefix, databases: BTreeMap<String, Node>) -> Result<Self> {
+    pub fn new(prefix: &timeline::Prefix, image: Node) -> Result<Self> {
         let result = Self {
-            version: turso::VERSION.into(),
+            engine: engine::FORMAT.into(),
             milestone: prefix.milestone().to_string(),
             coordinate: prefix.coordinate().to_string(),
             crc32c: crate::checksum::format(prefix.crc32c()),
             parent: prefix.digest().context("backup has no predecessor")?.into(),
-            databases,
+            image,
         };
         result.validate()?;
         Ok(result)
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.version == turso::VERSION, "unsupported backup engine");
+        ensure!(self.engine == engine::FORMAT, "unsupported backup engine");
         for text in [&self.milestone, &self.coordinate] {
             let n: BigUint = text.parse()?;
             ensure!(n.to_string() == *text, "noncanonical backup prefix");
@@ -132,19 +141,12 @@ impl Graph {
             "invalid backup prefix"
         );
         crate::checksum::parse(&self.crc32c)?;
-        let optional = usize::from(self.databases.contains_key(crate::auth::ID));
-        ensure!(
-            self.databases.len() == 2 + optional
-                && self.databases.contains_key(turso::ID)
-                && self.databases.contains_key(ID),
-            "backup must contain the Basin's databases"
-        );
-        for node in self.databases.values() {
-            node.validate()?;
-        }
-        let ids: std::collections::BTreeSet<_> = self.databases.values().map(|n| &n.id).collect();
-        ensure!(ids.len() == self.databases.len(), "duplicate backup node");
+        self.image.validate()?;
         Ok(())
+    }
+    /// What is stored for it in KernelSpace.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = &Node> {
+        std::iter::once(&self.image)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
@@ -172,7 +174,7 @@ impl Graph {
             milestone: self.milestone.parse()?,
             digest: self.parent.clone(),
             sha384: event::digest(blob),
-            version: self.version.clone(),
+            engine: self.engine.clone(),
         })
     }
 }
@@ -303,7 +305,7 @@ pub(crate) fn reserve(
 ) -> Result<()> {
     graph.validate()?;
     advancing(draft, graph)?;
-    for node in graph.databases.values() {
+    for node in graph.nodes() {
         match draft.get("kernelspace_nodes", &texts([&node.id]))? {
             Some(found) => ensure!(Node::of(&found)? == *node, "conflicting kernel reservation"),
             None => {
@@ -329,7 +331,7 @@ pub(crate) fn commit(
     advancing(draft, &command.graph)?;
     orders::settled(draft, &command.graph.milestone.parse()?)?;
     let stage = retainer("a", &viewpoint);
-    for node in command.graph.databases.values() {
+    for node in command.graph.nodes() {
         let staged = draft.get("kernelspace_edges", &texts([&node.id, &stage]))?;
         let found = draft.get("kernelspace_nodes", &texts([&node.id]))?;
         let mut found = found
@@ -359,8 +361,7 @@ pub(crate) fn commit(
     draft.put(state)
 }
 /// Every backup that is left, in order.
-pub(crate) fn committed(view: &std::sync::Arc<turso::cow::View>) -> Result<Vec<roots::Index>> {
-    let rows = turso::Rows::of(view.connect()?);
+pub(crate) fn committed(rows: &impl Read) -> Result<Vec<roots::Index>> {
     let all = rows.first(&Scan::of("kernel_commits", "viewpoint")?, usize::MAX)?;
     all.iter().map(roots::Index::of).collect()
 }
@@ -371,7 +372,7 @@ pub(crate) fn committed(view: &std::sync::Arc<turso::cow::View>) -> Result<Vec<r
 pub async fn verify(bucket: &Bucket, graph: &Graph) -> Result<BTreeMap<String, String>> {
     graph.validate()?;
     let mut etags = BTreeMap::new();
-    for node in graph.databases.values() {
+    for node in graph.nodes() {
         let mut found = None;
         let mut failure = "kernel node is not uploaded";
         for generation in [Young, Old] {
@@ -405,25 +406,22 @@ pub async fn verify(bucket: &Bucket, graph: &Graph) -> Result<BTreeMap<String, S
 pub struct CorruptImage;
 impl std::fmt::Display for CorruptImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("kernel database node checksum mismatch")
+        f.write_str("image checksum mismatch")
     }
 }
 impl std::error::Error for CorruptImage {}
 
-/// The database whose bytes the root names, from whichever generation holds it.
+/// The image whose bytes the root names, from whichever generation holds it.
 /// The server reclaims objects by this state, so other bytes are never used.
-pub async fn restore(bucket: &Bucket, name: &str, node: &Node) -> Result<turso::State> {
+pub async fn restore(bucket: &Bucket, node: &Node) -> Result<engine::Image> {
     let mut corrupt = false;
     // Old first, then young, then old again: promotion DELETEs the young object
     // only after its COPY lands, so a reader that missed both can find the old.
     for generation in [Old, Young, Old] {
-        let file = turso::cow::Incoming::new(name)?;
+        let image = engine::Image::new()?;
         let key = node.key(generation)?;
-        match crate::object_read::download(bucket, &key, &file.path).await? {
-            (200, digest) if digest == node.sha384 => {
-                let open = move || turso::State::latest_in(&file.store()?);
-                return tokio::task::spawn_blocking(open).await?;
-            }
+        match crate::object_read::download(bucket, &key, &image.path()).await? {
+            (200, digest) if digest == node.sha384 => return Ok(image),
             (200, _) => corrupt = true,
             (404 | 412, _) => {}
             (status, _) => anyhow::bail!("kernel node GET returned HTTP {status}"),
@@ -432,16 +430,16 @@ pub async fn restore(bucket: &Bucket, name: &str, node: &Node) -> Result<turso::
     if corrupt {
         return Err(CorruptImage.into());
     }
-    Err(crate::sequence::Evicted("kernel database node".into()).into())
+    Err(crate::sequence::Evicted("backup image".into()).into())
 }
 
 pub async fn upload(
     bucket: &Bucket,
     node: &Node,
-    mut file: &std::fs::File,
+    image: &std::path::Path,
     mut headers: axum::http::HeaderMap,
 ) -> Result<()> {
-    std::io::Seek::rewind(&mut file)?;
+    let file = tokio::fs::File::open(image).await?;
     headers.insert(
         axum::http::header::CONTENT_LENGTH,
         node.length.to_string().parse()?,
@@ -451,10 +449,7 @@ pub async fn upload(
         .map(|(k, v)| Ok((k.to_string(), v.to_str()?.to_string())))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let access = crate::range_get::signed_request(bucket, &node.key(Young)?, "PUT", signed).await?;
-    let mut request = bucket
-        .http_client()
-        .put(&access.url)
-        .body(tokio::fs::File::from_std(file.try_clone()?));
+    let mut request = bucket.http_client().put(&access.url).body(file);
     for (key, value) in access.headers {
         request = request.header(key, value);
     }
@@ -476,21 +471,13 @@ mod tests {
 
     fn graph() -> Graph {
         let digest = "ab".repeat(48);
-        let databases = [turso::ID, ID]
-            .map(|id| {
-                (
-                    id.to_string(),
-                    Node::new(turso::PAGE_SIZE as u64, digest.clone()),
-                )
-            })
-            .into();
         Graph {
-            version: turso::VERSION.into(),
+            engine: engine::FORMAT.into(),
             milestone: "3".into(),
             coordinate: "4096".into(),
             crc32c: "00000000".into(),
-            parent: digest,
-            databases,
+            parent: digest.clone(),
+            image: Node::new(engine::PAGE_SIZE as u64, digest),
         }
     }
 
@@ -498,9 +485,8 @@ mod tests {
     /// reserved for it and is uploaded. Then it alone keeps its nodes.
     #[test]
     fn backups_need_all_that_they_name() -> Result<()> {
-        use crate::{analogue::Order, archive::Change, checksum::Run, turso::rows::decide};
-        let state = turso::State::genesis_schema(ID, &schema())?.writable()?;
-        let (conn, rows) = (state.connection(), state.rows());
+        use crate::{analogue::Order, archive::Change, checksum::Run, testing::Table};
+        let rows = Table::new()?;
         let at = crate::cleanup::now()?;
         let covering = |milestone: u32| Graph {
             milestone: milestone.to_string(),
@@ -508,20 +494,16 @@ mod tests {
         };
         let reserve = |graph: &Graph| {
             let viewpoint = next(&rows)?;
-            decide(ID, conn, |draft| {
-                super::reserve(draft, graph, &viewpoint, &at)
-            })
+            rows.decide(|draft| super::reserve(draft, graph, &viewpoint, &at))
         };
         let uploaded = |graph: &Graph, etag: &str| -> BTreeMap<String, String> {
-            let nodes = graph.databases.values();
+            let nodes = graph.nodes();
             nodes.map(|node| (node.id.clone(), etag.into())).collect()
         };
         let commit = |viewpoint: u32, graph: &Graph, etag: &str| {
             let command = Commit::new(viewpoint.to_string(), graph.clone())?;
             let (etags, upstream) = (uploaded(graph, etag), 20u8.into());
-            decide(ID, conn, |draft| {
-                super::commit(draft, &command, &etags, &upstream, &at)
-            })
+            rows.decide(|draft| super::commit(draft, &command, &etags, &upstream, &at))
         };
         let order = |lowest: u32, highest: u32| orders::Planned {
             order: Order {
@@ -536,11 +518,8 @@ mod tests {
             },
             etag: String::new(),
         };
-        let change = |change: Change| {
-            decide(ID, conn, |draft| {
-                orders::decide(draft, &change, &20u8.into())
-            })
-        };
+        let change =
+            |change: Change| rows.decide(|draft| orders::decide(draft, &change, &20u8.into()));
         let plan = |planned| {
             change(Change::Plan {
                 basin: vec![planned],
@@ -580,10 +559,10 @@ mod tests {
         assert_eq!(covered(&rows)?, Some(7u8.into()));
         let mut kept = Scan::of("kernelspace_edges", "retainer node")?;
         kept = kept.with(texts([&retainer("m", &Viewpoint::first())]));
-        assert_eq!(rows.first(&kept, 9)?.len(), first.databases.len());
+        assert_eq!(rows.first(&kept, 9)?.len(), first.nodes().count());
         // What else was reserved meanwhile is no longer kept.
         let idle = KERNELSPACE.idle(&rows, "", 9)?;
-        assert_eq!(idle.len(), 2 * left.databases.len());
+        assert_eq!(idle.len(), 2 * left.nodes().count());
 
         assert!(commit(2, &left, "e").is_err(), "reserved for the last");
         assert!(reserve(&covering(7)).is_err(), "it covers no more");
@@ -595,23 +574,19 @@ mod tests {
     }
 
     /// The same map as another FlexBuffers writer might lay it out: fields
-    /// and databases are written in the opposite order.
+    /// are written in the opposite order.
     fn foreign(graph: &Graph) -> Vec<u8> {
         let mut builder = flexbuffers::Builder::default();
         let mut root = builder.start_map();
-        root.push("version", graph.version.as_str());
+        root.push("engine", graph.engine.as_str());
         root.push("parent", graph.parent.as_str());
         root.push("milestone", graph.milestone.as_str());
-        let mut databases = root.start_map("databases");
-        for (id, node) in graph.databases.iter().rev() {
-            let mut entry = databases.start_map(id.as_str());
-            entry.push("sha384", node.sha384.as_str());
-            entry.push("revision", node.revision.as_str());
-            entry.push("length", node.length);
-            entry.push("id", node.id.as_str());
-            entry.end_map();
-        }
-        databases.end_map();
+        let mut image = root.start_map("image");
+        image.push("sha384", graph.image.sha384.as_str());
+        image.push("revision", graph.image.revision.as_str());
+        image.push("length", graph.image.length);
+        image.push("id", graph.image.id.as_str());
+        image.end_map();
         root.push("crc32c", graph.crc32c.as_str());
         root.push("coordinate", graph.coordinate.as_str());
         root.end_map();

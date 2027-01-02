@@ -250,8 +250,8 @@ async function basinBackup(bucket:string){
   const response=await s3.send(new GetObjectCommand({Bucket:bucket,Key:key}));
   const object=await response.Body!.transformToByteArray();
   const marker=envelopeMessage(object);
-  const graph=toObject(marker) as {databases:Record<string,{id:string;revision:string}>};
-  const node=graph.databases["default.turso"];let image:Uint8Array|undefined;
+  const graph=toObject(marker) as {image:{id:string;revision:string}};
+  const node=graph.image;let image:Uint8Array|undefined;
   for(const generation of ["old","young"]){
     try{const stored=await s3.send(new GetObjectCommand({Bucket:bucket,Key:`${objectKeys.kernelHeap}${generation}/${node.id}/${node.revision}`}));image=await stored.Body!.transformToByteArray();break;}
     catch(error){if(generation==="young"||(error as {$metadata?:{httpStatusCode?:number}}).$metadata?.httpStatusCode!==404)throw error;}
@@ -259,7 +259,7 @@ async function basinBackup(bucket:string){
   return {key,milestone:BigInt(response.Metadata!.milestone),metadata:response.Metadata!,object,marker,image:image!};
 }
 async function inspectImage(image:Uint8Array){
-  return tablesIn(image,`${artifacts}/inspect-${serial++}.turso`);
+  return tablesIn(image,`${artifacts}/inspect-${serial++}.rows`);
 }
 /** What the tables have of a node, which `owner` may retain. */
 function nodeIn({userspace_nodes,userspace_edges}:Tables,id:string,owner="unused"){
@@ -1082,7 +1082,7 @@ try {
     const copying=await server(b,endpoint,{BASINSYNC_SCRATCH_DIR:stateDir,BASINSYNC_BACKUP_INTERVAL_MS:"10"});
     const cp=await eventually(()=>basinBackup(b),value=>value?.milestone===6n);assert(cp);
     const {milestone,tables}=await inspectImage(cp.image);assert.equal(milestone,"6");
-    sameRows("default.turso",tables,await replay(s3,b,6n));
+    sameRows(tables,await replay(s3,b,6n));
     assert.deepEqual(inspectHeap(tables,secret),original,"retries retain original node metadata");
     assert(inspectHeap(tables,secret,"another-flow").retained);assert(inspectHeap(tables,secret,flow,3n).retained);
     await stop(copying.process);
@@ -1103,7 +1103,10 @@ try {
   await scenario("0zg3 backup recovery", "servers share a scratch folder, and the next to start deletes what a killed one left there", async () => {
     const shared={BASINSYNC_SCRATCH_DIR:`${artifacts}/shared-scratch`};
     const databases=()=>readdirSync(shared.BASINSYNC_SCRATCH_DIR).filter(name=>name.startsWith("database-"));
-    const killed=await server(await bucket(),endpoint,shared),before=databases();
+    const killed=await server(await bucket(),endpoint,shared);
+    // A few events wait in memory.
+    for(let v=1n;v<=40n;v++)await status(await commit(killed.url,"scratch",bytes("killed"),v),201);
+    const before=databases();
     const live=await server(await bucket(),endpoint,shared);
     await status(await commit(live.url,"scratch",bytes("live"),1n),201);
     killed.process.kill("SIGKILL");await killed.process.exited;
@@ -1216,7 +1219,7 @@ try {
     const target=again.timelines.basin.milestone;
     const cp=await eventually(()=>basinBackup(b),cp=>!!cp&&cp.milestone>=target);assert(cp);
     // Cleanup and revision reuse survive replay and snapshot recovery.
-    sameRows("default.turso",(await inspectImage(cp.image)).tables,await replay(s3,b,cp.milestone));
+    sameRows((await inspectImage(cp.image)).tables,await replay(s3,b,cp.milestone));
     await stop(restored.process);
   });
   for(const fault of ["before","after"]){

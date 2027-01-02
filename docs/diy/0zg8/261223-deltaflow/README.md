@@ -5,6 +5,7 @@ prerequisites:
 ---
 
 [analogue]: <../../../glossary/analogue.md>
+[basin]: <../../../glossary/basin.md>
 [basin-backup]: <../../../basin-backup.md>
 [basin-timeline]: <../../../basin-timeline.md>
 [benchmark]: <benchmark/benchmark.md>
@@ -52,16 +53,16 @@ recover. Follow the *deltaflow protocol*[~][deltaflow-protocol].
    have, counting what was accepted earlier in the same batch.
 5. Keep *recent events*[~][deltaflow-protocol] on disk on every server, and an index of them,
    through failed transactions, replay, backups, and recovery. *Measure*[~][benchmark] the
-   index in a database of its own against journaling it in `default.turso`. Make every
+   index in a store of its own against journaling it among the *Basin's*[~][basin] rows. Make every
    *BulkOrder*[~][bulk-order] from those files instead of from memory or S3.
 6. For each backup, index the
-   *Flow*[~][flow] *BulkOrders*[~][bulk-order] it needs in `default.turso`, upload them
+   *Flow*[~][flow] *BulkOrders*[~][bulk-order] it needs, upload them
    once that is *published*[~][publication], and record their *ETags*[~][etag]
    before `commitkernel`. End each between two deltas, once it reaches
    `BASINSYNC_BULK_TARGET_BYTES` or 8,192 events. Finish what an earlier server indexed. Do the same between
    backups for a *Flow*[~][flow] with much to index.
 7. Replace the worker of *Creating BulkOrders*[~][diy/0zg4/261117-timeline-recovery-acceleration/0zg5/261117-creating-bulk-orders]:
-   *plan the Basin's own*[~][basin-backup] in `kernel.turso`, in the same events.
+   *plan the Basin's own*[~][basin-backup] in the same events.
 8. Benchmark, then set the defaults. `BASINSYNC_BATCH_MAX` now defaults to 256, from these
    *measurements*[~][benchmark]. Vary it, the
    window, the number of pipelined batches, event size, *Flows*[~][flow] per request, and

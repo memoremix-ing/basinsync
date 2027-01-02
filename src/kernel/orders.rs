@@ -1,4 +1,4 @@
-//! The Basin's own BulkOrders, as its `kernel.turso` indexes them.
+//! The Basin's own BulkOrders, as its rows index them.
 use super::*;
 use crate::{
     analogue::{Builder, End, Order, Sealed},
@@ -8,8 +8,6 @@ use crate::{
     lexidecimal,
     spool::Spool,
 };
-
-pub(super) const SCHEMA: &str = "CREATE TABLE bulk_orders (lowest TEXT PRIMARY KEY NOT NULL, highest TEXT NOT NULL, coordinate TEXT NOT NULL, bulkmanifest_start INTEGER NOT NULL CHECK (bulkmanifest_start > 0), base_crc32c TEXT NOT NULL, crc32c TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '');";
 
 /// A row of `bulk_orders`.
 #[derive(Clone, Debug, PartialEq, Eq)]

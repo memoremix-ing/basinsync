@@ -118,8 +118,8 @@ impl HeapDriver {
             .map(|(k, _)| k.to_string())
             .ok_or_else(|| anyhow::anyhow!("unknown node id {id}"))
     }
-    fn db(&self) -> Option<&State> {
-        self.replay.database.as_deref()
+    fn db(&self) -> Option<Rows> {
+        (self.replay.milestone != 0u8.into()).then(|| self.replay.rows())
     }
     fn row(&self, name: &str) -> Result<crate::reservation::HeapNode> {
         self.db()
@@ -158,7 +158,7 @@ impl HeapDriver {
             return Ok(BTreeSet::new());
         };
         let tasks = Scan::of(table, "flow viewpoint")?.with(texts([FLOW]));
-        let tasks = db.rows().first(&tasks, usize::MAX)?;
+        let tasks = db.first(&tasks, usize::MAX)?;
         let viewpoint = |task: &Record| Viewpoint::from_lexidecimal(task.text("viewpoint")?);
         let viewpoints = tasks.iter().map(viewpoint);
         viewpoints.map(|at| Ok(at?.decimal().parse()?)).collect()
@@ -342,7 +342,6 @@ impl HeapDriver {
         let Some(db) = self.db() else {
             return Ok((Default::default(), 1));
         };
-        let conn = &db.native.conn;
         let all = compaction::Erasure {
             viewpoint: Viewpoint::default(),
             until: self.next_viewpoint()?,
@@ -351,12 +350,9 @@ impl HeapDriver {
                 through: 0u8.into(),
             },
         };
-        let left = crate::erasure::markers(&Rows::of(conn.clone()), FLOW, &all, 1)?;
+        let left = crate::erasure::markers(&db, FLOW, &all, 1)?;
         let kept = left.first().map_or(Ok(1), |kept| kept.decimal().parse())?;
-        Ok((
-            crate::rounds::progress(&Rows::of(conn.clone()), FLOW)?,
-            kept,
-        ))
+        Ok((crate::rounds::progress(&db, FLOW)?, kept))
     }
     fn compact(&mut self, vp: i64) -> Result {
         let viewpoint = Viewpoint::parse(&vp.to_string())?;
@@ -384,14 +380,14 @@ impl HeapDriver {
         self.finish()
     }
     fn erasures(&self) -> Result<Vec<compaction::Erasure>> {
-        let db = self.db().context("no database")?;
-        crate::erasure::erasures(&Rows::of(db.native.conn.clone()), FLOW)
+        let db = self.db().context("no rows")?;
+        crate::erasure::erasures(&db, FLOW)
     }
     /// End what has nothing left to erase.
     fn finish(&mut self) -> Result {
         for erasure in self.erasures()? {
-            let conn = &self.db().context("no database")?.native.conn;
-            if crate::erasure::markers(&Rows::of(conn.clone()), FLOW, &erasure, 1)?.is_empty() {
+            let db = self.db().context("no rows")?;
+            if crate::erasure::markers(&db, FLOW, &erasure, 1)?.is_empty() {
                 let (erasure, recheck) = (erasure.viewpoint, cleanup::now()?);
                 self.compaction(compaction::Step::Done { erasure, recheck })?;
             }
@@ -445,10 +441,10 @@ impl HeapDriver {
     }
     /// The marking task queued for the commit at `vp`.
     fn marking_task(&self, vp: i64) -> Result<promotion::Task> {
-        let db = self.db().ok_or_else(|| anyhow::anyhow!("no database"))?;
+        let db = self.db().ok_or_else(|| anyhow::anyhow!("no rows"))?;
         let viewpoint = Viewpoint::parse(&vp.to_string())?;
         let key = texts([FLOW, &viewpoint.lexidecimal()]);
-        let task = db.rows().get("marking_tasks", &key)?;
+        let task = db.get("marking_tasks", &key)?;
         let task = task.ok_or_else(|| anyhow::anyhow!("no marking task at {vp}"))?;
         Ok(promotion::Task {
             flow: FLOW.into(),
@@ -560,9 +556,9 @@ impl SpecState<HeapDriver> for HeapState {
                 area == staged.then(|| next.decimal()),
                 "the staging area is for {area:?}, not {next:?}"
             );
-            let total = db.heap_counts()?["userspace_edges"];
+            let total = all(&db, "userspace_edges")?.len();
             ensure!(
-                total == edges.len() as u64,
+                total == edges.len(),
                 "{total} edges, {} with known retainers",
                 edges.len()
             );

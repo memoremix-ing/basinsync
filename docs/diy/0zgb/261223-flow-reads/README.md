@@ -38,4 +38,4 @@ append, how soon a tail has an event, and how many tails a server feeds. Run the
 
 Leave several *Flows*[~][flow] in one stream, waiting for a given *Milestone*[~][milestone] of the
 *Basin's*[~][basin], merging small *BulkOrders*[~][bulk-order], and moving old
-manifests out of `default.turso`, which grows with every event, for later.
+manifests out of the *Basin's*[~][basin] rows, which grow with every event, for later.

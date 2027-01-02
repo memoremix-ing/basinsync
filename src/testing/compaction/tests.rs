@@ -449,7 +449,7 @@ impl Model {
         let Some(asked) = self.flows.get(&id).map(|flow| flow.asked) else {
             return Ok(());
         };
-        let rows = &self.world.db().rows();
+        let rows = &self.world.db();
         if asked > self.flows[&id].begun && unsettled(rows, &name(id), &at(asked))? {
             let begin = crate::compaction::begin(rows, &name(id), &at(asked), LATER.into())?;
             assert!(!self.take(id, 1, begin)?);
@@ -466,7 +466,7 @@ impl Model {
         let kept: Vec<_> = (kept.into_iter())
             .filter(|base| (begun..asked).contains(base))
             .collect();
-        let rows = &self.world.db().rows();
+        let rows = &self.world.db();
         let step = crate::compaction::begin(rows, &name(id), &at(asked), LATER.into())?;
         let super::Step::Begin {
             viewpoint,
@@ -706,7 +706,7 @@ impl Model {
             let found = pages(|after| state.peers(&named, after, 2, |id| id != "f3"))?;
             assert_eq!(found, peers.collect::<Vec<_>>());
         }
-        let due = due(&db.rows(), &cleanup::now()?, FLOWS, |_| true)?;
+        let due = due(&db, &cleanup::now()?, FLOWS, |_| true)?;
         assert_eq!(due.into_iter().collect::<BTreeSet<_>>(), busy);
         Ok(())
     }
@@ -734,7 +734,7 @@ impl Model {
         }
         for (n, (_, relies)) in flow.events.iter().enumerate() {
             let range = flow.base(n);
-            let there = flow_orders::has_any(&db.rows(), &named, (&n.into(), &(n + 1).into()))?;
+            let there = flow_orders::has_any(&db, &named, (&n.into(), &(n + 1).into()))?;
             assert!(there || !flow.needs(range), "event {} of {named}", n + 1);
             assert!(flow.needs(range) || flow.erases(range) || !there);
             relied.extend(relies.filter(|_| there));
@@ -773,11 +773,13 @@ impl Model {
         }
         self.check()?;
         self.world.settle()?;
-        let conn = self.world.db().connection();
-        let staged = "SELECT retainer FROM userspace_edges WHERE retainer>='_a_' AND retainer<'_b'";
-        assert_eq!(strings(conn, staged, &[])?, <[String; 0]>::default());
-        let tasks = "SELECT flow FROM compaction_tasks UNION SELECT flow FROM erasure_tasks";
-        assert_eq!(strings(conn, tasks, &[])?, <[String; 0]>::default());
+        let rows = self.world.db();
+        for edge in all(&rows, "userspace_edges")? {
+            assert!(!edge.text("retainer")?.starts_with("_a_"), "{edge:?}");
+        }
+        for tasks in ["compaction_tasks", "erasure_tasks"] {
+            assert_eq!(all(&rows, tasks)?, [], "{tasks}");
+        }
         for n in 0..8 {
             let retained = self.flows.values().any(|flow| {
                 let mut leased = flow.told.iter();

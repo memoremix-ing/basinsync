@@ -38,7 +38,7 @@ an *Epilogue*[~][epilogue], *Timeline (Chronologue)*[~][timeline], and
 With *Turso Reservoir VFS's*[~][diy/0zg2/261023-turso-reservoir-vfs] copy-on-write
 *VFS*[~][virtual-file-system], pin a consistent, checkpointed
 *Milestone*[~][milestone] through backup publication while request preparation
-continues. Use the entire `default.turso` database file as the raw
+continues. Use the entire file that has every row as the raw
 *EnvBuf message*[~][envbuf] of the *Basin*[~][basin]
 *CommitMarker*[~][commit-marker]; follow the
 *key and metadata contract*[~][basin-backup].
@@ -80,7 +80,7 @@ compare *background backup overhead*[~][0004-backup-overhead].
 
 `BASINSYNC_SCRATCH_DIR` defaults to `.local/scratch`, and holds only files that a
 server may lose; none reads what an earlier one left. Servers may share it, each
-keeping its databases in private subdirectories, locked while in use. A server that
+keeping its files in private subdirectories, locked while in use. A server that
 starts deletes the subdirectories that nobody has locked, such as those of a killed
 one.
 `BASINSYNC_BACKUP_INTERVAL_MS` defaults to 1000, and the first periodic backup

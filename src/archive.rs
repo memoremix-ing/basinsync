@@ -41,7 +41,7 @@ pub enum Change {
     },
 }
 
-/// Apply the part of a change that is about Flows, which `default.turso` indexes.
+/// Apply the part of a change that is about Flows.
 pub(crate) fn decide(draft: &mut Draft<impl Read>, change: &Change) -> Result<()> {
     match change {
         Change::Plan { flows, .. } => {
@@ -150,12 +150,12 @@ pub async fn archive(
     wanted: Wanted,
 ) -> Result<()> {
     let source = Arc::new(Source::of(snapshot)?);
-    let kernel = Arc::new(crate::turso::Rows::of(snapshot.kernel_view.connect()?));
+    let kernel = snapshot.rows.clone();
     let (from, index) = (source.clone(), kernel.clone());
     let left = tokio::task::spawn_blocking(move || {
         anyhow::Ok((
             VecDeque::from(flow_orders::unfinished(&from.index)?),
-            VecDeque::from(orders::unfinished(&*index)?),
+            VecDeque::from(orders::unfinished(&index)?),
         ))
     });
     let (mut flows, mut basin) = left.await??;
@@ -180,7 +180,7 @@ pub async fn archive(
     let first = tokio::task::spawn_blocking(move || {
         let mut ready = VecDeque::new();
         if wanted.basin {
-            let start = orders::start(&*kernel, latest.as_ref())?;
+            let start = orders::start(&kernel, latest.as_ref())?;
             let planned = orders::plan(&from.spool, start, &prefix, target)?;
             ready.extend(planned.into_iter().map(Ready::basin));
         }
@@ -278,9 +278,9 @@ impl Upkeep {
         if !self.basin() {
             return Ok(false);
         }
-        let kernel = crate::turso::Rows::of(snapshot.kernel_view.connect()?);
-        let end = orders::start(&kernel, None)?;
-        let covered = kernel::covered(&kernel)?.unwrap_or_default();
+        let kernel = &snapshot.rows;
+        let end = orders::start(kernel, None)?;
+        let covered = kernel::covered(kernel)?.unwrap_or_default();
         // A backup may have every event before it without any.
         let large = end.milestone >= covered
             && *snapshot.prefix.coordinate() >= end.coordinate + self.config.target_bytes;

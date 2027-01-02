@@ -630,11 +630,8 @@ mod envelope_tests {
         locations: &[BlobRange],
     ) -> Result<Vec<u8>> {
         let mut state = crate::timeline::State::default();
-        state.open()?;
         let draft = crate::batch::Draft::commits(commands.to_vec(), &state)?;
-        let database = state.database.as_mut().unwrap();
-        let changes = database.prepare_batch(&BigUint::ZERO, &draft, locations)?;
-        state.finish(chunks, changes)
+        state.event_at(chunks, &draft, locations)
     }
     fn commands() -> Vec<FlowCommand> {
         [0usize, 1, 7, 8, 15, 16, 17, 255, 256, 65535, 65536]

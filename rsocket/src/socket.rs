@@ -631,7 +631,7 @@ impl<T: Transport, R: Responder> Driver<T, R> {
             (&mut self.connection, &mut self.sink, &mut self.unflushed);
         let read = async {
             if let Some(meter) = &self.meter {
-                meter.memory.room().await;
+                meter.room().await;
             }
             self.stream.next().await
         };
@@ -704,7 +704,7 @@ impl<T: Transport, R: Responder> Driver<T, R> {
                 }
             }
             // Whatever the peer said, this end was not listening.
-            Woke::Expired if self.meter.as_ref().is_some_and(|m| m.waits()) => {
+            Woke::Expired if self.meter.as_ref().is_some_and(|m| m.waited()) => {
                 self.heard = Instant::now();
             }
             Woke::Expired => self.connection.expire(),

@@ -2,15 +2,16 @@
 use crate::{
     branching,
     deltaflow::{Leases, positive},
-    event::{BlobRange, Marker},
+    event::{BlobRange, Marker, Place},
     heap,
     lexidecimal::{self, Viewpoint},
     promotion::upstream_key,
     reservation::{retain, verified},
-    store::{Draft, Read, Record, texts},
+    store::{Draft, Read, Record, Scan, texts},
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Where a marker is, and what its state has.
@@ -83,6 +84,25 @@ pub(crate) fn location(
         covers: milestone(&marker, "covers")?,
         leases: Leases::of(&marker)?,
     }))
+}
+
+/// Where a Flow's latest marker is, and what it covers.
+pub(crate) fn place(rows: &impl Read, flow: &str) -> Result<Place> {
+    let Some(viewpoint) = latest(rows, flow)? else {
+        return Ok(Default::default());
+    };
+    let found = location(rows, flow, &viewpoint)?;
+    let covers = found.context("a marker without a location")?.covers;
+    Ok(Place { viewpoint, covers })
+}
+/// Every Flow, with zero for one that has no commit yet.
+pub(crate) fn flows(rows: &impl Read) -> Result<BTreeMap<String, Viewpoint>> {
+    let flows = rows.first(&Scan::of("flows", "id")?, usize::MAX)?;
+    let flow = |flow: &Record| {
+        let viewpoint = Viewpoint::parse(flow.text("viewpoint")?)?;
+        Ok((flow.text("id")?.into(), viewpoint))
+    };
+    flows.iter().map(flow).collect()
 }
 
 /// Commit the markers of the event at `upstream`, each of which is where `ranges` has it.

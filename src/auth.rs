@@ -2,10 +2,10 @@
 //!
 //! A [`Directory`] is what a prefix of the changes leaves.
 use crate::{
+    collections::{self, Rows},
     event, flexbuffer,
     rows::{Key, Value as Cell},
     store::{Draft, Read, Record, Scan, texts},
-    turso,
 };
 use anyhow::{Context, Result, ensure};
 use atomicfga_check::{
@@ -22,9 +22,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use turso_core::Connection;
 
-pub const ID: &str = "auth.turso";
 pub const COMMAND: &str = "sts/0/databasin/commitauth";
 /// The most grants one change may write or delete.
 pub const MAX_GRANTS: usize = 100;
@@ -35,8 +33,6 @@ const MODEL_ID: &str = "authorization_model_id";
 pub const DATASHED: &str = "datashed:default";
 /// Keys, and decisions, to remember for each version.
 const REMEMBERED: usize = 1 << 14;
-
-pub const SCHEMA: &str = "CREATE TABLE basin (id INTEGER PRIMARY KEY CHECK (id = 1), milestone TEXT NOT NULL); INSERT INTO basin VALUES (1, '0'); CREATE TABLE api_keys (id TEXT PRIMARY KEY NOT NULL, verifier TEXT NOT NULL UNIQUE, name TEXT NOT NULL, attributes TEXT NOT NULL, expires TEXT, disabled INTEGER NOT NULL); CREATE TABLE grants (object TEXT NOT NULL, relation TEXT NOT NULL, user TEXT NOT NULL, PRIMARY KEY (object, relation, user)); CREATE INDEX grants_by_user ON grants (user, object, relation);";
 
 fn direct(kind: &str) -> Value {
     json!({ "directly_related_user_types": [{ "type": kind }] })
@@ -342,8 +338,8 @@ pub struct Filter {
 #[derive(Default)]
 pub struct Directory {
     pub milestone: BigUint,
-    rows: Option<turso::Rows>,
-    known: Mutex<Known>,
+    rows: Rows,
+    known: Arc<Mutex<Known>>,
 }
 impl PartialEq for Directory {
     fn eq(&self, other: &Self) -> bool {
@@ -357,18 +353,23 @@ impl std::fmt::Debug for Directory {
     }
 }
 impl Directory {
-    /// The state that `conn` sees, which only this changes, if anything.
-    pub(crate) fn open(conn: Arc<Connection>) -> Result<Self> {
-        let rows = turso::Rows::of(conn);
-        let milestone = rows.select("SELECT milestone FROM basin", [], |row| {
-            Ok(row.get::<String>(0)?.parse()?)
-        })?;
-        let [milestone] = <[BigUint; 1]>::try_from(milestone)
-            .map_err(|_| anyhow::anyhow!("not one applied Milestone"))?;
+    /// Those that `rows` has.
+    pub(crate) fn of(rows: &Rows) -> Result<Self> {
+        Self::default().at(rows)
+    }
+    /// Those that `rows` has, which is a later version. It remembers all that this does, if neither keys nor
+    /// grants have changed since.
+    pub(crate) fn at(&self, rows: &Rows) -> Result<Self> {
+        let milestone = rows.changed(collections::AUTH)?.unwrap_or_default();
+        let known = match milestone == self.milestone {
+            true => self.known.clone(),
+            false => Default::default(),
+        };
+        let rows = rows.clone();
         Ok(Self {
             milestone,
-            rows: Some(rows),
-            known: Mutex::default(),
+            rows,
+            known,
         })
     }
     /// Every key, by id.
@@ -610,12 +611,10 @@ fn to(user: &str) -> Result<Scan> {
 }
 impl Read for Directory {
     fn get(&self, of: &str, key: &[Cell]) -> Result<Option<Record>> {
-        let rows = self.rows.as_ref();
-        rows.map_or(Ok(None), |rows| rows.get(of, key))
+        self.rows.get(of, key)
     }
     fn first(&self, scan: &Scan, limit: usize) -> Result<Vec<Record>> {
-        let rows = self.rows.as_ref();
-        rows.map_or(Ok(vec![]), |rows| rows.first(scan, limit))
+        self.rows.first(scan, limit)
     }
 }
 fn implicit(object: &str, relation: &str) -> bool {
@@ -765,7 +764,7 @@ impl Gate {
     }
     /// Whether requests need a key.
     pub fn on(&self, auth: &Directory) -> bool {
-        self.root.is_some() || auth.rows.is_some()
+        self.root.is_some() || auth.milestone != BigUint::ZERO
     }
     /// Whether `key` is one that works.
     pub fn admits(&self, auth: &Directory, key: Option<&Presented>) -> bool {
@@ -862,11 +861,10 @@ mod tests {
 
     /// What a first change leaves.
     fn after(change: Change) -> Result<Directory> {
-        let genesis = turso::State::genesis_schema(ID, SCHEMA)?.writable()?;
-        let conn = genesis.connection();
-        Directory::open(conn.clone())?.accepts(&change)?;
-        turso::rows::decide(ID, conn, |draft| store(draft, &change))?;
-        Directory::open(conn.clone())
+        let table = crate::testing::Table::new()?;
+        Directory::of(&table.rows())?.accepts(&change)?;
+        table.decide(|draft| store(draft, &change))?;
+        Directory::of(&table.rows())
     }
 
     proptest! {

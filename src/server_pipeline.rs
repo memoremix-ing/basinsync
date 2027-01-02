@@ -603,7 +603,9 @@ impl Preparation {
             let basin = self.refreshed(true).await?;
             self.stager = Some(basin.into_stager());
         }
-        self.stager.take().context("missing preparation state")
+        let mut stager = self.stager.take().context("missing preparation state")?;
+        stager.published(&self.published.borrow());
+        Ok(stager)
     }
     /// The same, once nothing is unpublished, so that it has probed since the request that it
     /// is for arrived. Without an event to prove it, only that shows that no other server is
@@ -684,14 +686,13 @@ impl Preparation {
                         }],
                         _permit: permit,
                     };
-                    Ok((stager, Some(batch)))
+                    anyhow::Ok((stager, Some(batch)))
                 }
                 Err(error) => {
                     trace.finish(false);
                     #[cfg(test)]
                     progress::update(&name, |p| p.answered += 1);
                     let _ = request.reply.send(Err(error));
-                    anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
                     Ok((stager, None))
                 }
             }
@@ -777,7 +778,6 @@ impl Preparation {
             } = request;
             submission.assigned(&trace);
             let (prepared, result) = server_auth::prepare(&mut stager, &gate, (key, act));
-            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
             trace.prepared(stager.prefix().milestone());
             let batch = Batch {
                 trace,
@@ -790,7 +790,7 @@ impl Preparation {
                 }],
                 _permit: permit,
             };
-            Ok((stager, batch))
+            anyhow::Ok((stager, batch))
         })
         .await
         .context("auth preparation panicked")??;
@@ -862,7 +862,6 @@ impl Preparation {
             let _entered = trace.span.clone().entered();
             let mut decided = decide(&mut stager);
             decided.trace.assigned(&trace);
-            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
             trace.prepared(stager.prefix().milestone());
             let batch = Batch {
                 trace,
@@ -871,7 +870,7 @@ impl Preparation {
                 replies: vec![answer(decided.trace, decided.reply, decided.result)],
                 _permit: permit,
             };
-            Ok((stager, batch))
+            anyhow::Ok((stager, batch))
         })
         .await
         .with_context(|| format!("{operation} preparation panicked"))??;
@@ -1025,7 +1024,7 @@ impl Preparation {
                     .into_iter()
                     .find(|r| r.flow == flow && r.viewpoint == viewpoint)
                 {
-                    location = Some(basinsync::turso::Location {
+                    location = Some(basinsync::commits::Location {
                         upstream: milestone,
                         offset: range.offset,
                         length: range.length,
@@ -1127,7 +1126,7 @@ impl Preparation {
                     }
                     Message::Auth(request) => self.auth(request).await?,
                     Message::InspectCommit { mut request, reply } => {
-                        let mut stager = self.write_stager().await?;
+                        let stager = self.write_stager().await?;
                         let (stager, request) = tokio::task::spawn_blocking(move || {
                             stager.inspect_children(&request.marker.edges, &mut request.proofs)?;
                             Ok::<_, anyhow::Error>((stager, request))
@@ -1143,7 +1142,7 @@ impl Preparation {
                         self.maintain("promotion", reply, change).await?;
                     }
                     Message::InspectHeap { mut request, reply } => {
-                        let mut stager = self.write_stager().await?;
+                        let stager = self.write_stager().await?;
                         let (stager, request) = tokio::task::spawn_blocking(move || {
                             stager.inspect_heap(&mut request)?;
                             Ok::<_, anyhow::Error>((stager, request))
@@ -1239,7 +1238,6 @@ fn maintenance_batch(
         Ok(prepared) => (prepared, vec![Reply::Cleanup(reply)]),
         Err(error) => {
             let _ = reply.send(Err(error));
-            anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
             (None, vec![])
         }
     };
@@ -1390,7 +1388,6 @@ fn prepare(
             Ok(event) => prepared = Some(event),
             Err(error) => {
                 trace.preparation_failed();
-                anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
                 let resting = decided.iter_mut().filter(|decided| decided.depends());
                 resting.for_each(|decided| decided.fail(&error));
             }
@@ -1476,7 +1473,6 @@ fn prepare_reservation(
             Ok((prepared, outcome)) => (prepared, Ok(outcome)),
             Err(error) => {
                 trace.preparation_failed();
-                anyhow::ensure!(!stager.poisoned(), "database group restoration failed");
                 (
                     None,
                     Err(Failure::new(
@@ -1559,12 +1555,11 @@ async fn tell(
 
 impl Worker {
     pub(super) async fn run(
-        mut self,
+        self,
         mut queue: mpsc::Receiver<Message>,
         published: watch::Sender<timeline::Prefix>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        self.state.open()?;
         let targets = self.snapshots;
         targets.send_replace(self.state.snapshot()?);
         let snapshots = targets.subscribe();

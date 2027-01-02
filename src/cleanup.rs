@@ -88,11 +88,7 @@ pub struct Work {
 }
 /// Up to this many tasks, those due first first, and up to this many nodes of either kind, those freed first first.
 pub fn scan(snapshot: &crate::timeline::Snapshot, tasks: usize, nodes: usize) -> Result<Work> {
-    look(
-        &crate::turso::Rows::of(snapshot.view.connect()?),
-        tasks,
-        nodes,
-    )
+    look(&snapshot.rows, tasks, nodes)
 }
 
 /// Nodes and the edges that retain them: those of clients, or the Basin's own.

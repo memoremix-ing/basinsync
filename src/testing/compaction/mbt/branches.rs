@@ -70,7 +70,7 @@ impl Branches {
         Ok(true)
     }
     fn look(&mut self, flow: &str) -> Done {
-        let rows = &self.world.db().rows();
+        let rows = &self.world.db();
         let asked = round(rows, flow)?.context("no round is asked for")?;
         let step = compaction::begin(rows, flow, &asked, LATER.into())?;
         self.plans.insert(flow.into(), step);
@@ -118,7 +118,7 @@ impl World {
     /// The first marker that a task still has.
     fn left(&self, flow: &str, r: &Range) -> Result<Option<Viewpoint>> {
         let task = self.task(flow, r)?;
-        let left = erasure::markers(&self.db().rows(), flow, &task, 1)?;
+        let left = erasure::markers(&self.db(), flow, &task, 1)?;
         Ok(left.into_iter().next())
     }
 }
@@ -163,7 +163,7 @@ impl Driver for Branches {
 impl SpecState<Branches> for Branched {
     fn from_driver(driver: &Branches) -> Result<Self> {
         let (world, state) = (&driver.world, &driver.world.replay);
-        let rows = &world.db().rows();
+        let rows = &world.db();
         let mut found = Self {
             bases: driver.bases.clone(),
             ..Default::default()

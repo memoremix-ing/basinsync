@@ -1,67 +1,27 @@
-//! Reservations as they are in one version of `default.turso`.
 use super::*;
 use crate::{
-    heap::{Command, NodeError, Outcome, Proofs, Request, Stated},
+    heap::{Command, Outcome, Request},
     reservation::{self, HeapNode, StagingArea},
 };
-use std::collections::BTreeSet;
 
-impl State {
-    pub fn heap_node(&self, id: &str) -> Result<Option<HeapNode>> {
-        reservation::node(&self.rows(), id)
+impl Rows {
+    pub(crate) fn heap_node(&self, id: &str) -> Result<Option<HeapNode>> {
+        reservation::node(self, id)
     }
-    pub fn heap_edge(&self, node: &str, retainer: &str) -> Result<bool> {
-        reservation::retains(&self.rows(), node, retainer)
+    pub(crate) fn heap_edge(&self, node: &str, retainer: &str) -> Result<bool> {
+        reservation::retains(self, node, retainer)
     }
-    #[cfg(test)]
-    pub(crate) fn heap_counts(&self) -> Result<BTreeMap<String, u64>> {
-        let mut counts = BTreeMap::new();
-        for table in [
-            "userspace_nodes",
-            "userspace_edges",
-            "sweeping_tasks",
-            "marking_tasks",
-        ] {
-            self.native
-                .conn
-                .prepare(format!("SELECT count(*) FROM {table}"))?
-                .run_with_row_callback(|row| {
-                    counts.insert(table.into(), row.get::<i64>(0)? as u64);
-                    Ok(())
-                })?;
-        }
-        Ok(counts)
-    }
-    pub fn heap_children(&self, id: &str) -> Result<BTreeSet<String>> {
-        reservation::children(&self.rows(), id)
-    }
-    pub(crate) fn inspect_heap(&self, request: &mut Request) -> Result<()> {
-        reservation::inspect(&self.rows(), request)
-    }
-    pub(crate) fn inspect_children(
-        &self,
-        edges: &BTreeSet<String>,
-        proofs: &mut Proofs,
-    ) -> Result<()> {
-        reservation::inspect_children(&self.rows(), edges, proofs)
-    }
-    pub(crate) fn check_children(
-        &self,
-        edges: &BTreeSet<String>,
-        stated: &Stated,
-        proofs: &Proofs,
-    ) -> Result<Option<NodeError>> {
-        reservation::check_children(&self.rows(), edges, stated, proofs)
+    pub(crate) fn heap_children(&self, id: &str) -> Result<BTreeSet<String>> {
+        reservation::children(self, id)
     }
     /// What is staged for the Flow's next Viewpoint, if anything is.
-    pub fn staging_area(&self, flow: &str) -> Result<Option<StagingArea>> {
-        reservation::staging_area(&self.rows(), flow)
+    pub(crate) fn staging_area(&self, flow: &str) -> Result<Option<StagingArea>> {
+        reservation::staging_area(self, flow)
     }
     pub(crate) fn plan_heap(&self, request: &Request) -> Result<(Option<Command>, Outcome)> {
-        reservation::plan(&self.rows(), request, &crate::cleanup::now()?)
+        reservation::plan(self, request, &crate::cleanup::now()?)
     }
-    #[cfg(test)]
-    pub(crate) fn verify_heap(&self, before: &State, command: &Command) -> Result<()> {
+    pub(crate) fn verify_heap(&self, before: &Rows, command: &Command) -> Result<()> {
         command.validate()?;
         for (flow, viewpoint) in &command.stages {
             let next = (before.latest(flow)?).map_or_else(Viewpoint::first, |v| v.next());
@@ -120,16 +80,19 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn reserve(state: &State, command: &Command) -> Result<()> {
-        let conn = &state.native.conn;
-        conn.execute("BEGIN CONCURRENT")?;
-        rows::decide(ID, conn, |draft| reservation::reserve(draft, command))?;
-        Ok(conn.execute("COMMIT")?)
+    /// Those of Flows that each have a marker.
+    fn seeded(flows: &[&str]) -> Result<Table> {
+        Table::of(&crate::heap::tests::seeded(flows)?.rows())
+    }
+    fn plan(table: &Table, request: &Request) -> Result<(Option<Command>, Outcome)> {
+        table.rows().plan_heap(request)
+    }
+    fn reserve(table: &Table, command: &Command) -> Result<()> {
+        table.decide(|draft| reservation::reserve(draft, command))
     }
     #[test]
     fn reservation_context_is_immutable_before_upload_and_after_recovery() -> Result<()> {
-        let seeded = crate::heap::tests::seeded(&["first", "other"])?;
-        let state = seeded.database.unwrap();
+        let state = seeded(&["first", "other"])?;
         let mut first = request("first", b"immutable-context-token", 4);
         first.nodes[0].as_mut().unwrap().node.context =
             crate::heap::canonical_context(&BTreeMap::from([
@@ -148,29 +111,33 @@ mod tests {
             })
         };
         first.nodes.extend([rooted(&changed), rooted(&matching)]);
-        let (command, result) = state.plan_heap(&first)?;
+        let (command, result) = plan(&state, &first)?;
         assert_eq!(result.results.keys().copied().collect::<Vec<_>>(), [0, 2]);
         assert_eq!(result.errors[&1].code, "context_collision");
         let command = command.unwrap();
         reserve(&state, &command)?;
-        state.checkpoint()?;
         let mut mismatch = request("other", b"immutable-context-token", 4);
         mismatch.nodes = vec![rooted(&changed)];
-        let reopened = State::at(state.snapshot()?)?;
-        for candidate in [&*state, &reopened] {
-            let (mutation, result) = candidate.plan_heap(&mismatch)?;
+        // As whoever loads a backup has them.
+        let reopened = Table::of(&state.rows())?;
+        for candidate in [state, reopened] {
+            let (mutation, result) = plan(&candidate, &mismatch)?;
             assert!(mutation.is_none() && result.results.is_empty());
             assert_eq!(result.errors[&0].code, "context_collision");
-            assert!(!candidate.heap_edge(&matching.id, &mismatch.retainers[0].key())?);
+            assert!(
+                !candidate
+                    .rows()
+                    .heap_edge(&matching.id, &mismatch.retainers[0].key())?
+            );
             assert_eq!(
-                candidate.heap_node(&matching.id)?.unwrap().context,
+                candidate.rows().heap_node(&matching.id)?.unwrap().context,
                 matching.context
             );
             mismatch.nodes = vec![rooted(&matching)];
-            assert!(candidate.plan_heap(&mismatch)?.1.errors.is_empty());
+            assert!(plan(&candidate, &mismatch)?.1.errors.is_empty());
             mismatch.nodes[0].as_mut().unwrap().node.context.clear();
             assert_eq!(
-                candidate.plan_heap(&mismatch)?.1.errors[&0].code,
+                plan(&candidate, &mismatch)?.1.errors[&0].code,
                 "context_collision"
             );
             mismatch.nodes[0]
@@ -190,88 +157,87 @@ mod tests {
     /// recorded only when none has been for an hour.
     #[test]
     fn repeats_are_recorded_hourly() -> Result<()> {
-        let state = crate::heap::tests::seeded(&["f"])?;
-        let state = state.database.unwrap();
+        let state = seeded(&["f"])?;
         let ago = |minutes| {
             let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
             at.format(&time::format_description::well_known::Rfc3339)
         };
         let idle = |minutes| -> Result<()> {
-            let sql = "UPDATE staging_areas SET opened=?1,heartbeat=?1";
-            cleanup::execute(&state.native.conn, sql, &[&ago(minutes)?])
+            let at = ago(minutes)?;
+            state.each("staging_areas", |area| {
+                area.set("opened", &at)?;
+                area.set("heartbeat", &at)
+            })
         };
         let staged = request("f", b"node", 4);
-        reserve(&state, &state.plan_heap(&staged)?.0.unwrap())?;
+        reserve(&state, &plan(&state, &staged)?.0.unwrap())?;
         idle(59)?;
-        assert!(state.plan_heap(&staged)?.0.is_none());
+        assert!(plan(&state, &staged)?.0.is_none());
         idle(61)?;
         let mut refused = request("f", b"node", 4);
         let node = &mut refused.nodes[0].as_mut().unwrap().node;
         node.context.insert("owner".into(), "bob".into());
-        assert!(state.plan_heap(&refused)?.0.is_none());
-        let before = state.staging_area("f")?.unwrap();
-        let repeat = state.plan_heap(&staged)?.0.unwrap();
+        assert!(plan(&state, &refused)?.0.is_none());
+        let before = state.rows().staging_area("f")?.unwrap();
+        let repeat = plan(&state, &staged)?.0.unwrap();
         reserve(&state, &repeat)?;
-        let after = state.staging_area("f")?.unwrap();
+        let after = state.rows().staging_area("f")?.unwrap();
         assert_eq!(
             (after.opened, after.heartbeat),
             (before.opened, repeat.reserved)
         );
-        assert!(state.plan_heap(&staged)?.0.is_none());
+        assert!(plan(&state, &staged)?.0.is_none());
         // One that adds a node is recorded with it, however recent the last.
         idle(1)?;
-        let more = state.plan_heap(&request("f", b"another", 4))?.0.unwrap();
+        let more = plan(&state, &request("f", b"another", 4))?.0.unwrap();
         reserve(&state, &more)?;
-        assert_eq!(state.staging_area("f")?.unwrap().heartbeat, more.reserved);
+        assert_eq!(
+            state.rows().staging_area("f")?.unwrap().heartbeat,
+            more.reserved
+        );
         Ok(())
     }
     #[test]
     fn collision_flags_retainer_uniqueness_and_edge_ordering() -> Result<()> {
-        let state = crate::heap::tests::seeded(&["f-snow", "f-rain", "g"])?;
-        let state = state.database.unwrap();
+        let state = seeded(&["f-snow", "f-rain", "g"])?;
         let request = request("f-snow", b"node-access-token", 4);
-        let (command, outcome) = state.plan_heap(&request)?;
+        let (command, outcome) = plan(&state, &request)?;
         assert!(outcome.results[&0].write && outcome.results[&0].preview);
         reserve(&state, &command.unwrap())?;
         let id = &request.nodes[0].as_ref().unwrap().node.id;
-        let original = state.heap_node(id)?.unwrap();
+        let original = state.rows().heap_node(id)?.unwrap();
         // A repeat changes nothing, so it plans no transaction; another Flow adds its staging edge.
-        assert!(state.plan_heap(&request)?.0.is_none());
+        assert!(plan(&state, &request)?.0.is_none());
         let elsewhere = super::tests::request("f-rain", b"node-access-token", 4);
-        let (command, outcome) = state.plan_heap(&elsewhere)?;
+        let (command, outcome) = plan(&state, &elsewhere)?;
         assert!(outcome.errors.is_empty());
         reserve(&state, &command.unwrap())?;
-        assert_eq!(state.heap_node(id)?.unwrap(), original);
-        assert!(state.plan_heap(&elsewhere)?.0.is_none());
+        assert_eq!(state.rows().heap_node(id)?.unwrap(), original);
+        assert!(plan(&state, &elsewhere)?.0.is_none());
         // A blob of another length is another node, whoever has the token.
         let longer = super::tests::request("g", b"node-access-token", 5);
         assert_ne!(longer.nodes[0].as_ref().unwrap().node.id, *id);
-        let (_, outcome) = state.plan_heap(&longer)?;
+        let (_, outcome) = plan(&state, &longer)?;
         assert!(outcome.errors.is_empty() && outcome.results[&0].write);
-        state.native.conn.execute(format!(
-            "UPDATE userspace_nodes SET etag='\"etag\"', promoted='not-a-date' WHERE id='{id}'"
-        ))?;
-        let (_, outcome) = state.plan_heap(&request)?;
+        let promoted = |at: &str| {
+            state.each("userspace_nodes", |node| {
+                node.set("etag", "\"etag\"")?;
+                node.set("promoted", at)
+            })
+        };
+        promoted("not-a-date")?;
+        let (_, outcome) = plan(&state, &request)?;
         assert!(!outcome.results[&0].write && outcome.results[&0].preview);
-        state.native.conn.execute(format!(
-            "UPDATE userspace_nodes SET promoted='2026-11-11T00:00:00Z' WHERE id='{id}'"
-        ))?;
-        let (_, outcome) = state.plan_heap(&request)?;
+        promoted("2026-11-11T00:00:00Z")?;
+        let (_, outcome) = plan(&state, &request)?;
         assert!(!outcome.results[&0].write && !outcome.results[&0].preview);
         let parent = crate::heap::node_id(1, 0, b"parent", 1);
-        state.native.conn.execute(format!(
-            "INSERT INTO userspace_edges VALUES('{id}','{parent}')"
-        ))?;
-        let (command, outcome) = state.plan_heap(&request)?;
+        let retain = |by: &str| state.decide(|draft| reservation::retain(draft, id, by));
+        retain(&parent)?;
+        let (command, outcome) = plan(&state, &request)?;
         assert!(command.is_none());
         assert!(outcome.errors.is_empty());
-        assert!(
-            state
-                .native
-                .conn
-                .execute(format!("INSERT INTO userspace_edges VALUES('{id}','{id}')"))
-                .is_err()
-        );
+        assert!(retain(id).is_err());
         Ok(())
     }
 }

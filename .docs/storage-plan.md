@@ -106,9 +106,8 @@ Only servers may read `ingestrows`, since it has what verifies keys: no feed or 
 
 ## What a backup has
 
-An *image* is a copy of one database file: pages, indexes, and free space, readable only by its engine. A
-*backup*[~][basin-backup] is the whole recovery point: a root message in the Basin's Epilogue, which names one image each of
-`default.turso`, `kernel.turso`, and `auth.turso`, all at one Milestone.
+An *image* is the file of one store: pages, indexes, and free space, readable only by its engine. A
+*backup*[~][basin-backup] is the whole recovery point: a root message in the Basin's Epilogue, which names one image, of every row at one Milestone.
 
 Only an image lets a server answer as soon however large the Basin is. Loading every row took 1.0 s, and 8.9 s with 8 times the rows, where the first lookup
 in redb's file took 0.2 s with either.
@@ -204,14 +203,14 @@ trait Engine {
 ```
 
 - Rules don't see it. They name a collection and the fields of its key or of an index, and get rows, through
-  `Read` in `src/store.rs`. Over Turso's tables that is SQL for now, and once engines hold keys and values, one function over this interface.
-- A key's first byte is its table or index. The engine knows neither; one function above it derives index entries.
+  `Read` in `src/store.rs`, which `src/collections.rs` answers from this interface.
+- A key's first bytes are its collection and index. The engine knows neither; one function above it derives index entries.
 - Keys in the store are the key's values in *FoundationDB's tuple encoding*[~][tuple-layer], whose bytes sort as the values do. That stays within a
   server and in what `state` hashes: no event has it. An image does, so it belongs to what `engine` names.
-- One store has what `default.turso`, `kernel.turso`, and `auth.turso` have now, so an event is one `apply`.
-  `recent.turso` stays apart: it is each server's own index of the events that it has on disk, and no event or backup has it.
-- The store has only what is published. The one or two batches that are prepared but not published wait in memory as edits,
-  and reads of them look there first. A lost race drops them, so nothing has to be rolled back.
+- One store has what `default.turso`, `kernel.turso`, and `auth.turso` had, so an event is one change of one store.
+  The index of recent events stays apart: it is each server's own, of the events that it has on disk, and no event or backup has it.
+- The store has only what is published. The one or two batches that are prepared but not published wait in memory as edits
+  (`src/database.rs`), and reads look there first. A lost race drops them, so nothing has to be rolled back.
 - There is one writer. Rules read a version and make their changes in a `Draft` of the next, without I/O, so a test can run one on any version, and a
   replay of a spec's trace step by step. What a rule decides is what the event has, and the leader makes it as a follower does.
 - redb, SQLite, and Turso each hold one table of keys and values. Each is a Cargo feature, and `BASINSYNC_ENGINE` picks one
@@ -257,7 +256,7 @@ Each is a PR, with every check of the *development notes*[~][development].
 | 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
 | 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
 | 4, done | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
-| 5 | redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
+| 5, begun | One store over Turso, which is done. Then redb and SQLite, backups as an image and what changed since, and the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 Of the fourth, these rules are done:
 
@@ -267,7 +266,7 @@ Of the fourth, these rules are done:
 | No lease is released, and no marker forgotten, while a read can still find what relies on it | The steps of a Flow's compaction that release or end something (`src/erasure.rs`) | `leases_server.qnt`, `compaction_server.qnt` |
 | No node is marked, or promoted, before all that it retains is, and no commit's or backup's task ends before all its nodes are promoted | The steps of promotion (`src/promotion.rs`, `src/kernel/promotion.rs`) | `heap_server.qnt`, which also asks for steps too early. Nothing asks the Basin's own so but its unit tests |
 | Which changes of *keys*[~][api-key] and *grants*[~][grant] hold, what they make of both, and who has a grant | `src/auth.rs` | No replay, as `auth.qnt` is about when a change shows, not what one may be. Random changes replayed from every prefix, and random pages of grants |
-| What a backup of the Basin needs, which *BulkOrders*[~][bulk-order] it has, and which steps of its *compaction*[~][kernel-compaction] are due | `src/kernel.rs`, `src/kernel/orders.rs`, and `src/kernel/compaction.rs`. No SQL of `kernel.turso` is left | `kernel_server.qnt` |
+| What a backup of the Basin needs, which *BulkOrders*[~][bulk-order] it has, and which steps of its *compaction*[~][kernel-compaction] are due | `src/kernel.rs`, `src/kernel/orders.rs`, and `src/kernel/compaction.rs`. No SQL for it is left | `kernel_server.qnt` |
 | Which *reservations*[~][heap-reservation] are accepted, what a commit retains, queues, and ends, and when a *branch*[~][flow-branching] lets go of its source | `src/reservation.rs`, `src/commits.rs`, and `src/branching.rs` | `heap_server.qnt`, `leases_server.qnt`, `branching_server.qnt` |
 | Which BulkOrders a *Flow*[~][flow] has, and what a compaction cuts out of them | `src/flow_orders/index.rs` | `compaction_server.qnt` |
 | When a round of a Flow's *compaction*[~][flow-compaction] may begin and is over, what it keeps, and where a branch may be made | `src/rounds.rs` and `src/branching.rs`. No SQL decides what an event changes | `compaction_server.qnt`, `branching_server.qnt`, `leases_server.qnt` |
@@ -295,11 +294,8 @@ did. A server batches at most 256 commits, so the events that replayed 25 times 
 made, don't arise. Replay has to checkpoint now and then. When it did so only where something read a snapshot, 3,000 events took 13.5 s and 54 MB, as the engine
 looks through every version of a row since the last checkpoint; with one for every 256 changed rows, 4.6 s and 34 MB.
 
-## A rule to change
+## A rule that changed
 
-`AGENTS.md` and *Files*[~][turso-state] say that every database goes through the VFS. Agreed, with step 5:
-
-> Keep every database on disk: on leaders and followers, in recovery, and in tests. Never open one in memory, nor read a
-> whole one, or a whole backup, into memory. Give each engine a small cache of a set size. To change or replay one, write
-> only what changes. Turso's files go through the VFS (`src/turso/cow.rs`); redb and SQLite keep old versions themselves. Only
-> the edits of batches that aren't published yet may wait in memory.
+`AGENTS.md` and *Files*[~][turso-state] said that every database goes through the VFS. They now say that each is on disk, with a small cache of a set size,
+and that only edits may wait in memory. It was agreed for those of batches that aren't published yet. The latest that are published wait too, for at most 16 events
+or 1,024 entries, since an engine takes several events at once for little more than one.

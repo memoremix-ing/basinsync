@@ -1,6 +1,6 @@
 //! The BulkOrders of a Flow's Analogue: the archive clients recover a Flow from.
 //!
-//! `default.turso` indexes them, one gapless run per Flow but for what is erased. A row is
+//! The Basin's rows index them, one gapless run per Flow but for what is erased. A row is
 //! published before its object is uploaded, and names the object's ETag after.
 mod index;
 pub(crate) use index::*;
@@ -8,14 +8,15 @@ pub use index::{Part, Planned};
 
 use crate::{
     analogue::{self, End, Index, Order, Sealed},
-    checksum, commits,
+    checksum,
+    collections::Rows,
+    commits,
     deltaflow::{Request, Row},
     event,
     feeds::{self, Found},
     object_read::Retrying,
     spool::{Body, Piece, Spool},
     timeline::Snapshot,
-    turso::Rows,
 };
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -52,14 +53,14 @@ pub async fn trim(
     (flow, revision): (&str, &Uuid),
     (after, through): (&BigUint, &BigUint),
 ) -> Result<Option<Vec<Planned>>> {
-    let rows = Rows::of(snapshot.view.connect()?);
-    let met = meeting(&rows, flow, after, through)?;
+    let rows = &snapshot.rows;
+    let met = meeting(rows, flow, after, through)?;
     if met.is_empty() {
         return Ok(None);
     }
     let mut trimmed = vec![];
     for (order, from) in left(&met, after, through) {
-        let whole = row(&rows, flow, &from)?;
+        let whole = row(rows, flow, &from)?;
         let sealed = part(bucket, &whole, revision, &order).await?;
         let etag = analogue::create(bucket, &prefix(flow, revision), &sealed).await?;
         trimmed.push(Planned {
@@ -136,7 +137,7 @@ pub(crate) struct Source {
 impl Source {
     pub fn of(snapshot: &Snapshot) -> Result<Self> {
         Ok(Self {
-            index: Rows::of(snapshot.view.connect()?),
+            index: snapshot.rows.clone(),
             feeds: snapshot.feeds.clone(),
             spool: snapshot.spool.clone(),
         })
@@ -218,10 +219,10 @@ impl Waiting {
         let flows = new.map_or_else(|| snapshot.feeds.flows(), Ok)?;
         let mut due = BTreeSet::new();
         if !flows.is_empty() {
-            let rows = Rows::of(snapshot.view.connect()?);
+            let rows = &snapshot.rows;
             for flow in flows {
-                let row = Row::load(&rows, &flow)?.with_context(|| format!("no Flow {flow:?}"))?;
-                if row.coordinate >= end(&rows, &flow)?.coordinate + target {
+                let row = Row::load(rows, &flow)?.with_context(|| format!("no Flow {flow:?}"))?;
+                if row.coordinate >= end(rows, &flow)?.coordinate + target {
                     due.insert(flow);
                 }
             }
@@ -238,11 +239,10 @@ mod tests {
         archive::Change,
         batch,
         deltaflow::{Append, Leases, MAX_STRENGTH, Position, encode},
-        envbuf,
-        kernel::{self, Commit, Graph, Node, Operation},
+        engine, envbuf,
+        kernel::{Commit, Graph, Node, Operation},
         store::{Read, Scan},
         timeline::{Prepared, Stager, State},
-        turso,
     };
     use proptest::prelude::*;
     use std::collections::{BTreeMap, VecDeque};
@@ -273,14 +273,11 @@ mod tests {
 
     /// A backup of this, with what it needs to be accepted.
     fn graph(snapshot: &Snapshot) -> Result<Graph> {
-        let nodes = [turso::ID, kernel::ID].map(|id| {
-            let node = Node::new(turso::PAGE_SIZE as u64, event::digest(id.as_bytes()));
-            (id.into(), node)
-        });
-        Graph::new(&snapshot.prefix, nodes.into())
+        let node = Node::new(engine::PAGE_SIZE as u64, event::digest(b"image"));
+        Graph::new(&snapshot.prefix, node)
     }
     fn commit(viewpoint: String, graph: Graph) -> Result<Operation> {
-        let etags = graph.databases.values();
+        let etags = graph.nodes();
         let etags = etags.map(|n| (n.id.clone(), "verified".into())).collect();
         let command = Commit::new(viewpoint, graph)?;
         Ok(Operation::Commit { command, etags })
@@ -358,7 +355,7 @@ mod tests {
         for prepared in &journal {
             replayed.apply_entry(prepared.milestone().clone(), prepared.bytes())?;
             // A reader is shown an object once it is known to be there.
-            let rows = Rows::of(prepared.snapshot().view.connect()?);
+            let rows = prepared.snapshot().rows;
             let found = find(&rows, ("a", &uuid::Uuid::nil()), &1u8.into(), None)?;
             shown.push(found.map(|part| part.range));
             let known = replayed
@@ -503,7 +500,7 @@ mod tests {
 
     fn source(snapshot: &Snapshot) -> Result<Source> {
         Ok(Source {
-            index: Rows::of(snapshot.view.connect()?),
+            index: snapshot.rows.clone(),
             feeds: snapshot.feeds.clone(),
             spool: snapshot.spool.clone(),
         })

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use basinsync::{analogue, follower::Site, recovery, timeline, turso};
+use basinsync::{analogue, engine, follower::Site, recovery, timeline};
 use s3::{Bucket, Region, creds::Credentials};
 use std::io::{Read, Write};
 
@@ -62,6 +62,11 @@ async fn main() -> Result<()> {
             }
             std::io::stdout().write_all(&builder.finish()?.body.read()?)?;
         }
+        Some("--rows") => {
+            let image = engine::Image::new()?;
+            std::fs::copy(args.get(2).context("missing image")?, image.path())?;
+            println!("{}", basinsync::collections::show(image)?);
+        }
         Some("--recover") => {
             let credentials = Credentials::new(
                 Some(&std::env::var("AWS_ACCESS_KEY_ID")?),
@@ -87,28 +92,21 @@ async fn main() -> Result<()> {
             let state = timeline::recover_with(&Site::new(&bucket), config).await?;
             let elapsed = started.elapsed();
             if let Some(directory) = args.get(3) {
-                for (name, database) in [
-                    ("default.turso", &state.database),
-                    ("kernel.turso", &state.kernel_database),
-                ] {
-                    if let Some(database) = database {
-                        let path = std::path::Path::new(directory).join(name);
-                        std::fs::write(path, database.image()?)?;
-                    }
-                }
+                let snapshot = state.snapshot()?.context("empty recovery")?;
+                let path = std::path::Path::new(directory).join("rows");
+                std::fs::copy(snapshot.image()?.path(), path)?;
             }
-            let database = state.database.as_ref().context("empty recovery")?;
-            let flows: std::collections::BTreeMap<_, _> = database
+            let flows: std::collections::BTreeMap<_, _> = state
                 .flows()?
                 .into_iter()
                 .map(|(flow, point)| (flow, point.decimal()))
                 .collect();
             println!(
                 "{}",
-                serde_json::json!({"turso_version":turso::VERSION,"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"state":state.summary.state(),"flows":flows,"stats":state.recovery_stats})
+                serde_json::json!({"engine":engine::FORMAT,"crc32c":basinsync::checksum::format(state.crc32c),"coordinate":state.coordinate.to_string(),"elapsed_ms":elapsed.as_secs_f64()*1000.,"milestone":state.milestone.to_string(),"state":state.summary.state(),"flows":flows,"stats":state.recovery_stats})
             );
         }
-        _ => anyhow::bail!("expected --generate, --pack, --decode, or --recover"),
+        _ => anyhow::bail!("expected --generate, --pack, --decode, --rows, or --recover"),
     }
     Ok(())
 }

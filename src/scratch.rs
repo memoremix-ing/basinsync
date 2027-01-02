@@ -142,7 +142,7 @@ mod tests {
     /// What a server that was killed leaves: its files, but no lock.
     fn killed(root: &Path) -> Result<PathBuf> {
         let Directory { files, _lock } = Directory::within(root, DATABASE)?;
-        std::fs::write(files.path().join("default.turso"), "rows")?;
+        std::fs::write(files.path().join("rows"), "rows")?;
         Ok(files.keep())
     }
 
@@ -151,7 +151,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let root = root.path();
         let used = Directory::within(root, DATABASE)?;
-        std::fs::write(used.path().join("default.turso"), "rows")?;
+        std::fs::write(used.path().join("rows"), "rows")?;
         let left = killed(root)?;
         let unlocked = root.join(format!("{DATABASE}unlocked"));
         std::fs::create_dir(&unlocked)?;
@@ -161,7 +161,7 @@ mod tests {
 
         assert_eq!(sweep_within(root)?, 2);
         assert!(!left.exists() && !unlocked.exists());
-        assert!(used.path().join("default.turso").exists() && other.exists());
+        assert!(used.path().join("rows").exists() && other.exists());
         assert_eq!(sweep_within(root)?, 0);
 
         let path = used.path().to_owned();
@@ -186,7 +186,7 @@ mod tests {
                 scope.spawn(|| -> Result<()> {
                     for _ in 0..500 {
                         let directory = Directory::within(root, DATABASE)?;
-                        std::fs::write(directory.path().join("default.turso"), "rows")?;
+                        std::fs::write(directory.path().join("rows"), "rows")?;
                         std::thread::yield_now();
                         anyhow::ensure!(directory.path().join(LOCK).exists(), "swept");
                     }

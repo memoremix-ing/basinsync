@@ -11,6 +11,7 @@
 [rsocket]: <../docs/glossary/rsocket.md>
 [storage-plan]: <storage-plan.md>
 [turso]: <../docs/glossary/turso.md>
+[turso-state]: <../docs/turso-state.md>
 
 # Repository development
 
@@ -40,8 +41,8 @@ checks types, invariants, witnesses, mutants, and the proof of a spec that has o
 drivers replay the specs' traces against this server, comparing state after
 every step:
 
-- `src/turso/mbt.rs` runs `specs/heap_server.qnt` against the Heap's Turso
-  transactions;
+- `src/testing/mbt.rs` runs `specs/heap_server.qnt` against the events that reserve, commit,
+  free, and promote;
 - `src/sequence/mbt.rs` runs `specs/epilogue.qnt` against the sequence writer;
 - `src/server_pipeline/mbt.rs` runs `specs/timeline_server.qnt` against the
   commit pipeline and Basin backups, two `Worker`s with promotion off, holding
@@ -50,7 +51,7 @@ every step:
   backup's reservation into its `commitkernel` event, so the driver leaves
   reservations out of the Timeline it compares and numbers Milestones as the
   spec does;
-- `src/turso/compaction/mbt/` runs `specs/leases_server.qnt`, `compaction_server.qnt`, and
+- `src/testing/compaction/mbt/` runs `specs/leases_server.qnt`, `compaction_server.qnt`, and
   `branching_server.qnt` against the events that append, commit, branch, and compact, each
   prepared by one state and replayed by another, and `compaction_server.qnt` also against
   BulkOrders and markers in S3;
@@ -74,15 +75,18 @@ At their end the client suites follow each Timeline from its `ingestrows` alone 
 shares nothing with the server's, and compare every state that events claim. The library's own tests also count all rows after each event, and
 compare that with the state that it claims. A debug build of the server does so once, when it has recovered.
 
-Rules are being moved out of SQL one by one, as the *storage plan*[~][storage-plan] has it. One that is reads rows through `src/store.rs`, which knows no
-engine, and returns what it changes; `src/turso/rows.rs` answers it from Turso's tables and makes the changes. `src/cleanup.rs` decides what is freed, `src/erasure.rs` what a compaction may release and erase,
-`src/promotion.rs` and `src/kernel/promotion.rs` what is marked and promoted, `src/reservation.rs` what may be reserved, `src/commits.rs` what a commit changes, `src/flow_orders/index.rs` which BulkOrders a Flow has, `src/auth.rs` what *keys*[~][api-key] and *grants*[~][grant] there are, and `src/kernel.rs` and its modules all that `kernel.turso` has.
+No rule knows how rows are stored, as the *storage plan*[~][storage-plan] has it. Each reads them through `src/store.rs`, and returns what it changes. `src/cleanup.rs` decides what is freed, `src/erasure.rs` what a compaction may release and erase,
+`src/promotion.rs` and `src/kernel/promotion.rs` what is marked and promoted, `src/reservation.rs` what may be reserved, `src/commits.rs` what a commit changes, `src/flow_orders/index.rs` which BulkOrders a Flow has, `src/auth.rs` what *keys*[~][api-key] and *grants*[~][grant] there are, `src/rounds.rs` and `src/branching.rs` which rounds and branches there may be, and `src/kernel.rs` and its modules all that the Basin keeps of itself.
+
+Below them, `src/collections.rs` has every collection, and turns rows into *entries*[~][turso-state] and back. `src/database.rs` has the changes that wait in memory until they are
+published, over an engine: `src/engine.rs` says what one has to do, and `src/engine/turso.rs` does it. `src/testing.rs` has what tests need to try rules without events, and the tests of several rules together.
+`recovery-fixture --rows image` prints every row of a backup's image.
 
 Commits and deltaflows share the *Basin's*[~][basin] batches: `src/batch.rs` decides each
 against those before it, for the leader and for replay. `src/archive.rs` plans and uploads
 the BulkOrders of both `src/flow_orders.rs` and `src/kernel/orders.rs`, from the events that
-`src/spool.rs` keeps in files beside the databases of `src/turso.rs`, which `src/feeds.rs`
-indexes by *Flow*[~][flow] in `recent.turso`.
+`src/spool.rs` keeps in files, which `src/feeds.rs`
+indexes by *Flow*[~][flow] in a store of its own.
 `src/server_rsocket.rs` serves clients' channels, and `src/server_rsocket/tests.rs` runs
 servers and their clients end to end over the same in-process S3. No driver replays
 `specs/deltaflow.qnt` yet.
@@ -110,8 +114,7 @@ three whole servers in one process over loopback. No driver replays
 
 Authorization is in two places. `src/auth.rs` has *API keys*[~][api-key], the changes
 to them, and decisions, which the pinned `atomicfga-check` crate makes by the
-*OpenFGA*[~][openfga] model. Its `Directory` reads one version of `auth.turso` on
-disk. `src/server_auth.rs` checks keys at the door and serves both APIs; its tests run whole
+*OpenFGA*[~][openfga] model. Its `Directory` reads one version of their rows. `src/server_auth.rs` checks keys at the door and serves both APIs; its tests run whole
 servers as `src/server_role/tests.rs` does. `tests/clients/auth-integration.ts` runs
 OpenFGA's own client against it. No driver replays `specs/auth.qnt` yet. The
 benchmark's `keys=1` turns authorization on, and `changes=20` times changes to it.

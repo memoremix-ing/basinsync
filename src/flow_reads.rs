@@ -2,6 +2,7 @@
 //! it, and replies. Nothing here reads S3.
 use crate::{
     auth::{Directory, Refusal},
+    collections::Rows,
     commits,
     deltaflow::{Latest, Row, Told, positive},
     event::{self, NAMESPACE},
@@ -12,7 +13,6 @@ use crate::{
     spool::Spool,
     store::Read,
     timeline::Snapshot,
-    turso::{Rows, cow},
 };
 use anyhow::{Context, Result, ensure};
 use flexbuffers::{FlexBufferType, Reader};
@@ -20,7 +20,7 @@ use num_bigint::BigUint;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 pub const COMMAND: &str = "sts/0/databasin/readflow";
@@ -163,8 +163,7 @@ type Shared = Arc<Mutex<Option<Arc<Found>>>>;
 pub struct Edition {
     pub milestone: BigUint,
     pub auth: Arc<Directory>,
-    view: Option<Arc<cow::View>>,
-    rows: OnceLock<Rows>,
+    rows: Rows,
     feeds: feeds::Index,
     spool: Spool,
     touched: Touched,
@@ -177,8 +176,7 @@ impl Edition {
         Self {
             milestone: snapshot.prefix.milestone().clone(),
             auth: snapshot.prefix.auth().clone(),
-            view: Some(snapshot.view.clone()),
-            rows: OnceLock::new(),
+            rows: snapshot.rows.clone(),
             feeds: snapshot.feeds.clone(),
             spool: snapshot.spool.clone(),
             touched: snapshot.touched.clone(),
@@ -216,13 +214,7 @@ impl Edition {
         Ok(look)
     }
     fn look(&self, request: &Request, after: &BigUint, room: usize) -> Result<Look> {
-        let Some(view) = &self.view else {
-            return Ok(Look::Unrecorded);
-        };
-        if self.rows.get().is_none() {
-            let _ = self.rows.set(Rows::of(view.connect()?));
-        }
-        let rows = self.rows.get().context("just set")?;
+        let rows = &self.rows;
         let flow = request.flow.as_str();
         let found = state(rows, flow)?;
         let Some((revision, last, compacted)) = found else {
