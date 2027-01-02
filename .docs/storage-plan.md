@@ -251,6 +251,46 @@ therefore take the same recorded events and the same requests through:
 commit, replay, read, back up, and recover, and for memory, disk, and build time. **Which engine is the default is decided with those
 numbers**, not before.
 
+### What was measured
+
+On one machine with 16 threads, against VersityGW on the same disk, with release builds. Each *Flow*[~][flow] has one commit of 256 bytes at first. These are
+medians of three runs with 20,000 of them, which differed by about 10% at most, and by 15% in the peak memory of the first:
+
+| | 1 | 2 | 3, redb | 4, Turso | 5, SQLite |
+| --- | --- | --- | --- | --- | --- |
+| Commits a second, 32 at once | 323 | 453 | 542 | 505 | 542 |
+| One commit after another | 41.5 ms | 33.3 ms | 25.1 ms | 25.7 ms | 25.5 ms |
+| Status reads a second, 16 at once | 279 | 288 | 436 | 356 | 427 |
+| Replay of every event | 11.8 s | 8.7 s | 3.9 s | 6.7 s | 4.2 s |
+| Recovery from a backup | 0.29 s | 0.37 s | 0.50 s | 0.66 s | 0.50 s |
+| A whole image | 15.3 MiB | 15.3 MiB | 21.7 MiB | 23.2 MiB | 14.9 MiB |
+| Each later backup, of ten commits | 15.4 MiB | 15.3 MiB | 4 KiB | 4 KiB | 4 KiB |
+| Peak memory | 75 MiB | 46 MiB | 32 MiB | 53 MiB | 34 MiB |
+| Files on disk | 19 MiB | 16 MiB | 44 MiB, once 66 | 28 MiB | 17 MiB |
+
+And of one run with 60,000, on a machine that was short of memory by then, so how fast it commits says little there:
+
+| | 1 | 2 | 3, redb | 4, Turso | 5, SQLite |
+| --- | --- | --- | --- | --- | --- |
+| Replay of every event | 67 s | 36 s | 14 s | 26 s | 17 s |
+| Recovery from a backup | 0.34 s | 0.61 s | 0.81 s | 1.21 s | 0.85 s |
+| A whole image | 43.7 MiB | 43.6 MiB | 44.0 MiB | 68.2 MiB | 43.6 MiB |
+| Each later backup, of ten commits | 43.7 MiB | 43.6 MiB | 4 KiB | 4 KiB | 4 KiB |
+| Peak memory | 114 MiB | 53 MiB | 32 MiB | 59 MiB | 36 MiB |
+| Files on disk | 50 MiB | 45 MiB | 132 MiB | 78 MiB | 47 MiB |
+
+- **From 1 to 2**, most of what got faster is replay and commits, as events have rows and no pages.
+- **From 2 to 4**, with the same engine, it commits about a tenth faster, reads about a quarter faster, and replays faster, but has larger files. Later backups are so small because of what
+  changed in backups, and could have been with SQL too.
+- **redb and SQLite** are about equal, but for replay, where redb is faster, and files, where SQLite's are about a third as large.
+- **Recovery got slower**, and grows with the rows, as a server counts all of them before it begins. The root already has the digests that it goes on from.
+- Turso wasn't measured with its own log in place of our files.
+
+To repeat it, build a server of each setup, and run `tests/clients/engine-benchmark.ts` with `BASINSYNC_SERVER` and
+`BASINSYNC_ENGINE`. It prints one line of JSON.
+
+A release build of everything takes 181 s with Turso alone, 150 with SQLite, and 147 with redb. Without symbols, the server then has 44, 30, and 29 MiB.
+
 ## In what order
 
 Each is a PR, with every check of the *development notes*[~][development].
@@ -261,7 +301,7 @@ Each is a PR, with every check of the *development notes*[~][development].
 | 2, done | Drop the pages, and with them their capture and the `Legacy` format | All suites pass on rows alone, and replay is faster but for full batches |
 | 3, done | Replay the specs of leases, compaction, branching, and the kernel against the server | Each planted bug in those rules fails a replay |
 | 4, done | The interface, over Turso, then one rule at a time, beside its SQL, with the *replays*[~][development] of its spec. First: no node is freed while something retains it | No SQL is left. The two never differed in any suite, and each planted bug in a rule fails a replay |
-| 5, begun | One store over *Turso*[~][turso], with *redb*[~][redb] and *SQLite*[~][sqlite] beside it, and backups as an image and what changed since, which are done. Then the benchmarks | All suites pass on each engine, and the five setups are measured. Then choose the default |
+| 5, begun | One store over *Turso*[~][turso], with *redb*[~][redb] and *SQLite*[~][sqlite] beside it, and backups as an image and what changed since, which are done. The five setups are measured. The default is still to be chosen | All suites pass on each engine, and the five setups are measured. Then choose the default |
 
 Of the fourth, these rules are done:
 

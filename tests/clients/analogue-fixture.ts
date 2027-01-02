@@ -40,11 +40,11 @@ export async function fixture(label="analogue"){
   await eventually(()=>s3.send(new ListBucketsCommand({})),()=>true);
   async function bucket(){const name=`analogue-test-${serial++}`;await s3.send(new CreateBucketCommand({Bucket:name}));return name;}
   async function stop(child:ReturnType<typeof spawn>){if(child.exitCode!==null)return;child.kill("SIGINT");let timer:ReturnType<typeof setTimeout>;try{await Promise.race([child.exited,new Promise<never>((_,no)=>{timer=setTimeout(()=>no(new Error("shutdown timed out")),32000);})]);}finally{clearTimeout(timer!);}assert.equal(child.exitCode,0);}
-  async function server(Bucket:string,extra:Record<string,string>={},s3Endpoint=endpoint,release=false,within:string[]=[]){
+  async function server(Bucket:string,extra:Record<string,string>={},s3Endpoint=endpoint,release=false,within:string[]=[],ms=15000){
     const address=`127.0.0.1:${await freePort()}`;
     const app=launch([...within,Bun.env.BASINSYNC_SERVER??`${root}/target/${release?"release":"debug"}/basinsync`],{S3_BUCKET:Bucket,S3_ENDPOINT:s3Endpoint,BASINSYNC_LISTEN:address,BASINSYNC_BACKUP_MIN_BYTES:"0",BASINSYNC_BACKUP_MIN_GETS:"0",BASINSYNC_BATCH_MAX:"1",BASINSYNC_BATCH_WAIT_MS:"0",BASINSYNC_CLEANUP_INTERVAL_MS:"0",BASINSYNC_BACKUP_INTERVAL_MS:"0",BASINSYNC_BULK_MAX_AGE_MS:"0",BASINSYNC_STATUS_PROBE_MAX_AGE_MS:"0",...extra});
     const url=`http://${address}`;
-    await eventually(async()=>{assert.equal(app.process.exitCode,null,readFileSync(app.log,"utf8"));return fetch(`${url}/ready`);},r=>r.status===404);
+    await eventually(async()=>{assert.equal(app.process.exitCode,null,readFileSync(app.log,"utf8"));return fetch(`${url}/ready`);},r=>r.status===404,ms);
     return {...app,url};
   }
   function relay(handler:(request:Request,next:()=>Promise<Response>)=>Promise<Response>){const proxy=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:0,async fetch(request){const url=new URL(request.url);return handler(request,()=>fetch(`${endpoint}${url.pathname}${url.search}`,{method:request.method,headers:request.headers,body:["GET","HEAD"].includes(request.method)?undefined:request.body,redirect:"manual"}));}});relays.push(proxy);return `http://127.0.0.1:${proxy.port}`;}
@@ -80,10 +80,10 @@ export async function fixture(label="analogue"){
     assert(follow(orders,(lowest,next)=>lowest>=next),"no event has two");
     return orders;
   }
-  async function close(){
+  async function close(check=true){
     const kill=async(child:ReturnType<typeof spawn>)=>{if(child.exitCode===null){child.kill("SIGKILL");await child.exited;}};
     for(const child of children.reverse())if(child!==provider.process)await kill(child);
-    if(provider.process.exitCode===null)await checkRows(s3,wrote);
+    if(provider.process.exitCode===null)if(check)await checkRows(s3,wrote);
     await kill(provider.process);for(const relay of relays)await relay.stop(true);s3.destroy();
   }
   return {root,artifacts,endpoint,s3,env,bucket,server,stop,relay,binary,recover,generate,seed,checkpoint,committed,archived,close,provider,wrote};

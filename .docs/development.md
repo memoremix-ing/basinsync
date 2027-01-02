@@ -102,7 +102,11 @@ BASINSYNC_SERVER=target/release/basinsync \
   target/release/examples/deltaflow-benchmark latency_ms=30,clients=1,depth=64
 ```
 
-`drain=1` times a backup of everything once the clients stop, and `restart=1` times recovery;
+`tests/clients/engine-benchmark.ts` measures a server against VersityGW, by what it takes to commit, replay, read, back up, and recover.
+`BASINSYNC_SERVER` and `BASINSYNC_ENGINE` pick the server and its engine, and `BENCH_SEEDED` how many *Flows*[~][flow] it starts with. The
+*storage plan*[~][storage-plan] has what it found.
+
+Of the first benchmark, `drain=1` times a backup of everything once the clients stop, and `restart=1` times recovery;
 every run shows the server's peak memory.
 `follower=1` measures through a second server that follows the first, and
 `takeover=1` or `2` times that server's succession after a kill or a clean stop.
